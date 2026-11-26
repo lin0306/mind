@@ -20,7 +20,10 @@
  *
  * 每个文件最多留 `SNAPSHOT_KEEP` 行，超了裁掉最老的再整份重写——静默裁，不额外记一行。
  */
+import { appendFileSync } from 'node:fs'
 import {
+  actionsFile,
+  ensureDirFor,
   fileExists,
   globalMemoryFile,
   globalPersonaFile,
@@ -49,7 +52,73 @@ import {
   type StoredScope,
   type StoredSnapshot,
 } from './entries.js'
-import { bm25Scores, type MemoryEntry } from 'dsh-mind-core'
+import { bm25Scores, type ActionRecord, type MemoryEntry } from 'dsh-mind-core'
+
+/* ───────────────────── 动作日志（不可变，纯追加） ───────────────────── */
+
+/**
+ * 把动作日志追加进 `global/actions.jsonl`，返回真正写了几条。
+ *
+ * 跟别的层不一样，这里**是纯追加**：动作日志记的是"这件事发生过"，不可变。
+ * 其它层用"顺序快照 + 读最后一行"来实现可修订，那是因为它们记的是**当前认知**；
+ * 认知会变，事实不会。
+ *
+ * 去重按 id：落盘会被去抖地调很多次，同一个 id 不能写两遍。
+ * 读全文取 id 集合是可以接受的——几百条、几十 KB 量级，而且写盘本来就只在去抖窗口之后。
+ */
+export function appendActions(raw: string, records: readonly ActionRecord[]): number {
+  if (records.length === 0) return 0
+  const file = actionsFile(raw)
+  const known = new Set<string>()
+  for (const line of (readText(file) ?? '').split('\n')) {
+    const trimmed = line.trim()
+    if (trimmed === '') continue
+    try {
+      const parsed = JSON.parse(trimmed) as { id?: unknown }
+      if (typeof parsed.id === 'string') known.add(parsed.id)
+    } catch {
+      // 坏行跳过：一行读不动不该毁掉整份日志
+    }
+  }
+  const fresh = records.filter((record) => !known.has(record.id))
+  if (fresh.length === 0) return 0
+  const body = fresh.map((record) => JSON.stringify(record)).join('\n')
+  try {
+    // 追加而不是重写：纯追加文件不需要原子替换，也不需要读旧内容再拼。
+    // 但父目录得先有——`global/` 在全新安装时还不存在。
+    ensureDirFor(file)
+    appendFileSync(file, `${body}\n`, 'utf8')
+    return fresh.length
+  } catch {
+    // 写不进去（目录不存在 / 没权限）不该挡住聊天：动作日志丢了不如对话丢了严重
+    return 0
+  }
+}
+
+/** 读出全部动作日志（`recall_memory` 用；按时间升序）。 */
+export function loadActions(raw: string): ActionRecord[] {
+  const out: ActionRecord[] = []
+  for (const line of (readText(actionsFile(raw)) ?? '').split('\n')) {
+    const trimmed = line.trim()
+    if (trimmed === '') continue
+    try {
+      const parsed = JSON.parse(trimmed) as Partial<ActionRecord>
+      if (
+        typeof parsed.id === 'string' &&
+        typeof parsed.what === 'string' &&
+        typeof parsed.why === 'string' &&
+        typeof parsed.verify === 'string' &&
+        typeof parsed.impact === 'string' &&
+        typeof parsed.at === 'number'
+      ) {
+        out.push(parsed as ActionRecord)
+      }
+    } catch {
+      // 坏行跳过
+    }
+  }
+  return out.sort((a, b) => a.at - b.at)
+}
 
 /**
  * 能落盘的条目：结构上兼容 core 的 `MemoryEntry`（v2 的它自带 `scope`/`seq`，

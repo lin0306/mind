@@ -25,8 +25,7 @@ import {
   normalizeState,
   organizeGlobal,
   recall,
-  rememberShort,
-  rewriteShort,
+  rememberLong,
   toPersist,
   withDefaults,
 } from '../lib/index.js'
@@ -61,24 +60,9 @@ test('会话记忆是增量追加：新的一段进去，旧条目一个字都�
   assert.deepEqual(again.session[0], first)
 })
 
-test('短期是全量层：整份重算，不在新名单里的就没了', () => {
-  let memory = emptyMemory(0)
-  memory = rememberShort(memory, { kind: 'fact', text: '临时记一下构建脚本的位置', at: 10 }, T)
-  assert.equal(memory.short.length, 1)
-
-  memory = rewriteShort(
-    memory,
-    [
-      { kind: 'agreement', text: '提交前一定要跑全量测试', importance: 0.85, at: 20 },
-      { kind: 'fact', text: '仓库是 pnpm workspace 双包', importance: 0.5, at: 20 },
-    ],
-    20,
-    T,
-  )
-  assert.equal(memory.short.length, 2, '短期的内容就是"这一轮算出来的那几条"')
-  assert.ok(!memory.short.some((e) => e.text.includes('临时记一下')), '不在新名单里的必须消失（全量 = 覆盖）')
-  assert.ok(memory.short[0].importance >= memory.short[1].importance, '按重要度排好序')
-})
+// 2026-11-25：「短期是全量层：整份重算」这条测试删掉了——
+// 短期层（及其 `rewriteShort` 全量语义）已经整个删除。记忆现在只有两层：
+// 日记（只增不改，见下面「写库不会碰会话日记」）与跨会话库（全量整理见下一条）。
 
 test('全局是全量层：organizeGlobal 是"整理成一份"，不是往里塞', () => {
   let memory = emptyMemory(0)
@@ -95,15 +79,15 @@ test('全局是全量层：organizeGlobal 是"整理成一份"，不是往里塞
   assert.equal(memory.global[0].text, '回复先给结论')
 })
 
-test('写短期不会碰会话日记（日记里的东西不算"记过了"）', () => {
+test('写库不会碰会话日记（日记里的东西不算"记过了"）', () => {
   let memory = emptyMemory(0)
   memory = appendSession(memory, { kind: 'fact', text: '构建脚本在 scripts/build.mjs', importance: 0.5, at: 10 }, T)
   const diary = { ...memory.session[0] }
 
-  memory = rememberShort(memory, { kind: 'fact', text: '构建脚本放在 scripts/build.mjs 里', at: 20 }, T)
-  assert.equal(memory.short.length, 1, '短期照常收下')
+  memory = rememberLong(memory, { kind: 'fact', text: '构建脚本放在 scripts/build.mjs 里', at: 20 }, T)
+  assert.equal(memory.global.length, 1, '库照常收下')
   assert.equal(memory.session.length, 1)
-  assert.deepEqual(memory.session[0], diary, '日记不许被短期那边的写入改写或加固')
+  assert.deepEqual(memory.session[0], diary, '日记不许被库那边的写入改写或加固')
 })
 
 // ── 触发点①：按步到点 ──────────────────────────────────
@@ -333,7 +317,7 @@ test('recall scope=all：别的会话的日记要主动传进来才看得到，�
 
 // ── 规范化对老档案的回落 ────────────────────────────────
 
-test('normalizeState：老档案（只有 long）回落到三层，缺的字段不编', () => {
+test('normalizeState：老档案（只有 long）回落到两层，缺的字段不编', () => {
   const old = normalizeState(
     {
       memory: {
@@ -351,12 +335,19 @@ test('normalizeState：老档案（只有 long）回落到三层，缺的字段�
     9,
   )
 
-  assert.deepEqual(old.memory.global.map((e) => e.text), ['老条目一', '老条目二'], '老 long 顶进 global')
+  // 2026-11-25 改：老档案里的短期条目**必须搬进跨会话库**，不许在这里被静默丢掉。
+  // 用户攒了半年的东西不该因为我删了一层就没了——所以它排在老 long 后面（顺序 = 搬过来的顺序）。
+  assert.deepEqual(
+    old.memory.global.map((e) => e.text),
+    ['老条目一', '老条目二', '短期里的一条'],
+    '老 long 顶进 global，老短期条目也随之搬进来（不许丢）',
+  )
   assert.deepEqual(old.memory.session, [], '老档案没有会话日记')
   assert.equal(old.memory.global[0].seq, 12, 'seq 要接住（回放日志要用）')
   assert.equal(old.memory.global[0].scope, 'global', '缺省的老条目不替它编归属')
   assert.equal(old.memory.global[1].scope, 'global', 'ws:"" 也是全局')
-  assert.equal(old.memory.short[0].scope, 'global')
+  // 老短期那一条搬过来之后也是普通库条目（`memory.short` 这个字段已经不存在了）
+  assert.equal(old.memory.global[2].scope, 'global', '搬进库的老短期条目按全局算')
 
   // 两层都给时以 global 为准（免得同一条读两遍）
   const both = normalizeState({ memory: { long: [{ kind: 'fact', text: '旧的', at: 1 }], global: [{ kind: 'fact', text: '新的', at: 1 }] } }, T, 9)
@@ -372,6 +363,6 @@ test('normalizeState：老档案（只有 long）回落到三层，缺的字段�
   // 落盘：`digested` 是"这一段已经消化过哪些条目"（这一段对话进行到哪了），不进档案
   let live = fresh()
   live = fold(live, said('记住：这个项目用 pnpm', 1, 100))
-  assert.equal(live.memory.short.length, 0, 'v2.3：用户的原话不入库')
+  assert.equal(live.memory.global.length, 0, 'v2.3：用户的原话不入库')
   assert.deepEqual(toPersist(live, emptyStats(), 0).memory.digested ?? [], [], '档案里不写 digested')
 })

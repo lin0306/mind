@@ -52,7 +52,7 @@ export const CONFIG_FIELDS: readonly ConfigField[] = [
   { key: 'enabled', kind: 'boolean', fallback: true, label: '总开关', description: '关掉之后所有行为停用，状态仍继续折叠。' },
   { key: 'injectPersona', kind: 'boolean', fallback: true, label: '注入人设段', description: '把「我是谁、我怎么说话」放进系统提示词。' },
   { key: 'injectRealtime', kind: 'boolean', fallback: true, label: '注入实况段', description: '把「此刻的状态」放在每次请求末尾；关掉就没有这份开销。' },
-  { key: 'allowExpose', kind: 'boolean', fallback: true, label: '允许外露情绪', description: '只在高强度时偶尔在回复里外露一句。' },
+  { key: 'allowExpose', kind: 'boolean', fallback: true, label: '允许流露情绪', description: '卡住、搞定这类时刻，让它可以自然说一句"这条走不通""总算通了"。关掉就只讲事实。' },
   { key: 'proactive', kind: 'boolean', fallback: false, label: '允许主动开口', description: '打开后它可能自己起一个回合。' },
   { key: 'baselineValence', kind: 'number', fallback: 0.05, min: -1, max: 1, label: '静息效价', description: '平时的心情底色：负=偏沉，正=偏亮。' },
   { key: 'baselineArousal', kind: 'number', fallback: 0.25, min: 0, max: 1, label: '静息唤醒', description: '平时偏安静还是偏紧绷。' },
@@ -67,12 +67,17 @@ export const CONFIG_FIELDS: readonly ConfigField[] = [
   { key: 'proactiveDeviationFloor', kind: 'number', fallback: 0.15, min: 0, max: 1, label: '开口偏离门槛', description: '离静息状态至少这么远才主动开口。', exposed: false },
   { key: 'proactiveCooldownMin', kind: 'number', fallback: 45, min: 1, label: '开口冷却', description: '两次主动开口之间至少隔多少分钟。', exposed: false },
   { key: 'voiceDrift', kind: 'number', fallback: 0.2, min: 0, max: 1, label: '说话习惯漂移上限', description: '说话习惯最多能离开出厂值多远（0.2 = 上下两成）。' },
-  { key: 'traitDrift', kind: 'number', fallback: 0.1, min: 0, max: 1, label: '自我认知漂移上限', description: '对"我是谁"的认识最多能挪多远（按月算）。' },
-  { key: 'kernelDrift', kind: 'number', fallback: 0.02, min: 0, max: 1, label: '内核漂移上限', description: '内核一次最多能动多少（这类东西一年才可能动一次）。' },
-  { key: 'memoryShortMax', kind: 'number', fallback: 6, min: 0, label: '短期记忆条数', description: '短期记忆（会被注入）最多留几条。它该由对话内容自己决定，不摆到设置页。', exposed: false },
+  // `traitDrift` 已删（2026-11-25）：它喂的是"自评反复出现就变成自我认知"那条路，
+  // 而那条路整个删掉了（自评当证据是错的，面板也不再显示那批"候选自我认知"）。
+  // 留着一个拨了没反应的旋钮，比没有更糟——用户会以为自己调出了什么。
+  { key: 'kernelDrift', kind: 'number', fallback: 0.02, min: 0, max: 1, label: '内核漂移上限', description: '它自己调内核时，单次最多挪多少（一次想通不等于换个人）。' },
   { key: 'memorySummarySteps', kind: 'number', fallback: 20, min: 1, label: '总结间隔（步）', description: '每走这么多步，就提醒它回头总结一次。' },
   { key: 'memoryLongMax', kind: 'number', fallback: 400, min: 10, label: '跨会话库上限', description: '跨会话库（全局记忆）的条数上限。', exposed: false },
   { key: 'recallLimit', kind: 'number', fallback: 5, min: 1, label: '单次取回上限', description: '它去翻一次记忆，最多拿回几条。' },
+  // 2026-11-24 新增：这两条原来硬编码在代码里（`EVIDENCE_FLOOR=3` / `ACTIONS_MAX=200`），
+  // 而它们都是"用户能理解、也可能会想调"的东西，摆出来比藏在源码里强。
+  { key: 'characterEvidenceFloor', kind: 'number', fallback: 3, min: 1, max: 30, label: '性格证据门槛', description: '一个性格维度要见过多少次行为才算数。低于这个数就显示"证据不足"，也不进注入——一两次行为定不了性。' },
+  { key: 'actionLogMax', kind: 'number', fallback: 200, min: 10, max: 5000, label: '动作日志保留条数', description: '做过什么的那份日志最多留几条（超了丢最老的）。它是纯追加的，不会自动压缩。' },
   { key: 'heavyTokens', kind: 'number', fallback: 8000, min: 100, label: '重轮 token 门槛', description: '单轮 token 超过多少算"这一轮很重"。', exposed: false },
   // fallback 与内核的 `DEFAULT_TUNABLES` 必须一致（那边也是 800），否则设置页显示的和实际跑的对不上
   { key: 'longUserChars', kind: 'number', fallback: 800, min: 100, label: '长消息字数门槛', description: '你一条消息超过多少字，算"一次给了很多"。', exposed: false },
@@ -124,13 +129,15 @@ export const CONFIG_GROUPS: readonly ConfigGroup[] = [
     id: 'drift',
     title: '变化速度与幅度',
     note: '三层的尺度不一样：说话习惯按周、自我认知按月、内核按年。',
-    keys: ['voiceDrift', 'traitDrift', 'kernelDrift'],
+    keys: ['voiceDrift', 'kernelDrift'],
   },
   {
     id: 'memory',
     title: '记忆',
-    note: '短期那几条每次说话都会带上；跨会话库要靠它自己主动去翻。',
-    keys: ['memoryShortMax', 'memorySummarySteps', 'memoryLongMax', 'recallLimit'],
+    note: '记忆只有两层：本会话日记 + 跨会话库。长期的那份不注入，要靠它自己主动去翻。',
+    // `memoryShortMax` 不在这一页了（2026-11-24）：短期层退役，那个旋钮已经不作数。
+    // `memoryLongMax` 也不摆出来——库能装多少该由内容自己决定，给个旋钮只会让人以为"调大就能多记"。
+    keys: ['memorySummarySteps', 'recallLimit', 'actionLogMax', 'characterEvidenceFloor'],
   },
   {
     id: 'signal',
@@ -399,12 +406,13 @@ export function toTunables(raw: MindConfig): MindTunables {
     decisionGain: num(raw, 'decisionGain'),
     decisionUrgencyFloor: num(raw, 'decisionUrgencyFloor'),
     voiceDrift: num(raw, 'voiceDrift'),
-    traitDrift: num(raw, 'traitDrift'),
     kernelDrift: num(raw, 'kernelDrift'),
-    memoryShortMax: num(raw, 'memoryShortMax'),
     memorySummarySteps: num(raw, 'memorySummarySteps'),
     memoryLongMax: num(raw, 'memoryLongMax'),
     recallLimit: num(raw, 'recallLimit'),
+    // 2026-11-24 新增的两条（原来硬编码在代码里）
+    characterEvidenceFloor: num(raw, 'characterEvidenceFloor'),
+    actionLogMax: num(raw, 'actionLogMax'),
     heavyTokens: num(raw, 'heavyTokens'),
     longUserChars: num(raw, 'longUserChars'),
   })

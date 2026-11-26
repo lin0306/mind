@@ -655,12 +655,15 @@ test('resolveSettingsNamespace：id 三种写法 + 键名指纹 + 都认不出',
 
 /* ───────────────────────── 字段目录 ───────────────────────── */
 
-test('configCatalog：只列 exposed 的字段（16 个），每个都有中文 label 与说明', () => {
+test('configCatalog：只列 exposed 的字段（17 个），每个都有中文 label 与说明', () => {
   const catalog = configCatalog()
   const exposed = CONFIG_FIELDS.filter((field) => field.exposed !== false)
   assert.equal(catalog.fields.length, exposed.length)
-  assert.equal(catalog.fields.length, 16, '设置页只放用户真会调的 16 项')
-  assert.equal(CONFIG_FIELDS.length - exposed.length, 13, '另外 13 项仍在 Config 里，只是不摆到页面上')
+  // 18 → 17（2026-11-25）：`traitDrift` 删掉了——它喂的是"自评反复出现就变成自我认知"
+  // 那条路，机制整个删了。留一个拨了没反应的旋钮比没有更糟。
+  assert.equal(catalog.fields.length, 17, '设置页只放用户真会调的 17 项')
+  // 13 → 12（2026-11-25）：`memoryShortMax` 也一起删了（短期层没了，那个名额不存在）。
+  assert.equal(CONFIG_FIELDS.length - exposed.length, 12, '另外 12 项仍在 Config 里，只是不摆到页面上')
   const keys = catalog.fields.map((field) => field.key)
   assert.equal(new Set(keys).size, keys.length, '字段 key 不许重复')
   assert.deepEqual(

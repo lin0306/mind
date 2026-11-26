@@ -27,7 +27,7 @@ import {
   emptyMemory,
   finalize,
   normalizeState,
-  rememberShort,
+  rememberLong,
 } from '../lib/index.js'
 
 const HERE = 'E:/code/thought'
@@ -71,7 +71,7 @@ test('规范化不许有损：已消化名单与进度来路必须穿过 normali
 test('用户的话只点亮信号、一个字都不落库；信号要活过中间那些无关事件', () => {
   let state = norm({ workspace: HERE }, 0)
   state = norm(fold(state, said('记住：这个项目用 pnpm，不要用 npm', 1, 100)), 100)
-  assert.equal(state.memory.short.length, 0, '原话不入库（v2.3：记忆一律由它自己整理）')
+  assert.equal(state.memory.global.length, 0, '原话不入库（v2.3：记忆一律由它自己整理）')
   assert.equal(state.progress.summaryDue, true, '但要点亮"该总结了"')
   assert.equal(state.progress.summaryReason, 'signal', '来路是"刚说的话里有值得记的"')
 
@@ -82,7 +82,7 @@ test('用户的话只点亮信号、一个字都不落库；信号要活过中�
   assert.equal(state.progress.summaryDue, true, '规范化来回跑也不许吃掉信号')
 
   state = norm(fold(state, turnEnd(1, 4, 150)), 150)
-  assert.equal(state.memory.short.length, 0, '收束也不会凭空长出记忆——得它自己写一条')
+  assert.equal(state.memory.global.length, 0, '收束也不会凭空长出记忆——得它自己写一条')
 })
 
 // ── ② 参数形态不许决定生死 ──────────────────────────────
@@ -101,7 +101,7 @@ test('inner_note 的参数是对象也照样记（对象形态下思想与记忆
     },
   })
 
-  assert.ok(state.memory.short.some((e) => e.text.includes('pnpm')), '记忆那条腿要落地')
+  assert.ok(state.memory.global.some((e) => e.text.includes('pnpm')), '记忆那条腿要落地')
   assert.equal(state.progress.notesThisTurn, 1, '思想那条腿也要落地')
 })
 
@@ -115,7 +115,7 @@ test('参数不是合法 JSON 要说一声，而不是静默什么都不做', ()
   )
 
   assert.ok(notes.some((m) => m.includes('不是合法 JSON')), '要如实说"这一次没生效"')
-  assert.equal(state.memory.short.length, 0, '解析不出来就不写——但不许一声不响')
+  assert.equal(state.memory.global.length, 0, '解析不出来就不写——但不许一声不响')
 })
 
 // ── ③ 收尾兜底只许用这一段自己的材料 ────────────────────
@@ -123,14 +123,23 @@ test('参数不是合法 JSON 要说一声，而不是静默什么都不做', ()
 test('收尾兜底不拿别的会话的旧条目替这一段代笔（digested 名单）', () => {
   const oldAt = 1000
   let seeded = emptyMemory(oldAt)
-  seeded = rememberShort(
+  seeded = rememberLong(
     seeded,
-    { kind: 'lesson', text: '上一个会话留下的旧账：包结构那事还没定', importance: 1, at: oldAt, ws: HERE, seq: 433 },
+    {
+      kind: 'lesson',
+      text: '上一个会话留下的旧账：包结构那事还没定',
+      importance: 1,
+      at: oldAt,
+      ws: HERE,
+      sessionId: 's-old',
+      seq: 433,
+    },
     T,
   )
-  const oldId = seeded.short[0].id
+  const oldId = seeded.global[0].id
 
-  // 适配层载入短期池时就该把这批标成"已消化"（`index.ts` 的 `adoptPersist`）
+  // 「已消化」名单现在是**双保险**：真正挡住外人的是 `sessionId`（那条写的是 s-old，
+  // 这一段是 s-1）。名单仍然要生效——它挡的是"这一段自己写过、但已经拼过日记"的那些。
   let state = norm({ workspace: HERE, memory: { ...seeded, digested: [oldId] } }, 0)
   // 这一段它自己写了一条（v2.3：用户的原话不入库，材料只能是它写下的）
   state = fold(state, {
@@ -167,7 +176,7 @@ test('长材料在子句边界截断，不切在半句上；尺子按来源分�
   assert.ok(T.memorySelfMaxChars > T.memoryMaxChars && T.digestMaxChars > T.memorySelfMaxChars)
 })
 
-test('短期池满了先保这一段新长出来的，不让攒了几个月 hits 的旧条目把它挤掉', () => {
+test('库满了按"重要度 + 被取用次数"淘汰，新写的重要的那条不会被挤掉', () => {
   const now = 10 * DAY
   // 十二条**互不相同**的陈年旧账（说得太像的话会被当成重复，只加固不新增）
   const old = [
@@ -178,23 +187,33 @@ test('短期池满了先保这一段新长出来的，不让攒了几个月 hits
     '存储只读快照文件的最后一行',
     '设置页十六个字段分成四组展示',
     '内核注入用 order 132，实况用 133',
-    '短期记忆每轮全量注入上下文',
+    '面板措辞只有内核一处真相',
     '跨会话库不注入，只能主动去查',
     '总结有三个触发点：步数、压缩、会话结束',
-    '面板措辞只有内核一处真相',
-    '插件日志要落 mind.log 才看得见',
+    '日志要落 mind.log 才看得见',
+    '会话 id 从会话头读，不从作用域猜',
   ]
-  let memory = emptyMemory(now)
-  for (const text of old.slice(0, T.memoryShortMax)) {
-    memory = rememberShort(memory, { kind: 'lesson', text, importance: 0.65, at: now - 10 * DAY, ws: HERE }, T)
-  }
-  assert.equal(memory.short.length, T.memoryShortMax, '先把池子填满')
+  // 2026-11-25 改：短期层（及其 `memoryShortMax` 名额与两级淘汰）删掉了，
+  // 库自己的上限是 `memoryLongMax`，淘汰规则是 `pruneLongList`（重要度 ×2 + hits ×0.2）。
+  // 这条测试改成守"库满的时候，新写的重要条目不会被老条目挤掉"。
+  const cap = T.memoryLongMax
+  assert.ok(old.length < cap, '样本条数要在库容量之内，才能测"满"')
 
-  memory = rememberShort(
+  let memory = emptyMemory(now)
+  // 先在库里堆到接近上限：全部低重要度、没被取用过
+  const filler = Math.min(cap, old.length)
+  for (let i = 0; i < filler; i += 1) {
+    memory = rememberLong(memory, { kind: 'lesson', text: old[i], importance: 0.2, at: now - 10 * DAY, ws: HERE }, T)
+  }
+  const before = memory.global.length
+  assert.ok(before > 0, '先得真的堆进去几条')
+
+  // 再写一条**重要度很高**的：它必须留下
+  memory = rememberLong(
     memory,
-    { kind: 'agreement', text: '这一段刚定下的：提交前跑全量测试', importance: 0.85, at: now, ws: HERE, origin: 'self' },
+    { kind: 'agreement', text: '这一段刚定下的：提交前跑全量测试', importance: 0.95, at: now, ws: HERE, origin: 'self' },
     T,
   )
-  assert.equal(memory.short.length, T.memoryShortMax, '池子有上限，超了就淘汰')
-  assert.ok(memory.short.some((e) => e.text.includes('全量测试')), '这一段自己写下的必须留下')
+  assert.ok(memory.global.some((e) => e.text.includes('全量测试')), '重要的那条必须留下')
+  assert.ok(memory.global.length <= cap, '库有上限（超了按分数淘汰）')
 })

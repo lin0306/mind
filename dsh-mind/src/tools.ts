@@ -25,7 +25,10 @@ import {
   KIND_LABEL,
   RECALL_TOOL_NAME,
   findEntries,
+  matchActions,
   recall,
+  renderActionLine,
+  type ActionRecord,
   type MemoryEntry,
   type MemoryState,
   type MindTunables,
@@ -57,6 +60,18 @@ export function innerNoteTool(): ToolSpec {
           type: 'string',
           description: '我此刻在意的是什么（一句话）。没有就不填。',
         },
+        nextAction: {
+          type: 'string',
+          description:
+            '下一步**具体**做什么——一件能立刻动手的事，不是"继续推进"这种空话。' +
+            '写了它，下一轮的注入里就有"下一步：…"，你就不用靠上下文回想自己干到哪了。',
+        },
+        blocker: {
+          type: 'string',
+          description:
+            '卡在哪（用大白话，不要写数字或评分）。没卡着就别填；卡点解除了就传空串。' +
+            '这句会原样进下一轮的注入，所以写"等用户确认依赖要不要升级"这种，别写"tension=0.4"。',
+        },
         workingJudgment: {
           type: 'string',
           description: '我打算怎么做——一个会改变后续动作的判断，不是复述任务。',
@@ -80,6 +95,19 @@ export function innerNoteTool(): ToolSpec {
             '人设变化慢，觉得"这就是我了"的时候写一次即可——不要每次调用都写，那是把日记当人设。' +
             '注入时优先用这段原文。',
         },
+        action: {
+          type: 'object',
+          description:
+            '记一条动作日志：这一轮**真正做了什么**。四要素缺一不可，缺一个就整条不记——' +
+            '只写"改了 render.ts"下次查不到任何有用的东西，等于没记。' +
+            '写完这一轮就落进跨会话的动作日志，下次（任何会话）都能用 recall_memory 查到。',
+          properties: {
+            what: { type: 'string', description: '改了什么：具体到文件 / 函数 / 行为。' },
+            why: { type: 'string', description: '为什么改：问题的根因，不是"用户要求"。' },
+            verify: { type: 'string', description: '怎么验证的：跑了什么、结果如何（如"node --test 246 通过"）。' },
+            impact: { type: 'string', description: '影响面：要不要重启宿主、会不会动老数据。' },
+          },
+        },
         remember: {
           type: 'string',
           description:
@@ -93,6 +121,23 @@ export function innerNoteTool(): ToolSpec {
           description:
             '这条算什么：fact 事实（这个项目里就是这么做的）/ agreement 约定（用户明确要求记住的做法）/ ' +
             'preference 偏好（关于用户这个人，换个项目也成立）/ lesson 教训（踩过的坑）。不填按 fact。',
+        },
+        kernel: {
+          type: 'object',
+          description:
+            '调一下**内核**：我的名字，或我认的理的权重。' +
+            '人不是一成不变的，内核也不是——真想清楚"我是个什么样的人"时写一次，' +
+            '单次改动有天花板（一次想通不等于换个人），而且每次都会留一份可回滚的快照。' +
+            '**硬边界（boundaries）不在这里**：那是安全底线，只有用户能改。',
+          properties: {
+            name: { type: 'string', description: '名字 / 自称。' },
+            values: {
+              type: 'object',
+              description: '我认的理的权重（键 -> 0..1）。只改传上来的那些键，其余不动。',
+              additionalProperties: { type: 'number' },
+            },
+            why: { type: 'string', description: '为什么这么改（写进快照，将来回看时知道当时的理由）。' },
+          },
         },
       },
     },
@@ -122,12 +167,19 @@ export function innerNoteTool(): ToolSpec {
   }
 }
 
-/** 跨会话检索一次调用的选项：适配层只需要知道"这次从哪儿来"与第一段选几个。 */
+/** 跨会话检索一次调用的选项：适配层只需要知道"这次从哪儿来"、选几个、或者直读哪一个。 */
 export interface CrossSessionOptions {
   /** 这次工具调用来自哪个宿主上下文（适配层靠它认出当前会话 id）。 */
   context?: ToolExecuteContext
   /** 第一段最多进几个会话（默认 5）。 */
   sessionLimit?: number
+  /**
+   * 直接读哪个会话（用户贴了会话 id 时用）。
+   *
+   * 给了它就**跳过两段式挑选**：不读简介、不猜"哪个像"，只读这一份。
+   * 支持 8 位短 id（工具输出里显示的就是它）。
+   */
+  sessionId?: string
 }
 
 /**
@@ -146,11 +198,39 @@ export interface CrossSessionResult {
   page: number
   /** 进会话读到的候选条目数；命中数与分页数在工具里算。 */
   total: number
-  /** 拿不到当前会话 id 时给 'no-session'：工具据此如实回答，而不是抛错。 */
-  reason?: 'no-session'
+  /**
+   * 拿不到结果的原因：工具据此如实回答，而不是抛错。
+   *
+   * - `no-session`：拿不到当前会话 id
+   * - `no-such-session`：指定了某个会话 id，但磁盘上没有（用户贴错、或那份已被清掉）
+   * - `ambiguous-session`：只给了短 id，命中多个会话——**不猜**，猜错等于读了别人的会话
+   */
+  reason?: 'no-session' | 'no-such-session' | 'ambiguous-session'
 }
 
-/** 适配层接进来的跨会话检索（两段式 + 分页参数）。 */
+/** 一个可读会话的摘要（给"列会话"用：模型不知道有哪些会话，就没法挑着读）。 */
+export interface SessionMemoryBrief {
+  /** 完整会话 id。 */
+  id: string
+  /** 短 id（8 位，跟工具输出里显示的一致，用户会照着它复制）。 */
+  short: string
+  /** 条目数。 */
+  count: number
+  /** 简介里的第一句非标题文字，够指认就行。 */
+  gist: string
+  /** 是不是当前这个会话。 */
+  isCurrent: boolean
+}
+
+/**
+ * 列出有哪些会话记忆可读（适配层注入，core 不碰磁盘）。
+ *
+ * 带 context 是因为要标出"哪一份是当前会话"——工具是根作用域注册的，
+ * 只有 execute 的上下文能回到具体会话。
+ */
+export type ListSessions = (context?: ToolExecuteContext) => readonly SessionMemoryBrief[]
+
+/** 适配层接进来的跨会话检索（两段式 + 分页参数 + 指定会话）。 */
 export type CrossSessionRecall = (
   query: string,
   page: number,
@@ -177,6 +257,22 @@ export interface RecallToolDeps {
    * 不接这个依赖时，`scope: 'all'` 会如实说跨会话查不了。
    */
   crossSession?: CrossSessionRecall
+  /**
+   * 列出有哪些会话可读（`scope: 'sessions'` 才用）。
+   *
+   * 为什么需要它：`/mind sessions` 是**给人看的命令**，模型调不到。它不知道有哪些会话，
+   * 就没法自己挑着读——只知道"能读别的会话"却不知道读哪个，等于这条路没通。
+   */
+  listSessions?: ListSessions
+  /**
+   * 动作日志（做过什么）：**跨会话共享、不可变**的那份。
+   *
+   * 它跟三层记忆分开注入，因为它的语义不同：三层记的是"我认为什么是真的"，
+   * 动作日志记的是"我确实做过什么"。用户要的"像 changelog 一样记下改了什么"就是它。
+   *
+   * 带 context 是为了能把**本会话刚记下、还没落盘**的那几条也算进来。
+   */
+  actions?: (context?: ToolExecuteContext) => readonly ActionRecord[]
 }
 
 /** 遗忘工具名（唯一真相在 core，两边共用一处，免得拼错）。 */
@@ -221,13 +317,7 @@ function shortSessionId(id: string): string {
 function hitLine(hit: RecallHit, otherSessions?: ReadonlySet<string>): string {
   const sessionId = typeof hit.entry.sessionId === 'string' ? hit.entry.sessionId : ''
   const fromOther = hit.layer === 'session' && otherSessions?.has(sessionId) === true
-  const layer = fromOther
-    ? ''
-    : hit.layer === 'session'
-      ? ' · 本会话日记'
-      : hit.layer === 'short'
-        ? ' · 手边'
-        : ''
+  const layer = fromOther ? '' : hit.layer === 'session' ? ' · 本会话日记' : ''
   const origin = hit.layer === 'session' && sessionId !== '' ? ` · 来自会话 ${shortSessionId(sessionId)}` : ''
   return (
     `　· [${KIND_LABEL[hit.entry.kind]}] ${hit.entry.text}（因为：${hit.entry.because || '当时觉得值得记'}）` +
@@ -258,28 +348,43 @@ export function recallTool(deps: RecallToolDeps): ToolSpec {
         + '（用户说"上次那个会话里…"）才用。',
       'scope="all" 是两段式：先读各会话的简介，挑最像的几个（默认 5 个，sessionLimit 可调），再进这几个会话翻日记；'
         + '结果会说明看了几个简介、进了哪几个会话，每条命中标出来源会话。',
+      // 2026-11-23 新增：用户贴一个会话 id 过来，就要能直接读那一份。
+      // 以前只能靠 scope="all" 让工具自己猜"哪个会话像"，用户给的 id 用不上。
+      '**scope="sessions" 列出有哪些会话可读**（id + 条数 + 简介第一句）。不知道有哪些会话时先列这个，'
+        + '再拿里面的会话 id 去读。这一步不需要 query。',
+      '**sessionId 直接读指定的那个会话**（不走两段式猜）。用户可以只给 8 位短 id，'
+        + '形如 `4a9596a3`——那是工具输出里显示的长度，从输出里复制的就是它。',
       '数据多就分页：page 从 1 开始（默认 1），pageSize 默认 20、最多 50；结果里会写"第几页、共几条、有没有下一页"。',
       '该用的时候：用户提到"上次 / 之前 / 我们说好的 / 按老规矩"，或者你要依赖一件旧事但没把握。',
       '不该用的时候：这一轮刚发生的事，或者已经写在【手边记着的事】里的——那些不用查。',
       '每次只传一个 query，**写关键词，不要写问句**（例："中文"、"pnpm"、"注释"、"路径"）。',
       '检索是字面重合：问句里那些"我们之前说好"之类的词对不上原话，会白白想不起来。',
       '重合太低时会直接返回"没想起来"；那种情况**如实说你记不清，不要凭印象编**。',
+      '**这个工具读到的内容只在这一轮有用**：它不是你的常驻上下文，下次要用的内容得再查一次。',
     ].join('\n'),
     parameters: {
       type: 'object',
       additionalProperties: false,
-      required: ['query'],
+      // query 不再是硬必填：`scope="sessions"` 只是列清单，没有查询词也能用。
+      required: [],
       properties: {
         query: {
           type: 'string',
-          description: '想找什么，用自然语言写（例："中文语言约定""项目用哪个包管理器"）',
+          description: '想找什么，用自然语言写（例："中文语言约定""项目用哪个包管理器"）。scope="sessions" 时可不填。',
         },
         scope: {
           type: 'string',
-          enum: ['this', 'global', 'all'],
+          enum: ['this', 'global', 'all', 'sessions'],
           description:
             '查哪一层。this（默认）= 本会话日记 + 跨会话库；global = 只查跨会话库；'
-            + 'all = 先看别的会话的简介、再进选中的会话查（只在用户明确提到别的会话时用）。',
+            + 'all = 先看别的会话的简介、再进选中的会话查（只在用户明确提到别的会话时用）；'
+            + 'sessions = 只列出有哪些会话可读（不需要 query）。',
+        },
+        sessionId: {
+          type: 'string',
+          description:
+            '直接读指定的那个会话（用户贴了会话 id、或你说"我去看看那个会话"时用）。'
+            + '给 8 位短 id 也行。传了它就直读，不再走两段式挑选。',
         },
         page: {
           type: 'number',
@@ -309,23 +414,110 @@ export function recallTool(deps: RecallToolDeps): ToolSpec {
       },
     },
     execute: async (args, context) => {
-      const raw = (args as { query?: unknown } | null | undefined)?.query
+      const a = (args ?? {}) as { query?: unknown; scope?: unknown; sessionId?: unknown }
+      const raw = a.query
       const query = typeof raw === 'string' ? raw.trim() : ''
+      const asked = a.scope
+      const scope: 'this' | 'global' | 'all' | 'sessions' =
+        asked === 'global' || asked === 'all' || asked === 'sessions' ? asked : 'this'
+      const askedId = typeof a.sessionId === 'string' ? a.sessionId.trim() : ''
+
+      // ── 列会话：只告诉它"有哪些可读"，不读内容 ──
+      // 先给它这份清单，它才知道"上次那个会话"是哪一份（以前它只能靠 query 让工具猜）。
+      if (scope === 'sessions') {
+        const list = deps.listSessions?.(context)
+        if (list === undefined) {
+          return { ok: '这个宿主没有接上会话清单：列不出来（本会话与跨会话库仍然能查）。' }
+        }
+        if (list.length === 0) {
+          return { ok: '还没有任何会话记忆。会话记忆是在回合收束 / 到点总结 / 上下文压缩之后写的，所以新装之后这里是空的。' }
+        }
+        const lines = list.map((item) => {
+          const mark = item.isCurrent ? '（当前这个会话）' : ''
+          const gist = item.gist === '' ? '简介还没生成' : item.gist
+          return `　· ${item.short}　${item.count} 条${mark}　—— ${gist}`
+        })
+        return {
+          ok:
+            `共 ${list.length} 份会话记忆：\n${lines.join('\n')}\n` +
+            '要读其中一份，用 sessionId 传上面那个 8 位短 id；不传 sessionId 只能靠 query 让它自己猜哪份像。',
+        }
+      }
+
+      // ── 指定会话：直接读那一份，不猜 ──
+      if (askedId !== '' || (scope === 'all' && askedId !== '')) {
+        const cross = deps.crossSession?.(query, 1, MAX_PAGE_SIZE, { context, sessionLimit: 1, sessionId: askedId })
+        if (cross === undefined) {
+          return { ok: '这个宿主没有接上跨会话检索：别的会话的日记读不了（本会话和跨会话库还是能查的）。' }
+        }
+        if (cross.reason === 'no-such-session') {
+          return { ok: `没有这个会话：${askedId}。先用 scope="sessions" 列一下有哪些可读，再挑一个。` }
+        }
+        if (cross.reason === 'ambiguous-session') {
+          return {
+            ok:
+              `「${askedId}」对上了不止一个会话，我不猜——猜错就读了别人的对话。` +
+              '用 scope="sessions" 列出来，取一个完整的 8 位短 id 再来。',
+          }
+        }
+        const entered = cross.entered[0] ?? askedId
+        const total = cross.entries.length
+        if (query === '') {
+          // 只给了会话 id、没给查询词：把这一份的内容概览给它，省得它再查一轮
+          return {
+            ok: total === 0
+              ? `会话 ${shortSessionId(entered)} 还没有记忆条目。`
+              : `会话 ${shortSessionId(entered)} 共 ${total} 条。给个 query 关键词就能在里面找具体内容。`,
+          }
+        }
+        const hits = recall(
+          deps.memory(),
+          query,
+          Date.now(),
+          { ...deps.tunables(), recallLimit: ALL_RECALL_LIMIT },
+          deps.workspace?.(context) ?? '',
+          'all',
+          cross.entries,
+        )
+        if (hits.length === 0) {
+          return {
+            ok:
+              `读了会话 ${shortSessionId(entered)}（${total} 条），里面没有和「${query}」相关的东西。` +
+              '不要凭印象编，直接说你记不清。',
+          }
+        }
+        return {
+          ok: `在会话 ${shortSessionId(entered)}（${total} 条）里想起来 ${hits.length} 条：\n${hits
+            .map((hit) => hitLine(hit, new Set([entered])))
+            .join('\n')}`,
+        }
+      }
+
       if (query === '') return { ok: '没有给查询词，什么都没查到。' }
 
       // 跨工作区的条目**仍然查得到**（硬切两半一定丢东西），但降权，并按来源标出来。
       const ws = deps.workspace?.(context) ?? ''
-      const asked = (args as { scope?: unknown } | null | undefined)?.scope
-      const scope: 'this' | 'global' | 'all' = asked === 'global' || asked === 'all' ? asked : 'this'
 
       // 默认两层与 global 的行为原样保留：不读简介、不进别的会话、也不分页。
       if (scope !== 'all') {
         const hits = recall(deps.memory(), query, Date.now(), deps.tunables(), ws, scope)
+        // 动作日志：跟记忆一起查（"我做过什么"往往正是用户要问的）。
+        // 它是**不可变事实**，所以不参与三层记忆的打分，单独按字面重合匹配。
+        const actionHits = matchActions(deps.actions?.(context) ?? [], query, 3)
+        const actionBlock =
+          actionHits.length === 0
+            ? ''
+            : `\n\n动作日志里还找到 ${actionHits.length} 条（我实际做过的事）：\n${actionHits
+                .map((record) => renderActionLine(record))
+                .join('\n')}`
         if (hits.length === 0) {
+          if (actionHits.length > 0) return { ok: `记忆里没对上，但动作日志里有：${actionBlock}` }
           const where = scope === 'global' ? '跨会话库' : '本会话与跨会话库'
           return { ok: `没想起来：${where}没有和「${query}」相关的东西。不要凭印象编，直接说你记不清。` }
         }
-        return { ok: `想起来 ${hits.length} 条：\n${hits.map((hit) => hitLine(hit)).join('\n')}` }
+        return {
+          ok: `想起来 ${hits.length} 条：\n${hits.map((hit) => hitLine(hit)).join('\n')}${actionBlock}`,
+        }
       }
 
       // ── 跨会话：分页参数先夹到合法范围，再交给适配层做第一段 ──
@@ -403,7 +595,7 @@ function pickForgetTarget(
     return hit === undefined ? null : { entry: hit }
   }
   if (args.text === '') return null
-  const hits = findEntries({ short: [], session: [], global: all, pendingSignals: 0, forgotten: [], updatedAt: 0 }, args.text, 5)
+  const hits = findEntries({ session: [], global: all, pendingSignals: 0, forgotten: [], updatedAt: 0 }, args.text, 5)
     .filter((hit) => hit.score >= FORGET_MATCH_FLOOR)
   const first = hits[0]
   if (first === undefined) return null

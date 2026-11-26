@@ -1,19 +1,20 @@
 /**
- * 记忆层（v2.0：三种记忆 + 三个总结点）。
+ * 记忆（2026-11-26 改型：一棵树，一张表）。
  *
- * 三层各有一条**不同的更新语义**（REQUIREMENTS §9，别混）：
- *   ① 短期 `short`   —— 全量层：整份重新算、整个覆盖（`rewriteShort`）；
- *   ② 会话 `session` —— 日记：**增量追加、永不改写旧条目**（`appendSession`）；
- *   ③ 全局 `global`  —— 全量层：整理成一份、整个覆盖（`organizeGlobal`）。
+ * 形状只有一句话：**工作区 1:N 会话，会话 1:N 记忆，一条记忆只属于一个会话。**
  *
- * 分工也还是原来那套：短期是"我现在脑子里装着的事"（要注入上下文），
- * 会话/全局是"我大致记得有过这么回事"——**得先想起来**，所以要模型主动调 `recall_memory`。
+ * 落到数据上就是 `MemoryState.entries` 一张平表，每条都带 `sessionId`。
+ * 「当前会话」「本工作区」「跨工作区」不是三份数据，是**同一张表的三个过滤**——
+ * 所以同一条记忆不可能有两个家，也就不需要"升格""搬家""去重副本"那一整套补丁。
  *
- * 一条记忆要进全局库，必须过四道闸门（与 DESIGN.md §12 对应）：
- *   ①重要度够   ②不是流水账（有信息量）   ③不与已有条目重复   ④库没满
- * 取回（recall）会加固条目——被想起来的事更不容易掉。
+ * 早先这里分过层（短期 / 会话 / 全局，外加 scope 与升格闸门）。删掉的理由：
+ *   · 分层的本意是"重要的才配留在长期"——那个判断本来就是它自己的事，
+ *     它觉得值得记就会写，不该由我们再设一道重要度门槛去替它筛；
+ *   · 层一多，"这条住哪儿"就成了要反复回答、反复说岔、反复搬家的问题，
+ *     而每次搬家都带一套新 bug（两处副本、面板重复、日记被别的会话代笔）。
  *
- * 归属（`scope`）取代了 v1.x"靠 ws 四态猜"的写法：`ws` 退回它本来的角色——工作区键。
+ * 这个文件只管记忆的**内容与检索**。它属于哪个工作区、哪个会话，
+ * 由调用方传进来的 `sessionId` / `ws` 决定。
  */
 
 import { DEFAULT_TUNABLES, type MindTunables } from './config.js'
@@ -53,34 +54,26 @@ export function makeEntry(input: {
   maxChars: number
   ws?: string | null
   /**
-   * 写下这条时的会话（只给"没绑工作区"的那一档用）。
+   * 写下这条时的会话 id。**这条记忆的家。**
    *
-   * 有工作区的条目"在哪儿"由 `ws` 说清了，会话是重复信息；
-   * 没工作区的条目否则无处可归，面板只能把不同会话的话合成一堆。
+   * 缺省时落 `''`（"不知道是哪一段"）——老档案与迁移前的条目就是这个形状。
+   * 不让它强必填，是因为条目会先被造出来再被归位；`normalizeMemory` 负责把
+   * 无主的条目收进 `legacy` 会话。
    */
   sessionId?: string
   /** 谁写的：`self` = 它自己写的，缺省 = 从用户原话里摘的。见 types.ts 的 `MemoryEntry.origin`。 */
   origin?: MemoryEntry['origin']
-  /**
-   * 归属层（v2.0）。省略时按 `ws` 的语义推出来（见 `resolveScope`）——
-   * 老调用方只传 `ws` 也能得到正确的层，不必逐个改。
-   */
-  scope?: MemoryEntry['scope']
-  /** 会话记忆写在第几个事件上（只有会话层会填，可回到日志）。 */
+  /** 写在第几个事件上（可以回到日志）。 */
   seq?: number
 }): MemoryEntry {
   const text = clipText(input.text.replace(/\s+/g, ' ').trim(), input.maxChars)
-  const scope = resolveScope(input.scope, input.ws)
-  // 会话只在"没绑工作区"（ws 为 null）时才留：有 ws 的条目位置已经说清楚了，
-  // 再存一份会话就是同一件事记两遍。
-  const session =
-    input.ws === null && typeof input.sessionId === 'string' && input.sessionId !== '' ? input.sessionId : undefined
-  // 三种"在哪儿"必须能分辨，所以**逐字保留**：
-  //   `null` = 写下的时候不在任何项目里（未分组会话）；
-  //   `''`   = 显式全局，就是"关于人、跨项目"的那一类（偏好）；
-  //   缺省    = 当年还没有这个字段（老档案）——只有它算"不知道"。
-  // 以前把 `''` 折成缺省，于是面板上「全局（关于你，跨项目）」这一组**永远出不来**，
-  // 偏好全被算进"未标注"，读的人分不清"这是我不绑定项目的偏好"还是"这是老数据"。
+  // 会话 id：**只要给了就留**（2026-11-25 起）。2026-11-26 起它是家的同义词，
+  // 所以留空也照写——"不知道是哪一段"本身就是一种要如实记下的状态。
+  const session = typeof input.sessionId === 'string' ? input.sessionId : ''
+  // 工作区的三档语义逐字保留（`null` / `''` / 缺省），面板靠它分档：
+  //   `null` = 写下的时候不在任何项目里；`''` = 显式全局（老档案的偏好）；
+  //   缺省   = 当年还没有这个字段。**注意**：现在它只是会话属性的冗余，
+  //   谁是权威见 `normalizeMemory`——两处说岔了以会话为准。
   return {
     id: makeId(text, input.at),
     kind: input.kind,
@@ -90,45 +83,13 @@ export function makeEntry(input: {
     createdAt: input.at,
     lastAt: input.at,
     because: input.because ?? '',
-    scope,
+    sessionId: session,
     ...(input.seq === undefined ? {} : { seq: input.seq }),
     ...(input.ws === null ? { ws: null } : input.ws === undefined ? {} : { ws: input.ws }),
-    ...(session === undefined ? {} : { sessionId: session }),
     // 缺省 = "听来的"（自动摘句），所以只在 `self` 时写字段：老条目读出来没有它，
     // 按缺省算就是对的，不需要为历史数据补一遍。
     ...(input.origin === undefined ? {} : { origin: input.origin }),
   }
-}
-
-/**
- * 归属层怎么定（v2.0）。
- *
- * 显式给了就用给的；没给就按 `ws` 推——**这是给老调用方与老档案用的降级路径**，
- * 新代码应当直接给 `scope`：
- * - `ws` 是非空字符串 → `workspace`（绑在那个工作区上）；
- * - `ws === null`      → `session`（写的时候没绑工作区，那就是本会话日记的事）；
- * - `ws` 缺省 / 空串   → `global`（关于"人"、跨项目通用；缺省那一档正是"当年没记"的老档案）。
- */
-function resolveScope(scope: MemoryEntry['scope'] | undefined, ws: string | null | undefined): MemoryEntry['scope'] {
-  if (scope !== undefined) return scope
-  if (typeof ws === 'string' && ws !== '') return 'workspace'
-  if (ws === null) return 'session'
-  return 'global'
-}
-
-/**
- * 一条记忆在当前工作区里算不算"本处可见"（v2.0 改成按 `scope` 判，不再猜 ws 的四态）。
- *
- * - `global`：关于"人"、跨项目通用的东西，哪里都可见；
- * - `workspace`：只在它绑定的那个工作区里可见；**工作区未知（`ws` 为空串）时一律不放行**——
- *   宁可少说，也不要把别的项目的细节当成"本处"的；
- * - `session`：本会话日记。它天然只属于一个会话，而 `MemoryState` 本身就是按会话隔离的，
- *   所以这里放行；跨会话要看得见，只能由调用方显式把别的会话的条目传进 `recall`（并会被标 `foreign`）。
- */
-function inScope(entry: MemoryEntry, ws: string): boolean {
-  if (entry.scope === 'global') return true
-  if (entry.scope === 'session') return true
-  return ws !== '' && entry.ws === ws
 }
 
 /** 统一清洗：去掉空白与标点，只留下实词字符。 */
@@ -304,41 +265,15 @@ export function sensitiveReason(text: string): string | null {
   return null
 }
 
-/** 记忆三层拉平成一份（找重复、加固、遗忘都要同时看三层）。 */
+/** 全部记忆条目（一张平表，直接就是它）。 */
 export function allEntries(memory: MemoryState): MemoryEntry[] {
-  return [...memory.short, ...memory.session, ...memory.global]
+  return memory.entries
 }
 
 /**
- * 一条条目的**落脚点键**：同一个落脚点里才算"这件事说过一遍"。
+ * 是否算重复（同一件事的两种说法）。
  *
- * 为什么要分落脚点：同一句话在别的项目里可能有别的意思
- * （"这个项目用 pnpm" 在这个仓库是约定，在别人的仓库是别人的约定），
- * 会话日记同理——两条不同会话写下的"还差测试没跑"不是同一件事。
- */
-export function entryKey(entry: Pick<MemoryEntry, 'scope' | 'ws' | 'sessionId'>): string {
-  if (entry.scope === 'session') return `session:${entry.sessionId ?? ''}`
-  if (entry.scope === 'workspace') return `ws:${entry.ws ?? ''}`
-  return 'global'
-}
-
-/** 按"还没落库"的输入算落脚点键（与 `entryKey` 同一口径）。 */
-function inputKey(scope: MemoryEntry['scope'], ws: string | null | undefined, sessionId?: string): string {
-  if (scope === 'session') return `session:${ws === null && typeof sessionId === 'string' ? sessionId : ''}`
-  if (scope === 'workspace') return `ws:${typeof ws === 'string' ? ws : ''}`
-  return 'global'
-}
-
-/** 老口径的落脚点键：只看工作区（`isDuplicate` 的 `ws` 参数沿用它，保持老调用方行为）。 */
-function wsKey(entryWs: string | undefined | null): string {
-  if (entryWs === undefined || entryWs === '' || entryWs === null) return ''
-  return entryWs
-}
-
-/**
- * 是否算重复（同一件事的两种说法）。三层一起比。
- *
- * `ws` 传了就**只在同一个落脚点里**比：同一句话在别的项目里可能有别的意思
+ * `ws` 传了就**只在同一个工作区里**比：同一句话在别的项目里可能有别的意思
  * （"这个项目用 pnpm" 在这个仓库是约定，在别人的仓库是别人的约定）。
  * 省略 `ws` = 全库比，保持老调用方的行为。
  */
@@ -348,10 +283,18 @@ export function isDuplicate(
   threshold = 0.6,
   ws?: string | null,
 ): boolean {
-  const scope = ws === undefined ? undefined : wsKey(ws)
+  // 2026-11-26：早先这里还有"落脚点键"（会话 / 工作区 / 全局三档）——
+  // 那是分层留下的零件，层没了它就只剩"同一个工作区"这一件事。
+  const key = ws === undefined ? undefined : wsKey(ws)
   return allEntries(memory).some(
-    (entry) => (scope === undefined || wsKey(entry.ws) === scope) && overlap(text, entry.text) >= threshold,
+    (entry) => (key === undefined || wsKey(entry.ws) === key) && overlap(text, entry.text) >= threshold,
   )
+}
+
+/** 老口径的工作区键：空 / 缺省 / null 都算"没绑工作区"。 */
+function wsKey(entryWs: string | undefined | null): string {
+  if (entryWs === undefined || entryWs === '' || entryWs === null) return ''
+  return entryWs
 }
 
 /** `recall_memory` 的工具名。core 与适配层共用这一处，避免两边拼错。 */
@@ -486,155 +429,64 @@ function prepareText(text: string, t: MindTunables, maxChars: number = t.memoryM
   return clean
 }
 
-/** 短期区淘汰时给旧条目打分（hits 必须封顶，见 `pruneShort`）。 */
-function shortScore(e: MemoryEntry): number {
-  return e.importance + Math.min(e.hits, 5) * 0.1
-}
+/**
+ * ⚠️ 分层已**整个删掉**（2026-11-24 删短期层，2026-11-26 删长期库这一层）。
+ *
+ * 用户 2026-11-26 的原话："记忆只做一块，每个会话单独记录记忆，记忆关联到会话"。
+ *
+ * 所以现在只有**一个**写入入口：`remember()`。它没有"该去哪一层"的问题要回答——
+ * 条目就住在写下它的那个会话里。早先那套（`rememberShort` 挑手边 / `appendSession`
+ * 挑日记 / `organizeGlobal` 整理全局 / `solidify` 升格搬家）全是同一个问题的不同补丁，
+ * 而问题的前提（记忆分家）已经不存在了。
+ */
 
 /**
- * 短期区满了怎么淘汰（v2.2 重写）。
+ * 记一条（唯一入口）。
  *
- * 早先只按 `importance + hits*0.1` 排——在真实数据下那套尺子是**永动机**：旧条目攒了几个月的
- * `hits`（无上限，每被想起来一次加一），分数高到新写的一条永远挤不进来。于是"记忆"看起来
- * 在长，实际上从某一刻起再也长不进去了。
+ * 重复判定按**同一个会话 + 同一个工作区**：别的项目里说过一句差不多的话，
+ * 不该拦住这里再记一遍（"这个项目用 pnpm"在别人的仓库是别人的约定）；
+ * 但同一个会话里把同一件事说两遍，只加固、不新增——那是它自己重复了。
  *
- * 现在分两级：**这一段新长出来的先留下**（它们就是此刻在说的事），剩下的名额才给旧条目按
- * 分数（hits 封顶）竞争。新条目要是自己也超过名额，多出来的按写入顺序丢。
+ * 返回同一个引用 = 没写进去（空文本 / 命中敏感闸门 / 这个会话里已有近重复）。
+ * 上层的事件折叠靠 `Object.is` 判断"状态有没有变"，所以这一点必须守住。
  */
-function pruneShort(short: MemoryEntry[], now: number, t: MindTunables): MemoryEntry[] {
-  const fresh = short.filter((e) => now - e.createdAt < DAY)
-  const rest = short.filter((e) => now - e.createdAt >= DAY).sort((a, b) => shortScore(b) - shortScore(a))
-  const keepFresh = fresh.slice(0, t.memoryShortMax)
-  return [...keepFresh, ...rest.slice(0, Math.max(0, t.memoryShortMax - keepFresh.length))]
-}
-
-/** 加进短期记忆。重复的只加固，不新增。 */
-export function rememberShort(memory: MemoryState, input: MemoryInput, t: MindTunables): MemoryState {
+export function remember(memory: MemoryState, input: MemoryInput, t: MindTunables): MemoryState {
   const cap = capFor(input.origin, t)
   const text = prepareText(input.text, t, cap)
-  // 空文本 / 命中敏感闸门都返回**同一个引用**，于是上层的事件折叠不会以为状态变了
-  // （状态机靠 Object.is 做第一层闸门）。
   if (text === null) return memory
 
-  // 同一个落脚点里才算"说过一遍"。别的项目里有一句差不多的话，不能把这一句记成它的
-  // 第二次（hits 会加到别人那条头上），也不能让这一句因为别处说过就不落了库。
-  const key = inputKey(resolveScope(input.scope, input.ws), input.ws, input.sessionId)
-  // 只看短期 + 全局：**会话日记一个字都不改**（REQUIREMENTS §9 的"永不改写旧条目"），
-  // 所以哪怕日记里已经有一句差不多的话，也不拿它当"这条记过了"去加固。
+  const sessionId = typeof input.sessionId === 'string' ? input.sessionId : ''
   const exist =
-    [...memory.short, ...memory.global].find((e) => entryKey(e) === key && overlap(text, e.text) >= 0.6) ?? null
+    memory.entries.find(
+      (e) => e.sessionId === sessionId && wsKey(e.ws) === wsKey(input.ws) && overlap(text, e.text) >= 0.6,
+    ) ?? null
   if (exist) {
-    const bump = (list: MemoryEntry[]) =>
-      list.map((e) =>
-        e.id === exist.id
-          ? {
-              ...e,
-              hits: e.hits + 1,
-              lastAt: input.at,
-              importance: Math.min(e.importance + 0.05, 1),
-            }
-          : e,
-      )
-    return { ...memory, short: bump(memory.short), global: bump(memory.global), updatedAt: input.at }
+    const entries = memory.entries.map((e) =>
+      e.id === exist.id
+        ? { ...e, hits: e.hits + 1, lastAt: input.at, importance: Math.min(e.importance + 0.1, 1) }
+        : e,
+    )
+    return { ...memory, entries, updatedAt: input.at }
   }
 
-  const entry = makeEntry({ ...input, maxChars: cap })
-  let short = [...memory.short, entry]
-  // 短期区有上限：超了按 `pruneShort` 的两级规则淘汰（新的先留，旧的按分数竞争）。
-  if (short.length > t.memoryShortMax) short = pruneShort(short, input.at, t)
-  return { ...memory, short, updatedAt: input.at }
+  const entry = makeEntry({ ...input, sessionId, text, maxChars: cap })
+  // 有条数上限：超了按 `pruneEntries` 淘汰（重要度 + 被取用 + 新近）。
+  // 上限的粒度是**全局总量**——它不该因为换项目就无限膨胀。
+  return { ...memory, entries: pruneEntries([...memory.entries, entry], t), updatedAt: input.at }
 }
 
-/**
- * 按归属层自动挑写入入口：会话层进日记（只增不改），其余进短期池。
- *
- * 折叠层手里只有"这一轮说了什么"，它不知道这条该落哪一层——那是 `resolveScope` 的事。
- * 早先两处写入都直接调 `rememberShort`，于是没选工作区的会话写下的条目被塞进了短期池，
- * 却又带着 `scope: 'session'` 的标签：短期池里混着一条永远不该被全量覆盖的日记，
- * 而真正的日记层是空的（镜头上和面板上看到的就是这样）。
- */
-export function rememberAuto(memory: MemoryState, input: MemoryInput, t: MindTunables): MemoryState {
-  const scope = input.scope ?? resolveScope(input.scope, input.ws)
-  return scope === 'session' ? appendSession(memory, input, t) : rememberShort(memory, input, t)
-}
-
-/**
- * 短期是**全量层**：整份重新算、整个覆盖（REQUIREMENTS §9）。
- *
- * 与 `rememberShort` 的区别：那个是"往手边再放一条"（增量），这个是"这就是我现在
- * 手边该装着的东西"（全量）。差值由调用方算好——短期池本来就是从材料重算出来的。
- */
-export function rewriteShort(memory: MemoryState, inputs: readonly MemoryInput[], at: number, t: MindTunables): MemoryState {
-  const short = buildEntries(inputs, at, t)
-    .filter((entry) => entry.scope !== 'session')
-    .map((entry) => ({ entry, score: entry.importance + entry.hits * 0.1 }))
-    .sort((a, b) => b.score - a.score)
-    .slice(0, t.memoryShortMax)
-    .map((x) => x.entry)
-  return { ...memory, short, updatedAt: at }
-}
-
-/**
- * 把一批"材料"洗净、去重成条目（全量层的公共零件）。
- *
- * 去重只在**同一个落脚点**里比，后到的近重复直接丢掉；`importance` 高的排前面，
- * 保证"同一件事两种说法"留下来的是更重要的那个说法。
- */
-function buildEntries(inputs: readonly MemoryInput[], at: number, t: MindTunables): MemoryEntry[] {
-  const out: MemoryEntry[] = []
-  for (const input of [...inputs].sort((a, b) => (b.importance ?? 0.5) - (a.importance ?? 0.5))) {
-    // 上限也按来源分档：全量层（全局整理 / 短期重算）不许把一条自家总结再切回 160 字
-    const cap = capFor(input.origin, t)
-    const text = prepareText(input.text, t, cap)
-    if (text === null) continue
-    const scope = resolveScope(input.scope, input.ws)
-    const key = inputKey(scope, input.ws, input.sessionId)
-    if (out.some((e) => entryKey(e) === key && overlap(text, e.text) >= 0.6)) continue
-    out.push(makeEntry({ ...input, text, at: input.at ?? at, maxChars: cap }))
-  }
-  return out
-}
-
-/**
- * 会话记忆的**追加**入口（v2.0 的核心写入腿之一）。
- *
- * 语义只有一句：**只 push，绝不改已有条目**（REQUIREMENTS §9：会话记忆是增量追加、永不改写）。
- *
- * 所以这里没有"加固"那一套：同一个落脚点里已经有一句差不多的话，就**直接不写**
- * （返回同一个引用），而不是把旧条目的 hits 加一——旧的那个字，一个都不许动。
- * 重复判定沿用全库同一把尺（二元组重合 ≥ 0.6）。
- */
-export function appendSession(memory: MemoryState, input: MemoryInput, t: MindTunables): MemoryState {
-  // 兜底拼的一段用 `digestMaxChars`（600），不是 `memoryMaxChars`（160）：
-  // 日记里那段话要装下几件事，按 160 切会在半句上断掉。
-  const cap = capFor(input.origin, t)
-  const text = prepareText(input.text, t, cap)
-  if (text === null) return memory
-  const entry = makeEntry({ ...input, text, scope: 'session', maxChars: cap })
-  const key = entryKey(entry)
-  if (memory.session.some((e) => entryKey(e) === key && overlap(text, e.text) >= 0.6)) return memory
-  return { ...memory, session: [...memory.session, entry], updatedAt: input.at }
-}
-
-/**
- * 全局记忆的**整理**入口（v2.0 的另一条写入腿）。
- *
- * 语义是"全量整理成一份"（REQUIREMENTS §9）：传进来的就是整理之后该有的全部，
- * 整份覆盖，不做增量。所以调用方每次给的都是完整清单，不是"这一轮新发现的几条"。
- *
- * 会话层的材料不从这里进（那是 `appendSession` 的事），会直接跳过。
- */
-export function organizeGlobal(
+/** 一批材料洗干净、去重、入库（整理一份清单时用；不覆盖已有条目）。 */
+export function rememberBatch(
   memory: MemoryState,
   inputs: readonly MemoryInput[],
-  at: number,
   t: MindTunables,
 ): MemoryState {
-  const next = pruneLongList(
-    buildEntries(inputs, at, t).filter((entry) => entry.scope !== 'session'),
-    t,
-  )
-  return { ...memory, global: next, updatedAt: at }
+  let next = memory
+  // 按重要度从高到低写：名额不够时留下的是更重要的那个说法
+  for (const input of [...inputs].sort((a, b) => (b.importance ?? 0.5) - (a.importance ?? 0.5))) {
+    next = remember(next, input, t)
+  }
+  return next
 }
 
 /**
@@ -658,75 +510,29 @@ export function rememberGlobal(memory: MemoryState, input: MemoryInput, t: MindT
   return { ...memory, global: pruneLongList(global, t), updatedAt: input.at }
 }
 
-/** 老名字：落进全局库（会话层的材料会自动改走日记那条腿）。 */
-export function rememberLong(memory: MemoryState, input: MemoryInput, t: MindTunables): MemoryState {
-  return rememberGlobal(memory, input, t)
-}
-
-/** 库满了就丢最不重要的（被取回过的、重要的、新的留下）。 */
-export function pruneLongList(long: MemoryEntry[], t: MindTunables): MemoryEntry[] {
-  if (long.length <= t.memoryLongMax) return long
-  return long
+/** 有上限就淘汰最不重要的（被翻到过的、重要的、新的留下）。 */
+export function pruneEntries(list: MemoryEntry[], t: MindTunables): MemoryEntry[] {
+  // 上限是**全局总量**：它不该因为换项目就无限膨胀。
+  if (list.length <= t.memoryLongMax) return list
+  // 淘汰规则按会话分组算，但名额是全局的 —— 这里先按分数排，再切。
+  //
+  // 为什么不用"每个会话各留 N 条"：那样会话一多总量还是涨，
+  // 而这个上限存在的意义就是"别让它把磁盘和上下文撑爆"。
+  return [...list]
     .map((e) => ({ e, score: e.importance * 2 + e.hits * 0.2 }))
     .sort((a, b) => b.score - a.score)
     .slice(0, t.memoryLongMax)
     .map((x) => x.e)
 }
 
-/**
- * 固化：把够格的条目沉淀进跨会话库。这是记忆从"这一段"变成"存起来"的唯一路径。
- *
- * **层源（v2.4 起）：手边 + 本会话日记。**
- * 早先只收手边（`scope !== 'session'`），理由是"日记就是日记，别跑到全局库里串味"；
- * 代价是"在这个会话里被反复取用、或被明确要求记住的事"**永远到不了跨会话库**，
- * 下个会话就真没了——用户把这条列为 v2.4 要做的事（「会话记忆 → 全局的固化
- * （反复出现、或用户明确要求时升级）」）。
- * 防串味的办法不是不收，而是**把出处一起带过去**：升格只改 `scope`，
- * `sessionId` / `ws` / `seq` / 正文一个字都不动——到了跨会话库里，它照样写着这话出自哪个会话。
- *
- * 闸门（DESIGN §22.4「反复被用到、带强烈情绪、或被显式要求」）：
- *   ① 被反复取用：`hits >= 2`（`recall_memory` 取回会加固）；
- *   ② 重要度高 / 显式要求：`importance >= 0.75`（"记住…"这类 agreement 天生 0.85）。
- * 已经在库里的（同 id，或正文重合 ≥0.6）不重复收——**"同一个事实换个说法又写一遍"也算重复**：
- * 那种反复目前只防重、不加固（想加固得靠被取回）。这是已知的留白，不是漏掉的 bug。
- */
-export function solidify(memory: MemoryState, at: number, t: MindTunables): MemoryState {
-  const ready = [...memory.short, ...memory.session].filter((e) => e.hits >= 2 || e.importance >= 0.75)
-  if (ready.length === 0) return memory
-
-  const forgotten = new Set(memory.forgotten)
-  let global = [...memory.global]
-  const promoted = new Set<string>()
-  for (const entry of ready) {
-    if (forgotten.has(entry.id)) continue
-    // 库里已经有同一条（或同一个事实换个说法）：照样把手边那份收走，但不再写第二份。
-    if (!global.some((e) => e.id === entry.id || overlap(e.text, entry.text) >= 0.6)) {
-      global.push({ ...entry, scope: 'global' })
-    }
-    promoted.add(entry.id)
-  }
-  global = pruneLongList(global, t)
-  // **升格是搬走，不是复制**（v2.4.y，用户定的语义）。
-  //
-  // 两层是两种**用途**，不是两份数据：
-  //   · 手边（short）= 每次说话都要装载进上下文的那几条；
-  //   · 跨会话库（global）= 不装载，它想用得自己去查（`recall_memory`）。
-  // 同一条留在两处，会造成三件事：面板上重复出现、额度被占两份、召回时撞见两次。
-  // 之前那版为了让"按层遗忘"分得清而给库里的复制品换了个新 id——那是拿数据重复
-  // 换一个命令的实现便利，代价太大，现在改回"一条记忆只有一个身份"。
-  const keep = (list: MemoryEntry[]): MemoryEntry[] =>
-    promoted.size === 0 ? list : list.filter((entry) => !promoted.has(entry.id))
-  return { ...memory, global, short: keep(memory.short), updatedAt: at }
-}
-
 /** 记忆来自哪一层（检索结果要能说出处，DESIGN §22.6）。 */
-export type MemoryLayer = 'short' | 'session' | 'global'
+export type MemoryLayer = 'session' | 'global'
 
 /** 记忆的检索结果。 */
 export interface RecallHit {
   entry: MemoryEntry
   score: number
-  /** 这条是从哪一层捞出来的：短期 / 会话 / 全局。 */
+  /** 这条是从哪一层捞出来的：会话日记 / 跨会话库。 */
   layer: MemoryLayer
   /**
    * 这条来自**别处**。
@@ -748,20 +554,23 @@ export type RecallScope =
   | 'all'
 
 /**
- * 检索记忆（DESIGN §22.6 的"它自己想起来"那条路，跨库检索）。
+ * 检索记忆（DESIGN §22.6 的"它自己想起来"那条路）。
+ *
  * 打分 = 文本相关（BM25 饱和映射）0.6 + 重要度 0.25 + 新鲜度 0.15（30 天半衰期）。
  * 全部没重合并给一个很低的分时，会返回"想不起来"，而不是硬凑几条。
  *
- * `scope` 决定检索范围（v2.0，默认只读本处，绝不静默串味）：
- * - `'this'`（默认）= 本会话日记 + 全局库；
- * - `'global'` = 只看全局库；
- * - `'all'` = 再加 `others` 里**别的会话**的日记（跨会话必须显式要）。
- * 短期池不在检索范围内：它本来就会被注入，不需要"想起来"。
+ * **树只有三个方向，`pool` 就是这三个方向选哪个：**
+ * - `'session'`（默认）= 只看本会话。想知道"这一段说没说过 X"就用它；
+ * - `'workspace'` = 本工作区下的所有会话（含当前）。跨会话先看简介再进来就是这条；
+ * - `'all'` = 传进来什么就看什么（适配层负责去翻别的会话、别的工作区的文件）。
  *
- * `ws` 传了才做跨工作区判定（省略 = 不过滤、不降权，保持与老调用方兼容）：
+ * 早先这个参数还兼着"层"的意思（`'this'` = 会话 + 全局库）。层没了之后它就是
+ * 一个单纯的**范围**：看得见哪些条目由调用方决定，本函数不猜。
+ *
+ * `ws` 传了才做跨工作区判定（省略 = 不降权，保持与老调用方兼容）：
  * 别的项目的条目分数乘 0.55 并标 `foreign`——**留着可查**，只是排在后面。
  * `ws` 为空串 = 工作区未知：同样**不降权**（不知道自己在哪的时候，
- * 宁可当全局，也不要把一条还没确认属于别处的记忆压下去）。
+ * 宁可不压它，也不要把一条还没确认属于别处的记忆按"外来"处理）。
  */
 export function recall(
   memory: MemoryState,
@@ -769,24 +578,23 @@ export function recall(
   now: number,
   t: MindTunables,
   ws?: string,
-  scope: RecallScope = 'this',
+  scope: RecallScope = 'session',
   others: readonly MemoryEntry[] = [],
 ): RecallHit[] {
-  // 先按 scope 选出候选池，并记住每条来自哪一层（结果要能报出处）
-  const pool: Array<{ entry: MemoryEntry; layer: MemoryLayer; foreign: boolean }> = []
-  if (scope !== 'global') {
-    for (const entry of memory.session) pool.push({ entry, layer: 'session', foreign: false })
-  }
-  for (const entry of memory.global) pool.push({ entry, layer: 'global', foreign: false })
-  if (scope === 'all') {
-    // 别的会话的日记由调用方（适配层读文件）传进来；它们一律算"外来的"。
-    for (const entry of others) pool.push({ entry, layer: 'session', foreign: true })
-  }
+  // 先按范围选出候选池
+  const pool: MemoryEntry[] =
+    scope === 'all'
+      ? [...others]
+      : scope === 'workspace'
+        ? memory.entries
+        : // 'session'：只看本会话。`session` 是"我"的 id——由适配层读到会话头后写进状态。
+          // 早期版本靠"条目带 ws 但没带 session"来猜，现在不猜了，逐字比。
+          memory.entries.filter((entry) => entry.sessionId === memory.session)
   if (pool.length === 0) return []
 
   const hits: RecallHit[] = []
   // 文本分一次把**整个候选池**当语料算：BM25 的 IDF 需要"库"这个分母，逐条算会退化成自造词频
-  const textScores = bm25Scores(query, pool.map((x) => x.entry.text), t.bm25K1, t.bm25B)
+  const textScores = bm25Scores(query, pool.map((x) => x.text), t.bm25K1, t.bm25B)
   for (let i = 0; i < pool.length; i += 1) {
     const { entry, layer, foreign: fromElsewhere } = pool[i] as {
       entry: MemoryEntry
@@ -864,51 +672,15 @@ export function reinforce(memory: MemoryState, ids: string[], at: number): Memor
         ? { ...e, hits: e.hits + 1, lastAt: at, importance: Math.min(e.importance + 0.05, 1) }
         : e,
     )
-  // **三层都要过**（v2.4 补）：早先只加固 global 与 short，于是"会话日记里的条目被想起来"
-  // 从来没记过账——`hits` 永远是 0，而 v2.4 的"被反复取用才升格"正靠它。同一类事故
-  // （少写一层就静默失效）在这个项目里出过三次了，改这里时照 `withoutForgotten` 的写法三层都列出来。
+  // **两层都要过**（2026-11-24 短期层删掉之后只剩两层）。
+  // 这一类事故（少写一层就静默失效）在这个项目里出过三次，
+  // 改这里时照 `withoutForgotten` 的写法两层都列出来。
   return {
     ...memory,
-    short: bump(memory.short),
     session: bump(memory.session),
     global: bump(memory.global),
     updatedAt: at,
   }
-}
-
-/**
- * 短期记忆的展示文本（进提示词与 /mind）。
- *
- * `ws` 传了就只给"本工作区 + 全局"的条目——别的项目的细节不该在注入里串味；
- * 省略 `ws` = 不过滤（向后兼容：`/mind` 这类"我全都要看"的地方仍然看得到全部）。
- *
- * `rotation` 治的是"别每轮都看同几条"：前 `pinned` 条**常驻**（按分数取，实际就是约定与偏好
- * 这类每轮都得知道的事），剩下的名额在其余条目里做**滑动窗口**——`offset` 传这个会话的回合数，
- * 每回合窗口往前挪一格，一轮一轮地翻，总能翻到。不轮换的话，库里剩下的条目永远不会出现在模型眼前。
- * 省略 `rotation` = 老的"取前 limit 条"（`/mind`、面板概览这类要看"最重要的几条"的地方）。
- */
-export function describeShort(
-  memory: MemoryState,
-  limit: number,
-  ws?: string,
-  rotation?: { offset?: number; pinned?: number },
-): string[] {
-  const visible = memory.short
-    .filter((e) => ws === undefined || inScope(e, ws))
-    .map((e) => ({ e, score: e.importance + e.hits * 0.1 }))
-    .sort((a, b) => b.score - a.score)
-
-  const pinned = Math.max(0, Math.min(rotation?.pinned ?? 0, limit))
-  const head = visible.slice(0, pinned)
-  const rest = visible.slice(pinned)
-  const room = Math.max(0, limit - head.length)
-  let windowed = rest.slice(0, room)
-  if (room > 0 && rest.length > room) {
-    const span = rest.length
-    const start = (((rotation?.offset ?? 0) % span) + span) % span
-    windowed = [...rest.slice(start), ...rest.slice(0, start)].slice(0, room)
-  }
-  return [...head, ...windowed].map((x) => `[${KIND_LABEL[x.e.kind]}] ${x.e.text}`)
 }
 
 /** 记忆层概览。 */
@@ -916,10 +688,11 @@ export function describeMemory(memory: MemoryState): string[] {
   const byKind = new Map<MemoryEntry['kind'], number>()
   for (const e of memory.global) byKind.set(e.kind, (byKind.get(e.kind) ?? 0) + 1)
   const parts = [...byKind.entries()].map(([k, n]) => `${KIND_LABEL[k]} ${n}`)
+  // 2026-11-24：短期层删掉，这里只剩两层。措辞也要跟着改——
+  // 还写"短期（会注入）"就是骗人：现在**什么都不注入**。
   const lines = [
-    `短期（会注入）：${memory.short.length} 条`,
     `本会话（日记，只增不改）：${memory.session.length} 条`,
-    `全局（要主动查）：${memory.global.length} 条${parts.length > 0 ? `（${parts.join('、')}）` : ''}`,
+    `全局（不注入，要主动查）：${memory.global.length} 条${parts.length > 0 ? `（${parts.join('、')}）` : ''}`,
   ]
   // 划掉过几条也如实说：遗忘是它的一部分，不该看不见
   if (memory.forgotten.length > 0) lines.push(`已遗忘：${memory.forgotten.length} 条`)
@@ -995,7 +768,7 @@ export function findEntries(memory: MemoryState, query: string, limit: number): 
 }
 
 /**
- * 遗忘：把这些 id 从短期与长期里都删掉，并记进遗忘名单。
+ * 遗忘：把这些 id 从日记与长期库里都删掉，并记进遗忘名单。
  *
  * 主动遗忘是"像人"的一部分（有些事就是不该一直记着），但它必须**可重放**：
  * 模型通过 `forget_memory` 工具说忘掉，那次调用就在日志里，折叠时删掉即可。
@@ -1003,15 +776,11 @@ export function findEntries(memory: MemoryState, query: string, limit: number): 
 export function forgetEntries(memory: MemoryState, ids: string[], at: number): MemoryState {
   if (ids.length === 0) return memory
   const idSet = new Set(ids)
-  const short = memory.short.filter((entry) => !idSet.has(entry.id))
   const session = memory.session.filter((entry) => !idSet.has(entry.id))
   const global = memory.global.filter((entry) => !idSet.has(entry.id))
-  const changed =
-    short.length !== memory.short.length ||
-    session.length !== memory.session.length ||
-    global.length !== memory.global.length
+  const changed = session.length !== memory.session.length || global.length !== memory.global.length
   // 名单也要更新：那条可能已经不在库里了，但记下来能让"同一份档案被别的会话接管"时不再长回来
   const forgotten = [...new Set([...memory.forgotten, ...ids])].slice(-500)
   if (!changed && forgotten.length === memory.forgotten.length) return memory
-  return { ...memory, short, session, global, forgotten, updatedAt: at }
+  return { ...memory, session, global, forgotten, updatedAt: at }
 }

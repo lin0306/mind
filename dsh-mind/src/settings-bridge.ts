@@ -562,26 +562,16 @@ export function registerSettingsBridge(ctx: MindContext): void {
     }
 
     /**
-     * 关掉宿主的**自动**配置表单。
-     *
-     * 理由：我们自己在设置面板里挂了一页（`settings.section`），29 个字段两边都画就是两份一样的表单，
-     * 而且它们的保存路径不同——用户在自动表单里改完，回头看我们这页还是旧值，那是真的会让人以为没保存。
-     * 留着 `settings` 的读写（`describe`/`update`）不受影响：关掉的只是"宿主替我画表单"。
-     * 代价写在报告里：万一客户端半边没加载，UI 上就没有可编辑的入口了（配置文件仍然照常生效）。
-     */
-    try {
-      const configure = settings.configure
-      if (typeof configure === 'function') {
-        const fiber = (ctx as { fiber?: unknown }).fiber
-        const turnOff = (): void => {
-          configure.call(settings, { auto: false }, fiber)
-        }
-        if (typeof scope.effect === 'function') scope.effect(turnOff, 'dsh-mind 关掉宿主自动表单')
-        else turnOff()
-      }
-    } catch (error) {
-      warn(ctx, '[dsh-mind] 关掉宿主自动表单失败（不影响设置页读写）', error)
-    }
+ * ⚠️ 这里**不要**调 `settings.configure({ auto: false })`。
+ *
+ * 2026-11-23 真机发现：那段代码的本意是"我们自己挂了一页，别让宿主再画一份"，
+ * 结果关掉之后 **`describe()` 里就再也没有我们这一条**，于是命名空间认不出来、
+ * 整页变成"设置里还没有「心念」这一条记录，这一页暂时存不进去"——
+ * 为了少一份重复表单，把唯一能用的那份也关死了。
+ *
+ * 取舍很清楚：**能让用户改配置** 比 **界面不重复** 重要。
+ * 宿主那边多一份自动表单就多一份，两边改的是同一份 Config，不会分叉。
+ */
 
     bridge.face = makeSettingsFace(settings, hint)
     bridge.reason = match === undefined ? '设置里还没有「心念」这一条记录，这一页暂时存不进去。' : ''

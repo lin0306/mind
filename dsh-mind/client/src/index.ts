@@ -75,15 +75,29 @@ interface MindView {
     warmth: number
     directness: number
     initiative?: number
+    /** 较真：验不验（2026-11-23 新增；旧宿主不送）。 */
+    rigor?: number
+    /** 认错速度（2026-11-23 新增；旧宿主不送）。 */
+    candor?: number
     drift: number
   }
   /** 候选中的自我认知（旧宿主不送就是空）。 */
   voiceTraits?: { label: string; hits: number; spanDays: number }[]
   /** 它自己写的人设自述（后加；旧宿主不送就是 undefined）。null = 还没写过。 */
   selfPortrait?: { text: string; at: number } | null
-  shortMemory: MemoryRowView[]
-  /** 手边记忆按项目分好的组（后加；旧宿主只给 `shortMemory`，那时退回平铺）。 */
-  shortGroups?: MemoryGroupView[]
+  /** 下一步要做什么（行动卡，后加）。 */
+  nextAction?: string | null
+  /** 在做什么（行动卡，后加）。 */
+  intent?: string | null
+  /** 卡在哪（行动卡，后加）。 */
+  blocker?: string | null
+  /** 性格五维（后加）：数值 + 证据条数。 */
+  character?: { key: string; label: string; value: number; evidence: number }[]
+  /** 最近的情境转变（后加）：表达层用它决定"这一轮能不能说句人话"。 */
+  expressEpisodes?: { kind: string; at: number; word?: string }[]
+  /** 动作日志（后加）：做过什么，不可变。 */
+  actions?: { id: string; what: string; why: string; verify: string; impact: string; at: number }[]
+  // `shortMemory` / `shortGroups` 已删（2026-11-24 短期层删掉，面板没有那两张卡了）
   longGroups: MemoryGroupView[]
   memoryKinds: { kind: string; label: string; count: number }[]
   /** 本会话日记：只增不改，最多最近几条（后加；旧宿主不送）。 */
@@ -401,12 +415,15 @@ function RoseChart(props: {
   // 半径 112 在 560 宽的画布里只占 20%，看着就是缩在中间一小团。
   // 比例按"卡片内宽 ≈ 500、图区高 ≈ 380"来定：圆直径顶到高度的八成，
   // 左右各留 100 给引线和标签。宽高比要贴近卡片，否则 SVG 等比缩放又会留边。
-  const w = 500
-  const hgt = 380
+  // 尺寸比第一版小了一大截（2026-11-24 用户："图表的样式，太大了"）。
+  // 500×380 的圆在卡片里占掉大半屏，读者要滚才能看到下面的数——而这张图只是"此刻有什么情绪"，
+  // 不值这么多地方。现在 320×240：一眼能看完，卡片里剩下的空间留给行动卡与数值条。
+  const w = 320
+  const hgt = 240
   const cx = w / 2
   const cy = hgt / 2
-  const r0 = 36
-  const rMax = 150
+  const r0 = 22
+  const rMax = 88
   const words = props.words.length > 0 ? props.words : props.points.map((point) => point.word)
   const gap = 0.02
   const start = -Math.PI / 2
@@ -519,8 +536,8 @@ function RoseChart(props: {
             x: label.x,
             y: y + 3,
             // 字号按 viewBox 单位给：图会被缩放到卡片宽，所以要比"屏幕目标字号"大一号。
-            // 15 号 + 深灰（#6b7280 那一档）——原来 13 号配浅灰，视力差一点就糊了。
-            fontSize: 15,
+            // 12 号 + 深灰（#6b7280）：图缩到 320 宽之后，15 号会把标签挤到圆外。
+            fontSize: 12,
             fill: '#6b7280',
             textAnchor: label.side > 0 ? 'start' : 'end',
             ...hoverTip(linesOf(label.word)),
@@ -581,13 +598,14 @@ function RoseChart(props: {
 function RadarChart(props: {
   axes: { label: string; value: number; note?: string; tip?: string[] }[]
 }): unknown {
-  // 画布要比圆大一圈：三个轴端外侧都要放"名字 + 数值"，按 240 见方的话左右两个标签会出界
-  // 同玫瑰图：比例贴近卡片、半径按高度算，别让三角缩在中间
-  const w = 500
-  const hgt = 380
+  // 画布比圆大一圈：轴端外侧要放"名字 + 数值"，太小的话左右两个标签会出界。
+  // 2026-11-24 整体缩小（用户："图表的样式，太大了"）：原来 500×380 在这张卡里占掉半屏，
+  // 六根轴的信息量撑不起这么多地方。现在 360×300，一眼看完。
+  const w = 360
+  const hgt = 300
   const cx = w / 2
   const cy = hgt / 2 + 6
-  const rMax = 132
+  const rMax = 96
   const n = Math.max(3, props.axes.length)
   const angle = (index: number): number => -Math.PI / 2 + (Math.PI * 2 * index) / n
   const pt = (index: number, value: number): [number, number] => {
@@ -944,8 +962,6 @@ function normalizeView(view: MindView): MindView {
     ...view,
     emotions: Array.isArray(view.emotions) ? view.emotions : [],
     sections: Array.isArray(view.sections) ? view.sections : [],
-    shortMemory: Array.isArray(view.shortMemory) ? view.shortMemory : [],
-    shortGroups: Array.isArray(view.shortGroups) ? view.shortGroups : [],
     longGroups: Array.isArray(view.longGroups) ? view.longGroups : [],
     memoryKinds: Array.isArray(view.memoryKinds) ? view.memoryKinds : [],
     sessionMemory: Array.isArray(view.sessionMemory) ? view.sessionMemory : [],
@@ -1266,8 +1282,8 @@ function MindPage(props: { sessionId?: string; ctx?: ClientCtx }): unknown {
    * tab 先把用途分开，块内再折叠（`Fold`）——层级只有两级，不玩第三级。
    */
   const [tab, setTab] = react.useState<string>('now')
-  const tabNow: unknown[] = []
-  const tabThink: unknown[] = []
+  // 两页（2026-11-25 用户："一个 tab 是数据统计类的，一个是文字类的记忆等数据"）
+  const tabData: unknown[] = []
   const tabMemory: unknown[] = []
   const body: unknown[] = []
   if (!seen) {
@@ -1330,6 +1346,28 @@ function MindPage(props: { sessionId?: string; ctx?: ClientCtx }): unknown {
               `最强 ${strongest.word} ${strongest.strength.toFixed(2)}`,
             ),
       ),
+      // ── 行动卡（2026-11-23 第三期）：先给人看"它打算干什么" ──
+      // 这一段原来只有情绪与心境——读者知道它什么心情，但不知道它在做什么。
+      view.nextAction === undefined && view.blocker === undefined && view.intent === undefined
+        ? null
+        : h(
+            'div',
+            { key: 'action-card', style: S.actionCard },
+            h('span', { key: 'l', style: S.actionLabel }, '它在做什么'),
+            h(
+              'div',
+              { key: 'b', style: S.actionBody },
+              view.intent === undefined || view.intent === null
+                ? null
+                : h('div', { key: 'i' }, view.intent),
+              view.nextAction === undefined || view.nextAction === null
+                ? h('span', { key: 'none', style: S.sub }, '还没写下下一步。')
+                : h('div', { key: 'n' }, `下一步：${view.nextAction}`),
+              view.blocker === undefined || view.blocker === null
+                ? null
+                : h('div', { key: 'bk', style: S.actionBlocker }, `卡在哪：${view.blocker}`),
+            ),
+          ),
       points.length > 0
         ? h(RoseChart, { key: 'rose', words: view.emotionWords ?? [], points: view.emotions })
         : h('p', { key: 'calm', style: S.sub }, '此刻没有情绪在。'),
@@ -1412,6 +1450,52 @@ function MindPage(props: { sessionId?: string; ctx?: ClientCtx }): unknown {
       ),
       voice === undefined
         ? h('p', { key: 'stale', style: S.hint }, STALE_HOST)
+        : null,
+      // ── 人格五维：**从行为算出来的**，不是它自己说的（2026-11-23）──
+      // 每条带证据数：证据 <3 就标"证据不足"。一两次行为就定性，比不写更糟。
+      (view.character ?? []).length === 0
+        ? null
+        : h(
+            'div',
+            { key: 'bigfive' },
+            h(
+              'h3',
+              { key: 'bh', style: S.groupTitle },
+              '它是个什么样的人',
+              h(Tip, {
+                key: 'tip',
+                lines: [
+                  '这五条**不是它自己说的**，是从它实际做的事里数出来的。',
+                  '比如"较真"看的是：说完成之前到底跑没跑测试。',
+                  '证据不到 3 条就标"证据不足"——一两次行为定不了性，也不会进注入。',
+                ],
+              }),
+            ),
+            h(
+              'div',
+              { key: 'bars', style: S.bars },
+              ...(view.character ?? []).map((axis) =>
+                h(Bar, {
+                  key: axis.key,
+                  name: axis.label,
+                  value: axis.value,
+                  // 一条刻线在 0.5：那是"还不知道它是什么样的人"，不是"中等偏上"
+                  tick: 0.5,
+                  fmt: () => (axis.evidence < 3 ? '证据不足' : axis.evidence >= 10 ? '证据充足' : `${axis.evidence} 条证据`),
+                  tip: [
+                    `${axis.label}：${axis.value.toFixed(2)}（0.50 等于"还不知道"）。`,
+                    axis.evidence < 3
+                      ? `证据只有 ${axis.evidence} 条，还不够下结论——所以它不会出现在注入里。`
+                      : `已经有 ${axis.evidence} 条证据，够定性了。`,
+                  ],
+                }),
+              ),
+            ),
+          ),
+      // ── 沟通风格：六根轴（各管一件事，没有"综合分"）──
+      // 用雷达是因为这是**少数固定轴**；五维那条用条，因为要同时看证据数。
+      voice === undefined
+        ? null
         : h(RadarChart, {
             key: 'radar',
             axes: [
@@ -1456,22 +1540,63 @@ function MindPage(props: { sessionId?: string; ctx?: ClientCtx }): unknown {
                   '谁在推它：你追问 → 多给一层；你打断 → 说明多嘴了，收着点。',
                 ],
               },
+              {
+                label: '较真',
+                // 旧宿主没有这两根（2026-11-23 新增）：按出厂 0.5 显示
+                value: voice.rigor ?? 0.5,
+                note: voiceWord(voice.rigor ?? 0.5, '交付就算', '没验证不算完'),
+                tip: [
+                  `较真：交付就算，还是没验证不算完。现在是 ${(voice.rigor ?? 0.5).toFixed(2)}。`,
+                  '低（0.3）：改完就说好了；高（0.7）：非跑一遍不算完。',
+                  '**谁在推它：它自己的行为**——每次跑测试/校验往上抬一点；每次空口说"完成了"往下压一点。',
+                  '所以这根轴跟"它说自己多认真"无关，只看它实际验没验。',
+                ],
+              },
+              {
+                label: '认错',
+                value: voice.candor ?? 0.5,
+                note: voiceWord(voice.candor ?? 0.5, '先解释', '立刻认'),
+                tip: [
+                  `认错速度：先解释，还是立刻认。现在是 ${(voice.candor ?? 0.5).toFixed(2)}。`,
+                  '低（0.3）：先说明原委；高（0.7）：该认的直说，不解释过多。',
+                  '谁在推它：你明确说"这是你弄错的" → 往上抬；被否之后还硬顶 → 往下压。',
+                ],
+              },
             ],
           }),
-      // 四根轴各管一件不同的事，得写出来——否则看着像三个重复的东西
+      // 六根轴各管一件不同的事，得写出来——否则看着像几个重复的东西
       voice === undefined
         ? null
         : h(
             'p',
             { key: 'voicenote', style: S.sub },
-            '四条轴出厂都是 0.50，偏离多少就是最近几轮改了多少：说多少 / 什么口气 / 什么顺序 / 给多大范围。它们之间没有"综合分"。',
+            '六条轴出厂都是 0.50：说多少 / 什么口气 / 什么顺序 / 给多大范围 / 验不验 / 认不认错。它们之间没有"综合分"。',
           ),
-      // 它怎么看自己：写过就显示原文（那是它的话，不是规则拼的）
+      // 它怎么看自己：**文字**，所以放到「记忆」那一页（2026-11-25 按用户的话重排：
+// 一页是数据统计，一页是文字类的东西）。
+      h(
+        'ul',
+        { key: 'u', style: S.list },
+        // 「语气：…」那一行在有饼图时不重复画——同一个数两处出现（一处饼、一处文字），
+        // 反而看不出哪个是准的。饼图缺失（旧宿主）时它还是唯一的信息源，照旧显示。
+        ...asLines(
+          linesOf('人设').filter(
+            (line) =>
+              // 「语气」那行在雷达已经在画时不重复列
+              !(voice !== undefined && line.startsWith('语气')),
+          ),
+          'p',
+        ),
+      ),
+    )
+
+    /** 「它怎么看自己」那块（文字），给「记忆」页用。 */
+    const portraitCard =
       portrait === null
         ? h(
             'p',
             { key: 'portrait-empty', style: S.sub },
-            '它还没写过"我是谁"。注入里用的是按四条轴拼出来的规则文案。',
+            '它还没写过"我是谁"。注入里用的是按六条轴拼出来的规则文案。',
           )
         : h(
             'div',
@@ -1484,153 +1609,94 @@ function MindPage(props: { sessionId?: string; ctx?: ClientCtx }): unknown {
               portraitDays <= 0 ? '今天写的' : `${portraitDays} 天前写的`,
               portraitDays > 7 ? '——已经一周了，要是它变了就该重写一段' : '',
             ),
-          ),
-      (view.voiceTraits ?? []).length === 0
-        ? null
-        : h(
-            'div',
-            { key: 'traits' },
-            h('h3', { key: 'th', style: S.groupTitle }, '候选自我认知'),
-            h(
-              'ul',
-              { key: 'tu', style: S.bulletList },
-              // 每条**两行**、带项目符号：一行的话只剩半句，读者会以为这里只有一条
-              //（用户原话："我还以为是一条或者两条，结果你这一行是一条"）。
-              ...(view.voiceTraits ?? []).map((trait, index) =>
-                h(
-                  'li',
-                  {
-                    key: `tr${index}`,
-                    // 圆点是 li 自己的（list-item），两行截断交给里面的 span——
-                    // 两者不能塞进同一个元素：`display: list-item` 和 `-webkit-box` 打架。
-                    // 所以这里**不套 S.line**（它就是 -webkit-box），只给 list-item。
-                    style: { display: 'list-item', listStyleType: 'disc', marginBottom: '5px' },
-                    // 两行装得下就不弹：短条目弹出同一段话只是挡视线
-                    ...hoverTipIfClamped([
-                      trait.label,
-                      `它这么表现过 ${trait.hits} 次${trait.spanDays >= 1 ? `，前后跨了 ${trait.spanDays} 天` : ''}——还不足以写进"我是谁"`,
-                    ]),
-                  },
-                  h('span', { key: 't', style: S.clamp2 }, trait.label),
-                  h(
-                    'span',
-                    { key: 'm', style: { ...S.memMeta, marginLeft: '6px' } },
-                    `见过 ${trait.hits} 次${trait.spanDays >= 1 ? ` / 跨 ${trait.spanDays} 天` : ''}`,
-                  ),
-                ),
-              ),
-            ),
-          ),
-      h(
-        'ul',
-        { key: 'u', style: S.list },
-        // 「语气：…」那一行在有饼图时不重复画——同一个数两处出现（一处饼、一处文字），
-        // 反而看不出哪个是准的。饼图缺失（旧宿主）时它还是唯一的信息源，照旧显示。
-        ...asLines(
-          linesOf('人设').filter(
-            (line) =>
-              // 「语气」那行在雷达已经在画时不重复列
-              !(voice !== undefined && line.startsWith('语气')) &&
-              // 候选列表已经展开时，不再重复那行"N 条"汇总；旧宿主没送列表时它才兜底
-              !((view.voiceTraits ?? []).length > 0 && line.startsWith('候选自我认知')),
-          ),
-          'p',
-        ),
-      ),
-    )
+          )
 
-    // 两张卡并排：宽屏一左一右，窄屏自己折成上下（auto-fit）
-    tabNow.push(h('div', { key: 'row1', style: S.row }, nowCard, personaCard))
+    // ⚠️ 这里原来有一块「候选自我认知」（`voiceTraits`）。
+    // 2026-11-23 删掉：那批东西是**从它自己说的话里提炼**的（`observeSelfStatement`），
+    // 于是列表里全是"用户看截图挑细节，说明要的是肉眼可验证的一致性"这种——
+    // 那是它对某个任务的判断，不是性格。把它当成"自我认知"展示，等于把自评当成了证据。
+    // 现在"它是个什么样的人"由上面的五维回答，证据来自**实际行为**。
 
-    // ── ③ 当前想法：手边搁着的事，**按项目折叠**（折叠标题就是项目路径）+ 它自己写下的 ──
+    // 「数据」一页：**两张卡并排**（一行两个）。
     //
-    // 为什么把短期记忆从"记忆"那张卡里挪出来：它不是"存下来的东西"，而是此刻手上握着的。
-    // 为什么还要按项目折叠：短记忆跟着档案跨会话活下来，别的项目里说过的话也可能躺在这里。
-    // 以前只写「这个项目的 6 条」，用户没法知道是哪个项目——标题直接写路径。
-    const shortFolds: unknown[] = (() => {
-      const groups = view.shortGroups ?? []
-      if (groups.length === 0) {
-        // 旧宿主（没送 shortGroups）：退回平铺，别让这张卡空着
-        return [
-          h(
-            'ul',
-            { key: 'u', style: S.memList },
-            ...view.shortMemory.map((entry, index) => h(MemoryRow, { key: `e${index}`, entry })),
-          ),
-        ]
-      }
-      return groups.map((group, index) => {
-        const head = groupHeadOf(ctx, group)
-        return h(
-          Fold,
-          {
-            key: `f${index}`,
-            id: `f${index}`,
-            title: head.title,
-            badge: head.badge,
-            count: group.count,
-            note: FOLD_NOTE[group.scope] ?? FOLD_NOTE.here,
-            defaultOpen: index === 0,
-          },
-          group.entries.length > 0
-            ? [
-                h(
-                  'ul',
-                  { key: 'u', style: S.memList },
-                  ...group.entries.map((entry, inner) => h(MemoryRow, { key: `e${inner}`, entry })),
-                ),
-              ]
-            : [h('p', { key: 'none', style: S.foldNote }, '这组现在空着。')],
-        )
-      })
-    })()
-    tabThink.push(
+    // 2026-11-25 用户："图表直接铺满，就会很大，得改成一行两个或者是几个的样式才行"。
+    // 之前每张图独占整行、缩放到卡片满宽，于是每张都撑到 300+px 高，一屏看不完两个数。
+    // 现在用 `auto-fit` 网格：宽屏一行两个，窄屏自己折成一列。
+    tabData.push(h('div', { key: 'grid', style: S.chartGrid }, nowCard, personaCard))
+
+    // ── ③ 内心记录：**文字**，归「记忆」页 ──
+    //
+    // 「想法」这个 tab 2026-11-24 就删掉了。2026-11-25 按用户的话再分一次类：
+    // 「数据」页只放数值与图表，「记忆」页放所有**文字**——内心记录、自述、动作日志、
+    // 长期记忆、日记。
+    tabMemory.push(
       h(
         'section',
         { key: 'mind', style: S.card },
-        h('h2', { key: 'h', style: S.cardTitle }, '当前想法'),
+        h('h2', { key: 'h', style: S.cardTitle }, '内心记录'),
         h(
           'p',
           { key: 'sub', style: S.sub },
-          '每次说话都会带上这几条——都是它自己写下来的，不会抄你的原话。' +
-            '够重要的会被收进「记忆」，那之后就不再自动带上，它想用会自己去翻。',
+          '都是它自己写下来的，不会抄你的原话。每次说话都会带上。',
         ),
-        ...shortFolds,
         h('h3', { key: 'th', style: S.groupTitle }, thoughtTitle(view)),
+        // 行动卡：把它写下的"下一步 / 卡在哪"摆出来。
+        // 这两条是 2026-11-23 新加的，`linesOf('思想')` 里还没有它们（那是 core 的措辞），
+        // 而它们在注入里是**最有用**的两行，面板上不该看不见。
+        view.nextAction === undefined || view.nextAction === null
+          ? null
+          : h('p', { key: 'na', style: S.actionLine }, `下一步：${view.nextAction}`),
+        view.blocker === undefined || view.blocker === null
+          ? null
+          : h('p', { key: 'bk', style: { ...S.actionLine, ...S.actionBlocker } }, `卡在哪：${view.blocker}`),
         h('ul', { key: 'u', style: S.list }, ...asLines(linesOf('思想'), 't')),
       ),
     )
 
-    // ── ③b 本会话日记：只增不改（v2.0 新的一层）──
-    //
-    // 为什么单独一张卡：它的更新方式和另外两层不一样——只往后加、永不改写旧条目，
-    // 所以"这条为什么改不了"必须写在它自己身上，混进别的卡就解释不清。
+    // 「它怎么看自己」紧跟在内心记录后面：都是**它自己写的字**，放在一起读才连贯
+    if (portraitCard !== null) tabMemory.push(h('section', { key: 'portrait-card', style: S.card }, portraitCard))
+
+    // ── ③b 本会话日记：进「记忆」tab 最后一块（它就是"这一段做过什么"）──
     const diary = view.sessionMemory ?? []
-    // 日记默认收起：它是最"流水账"的一层，占地方但不常看
-    tabThink.push(
+
+    // ── ④ 记忆页的三块，顺序按"问什么"排（2026-11-24 重排）──
+    //
+    //  1. 做过什么（动作日志）——"它到底动过哪些手"，最该先看到，且**不可变**
+    //  2. 长期记忆（跨会话库）  ——"它记得哪些规矩与事实"，不注入、只能查
+    //  3. 本会话日记            ——"这一段发生过什么"，最流水账，收在最下面
+    //
+    // 以前日记夹在中间、动作日志在最后：读者先看到一堆流水账，最该看的"做过什么"要滚到底。
+    const actions = view.actions ?? []
+    tabMemory.push(
       h(Fold, {
-        key: 'diary',
-        id: 'diary',
-        title: '本会话日记',
-        count: diary.length,
+        key: 'actions',
+        id: 'actions',
+        title: '做过什么（动作日志）',
+        count: actions.length,
         note:
-          '这段对话的流水账：只往后加、不改旧条目。换个会话就看不到；'
-          + '别的会话的日记它也能翻，但要它主动去查。',
-        defaultOpen: false,
+          '不可变：写进去就不改。要推翻它是另记一条，而不是把这条改掉——'
+          + '这样"当时做了什么"和"现在认为什么"才分得开。它不注入上下文，只能靠查。',
+        // 少的时候直接摊开（就那几条，折叠起来等于藏起来）；多了才收
+        defaultOpen: actions.length > 0 && actions.length <= 3,
         children:
-          diary.length > 0
-            ? [
-                h(
-                  'ul',
-                  { key: 'u', style: S.memList },
-                  ...diary.map((entry, index) => h(MemoryRow, { key: `e${index}`, entry })),
-                ),
-              ]
-            : [h('p', { key: 'none', style: S.sub }, '它还没写日记。攒够一段、或者这段对话结束时才会写。')],
+          actions.length > 0
+            ? actions
+                .slice(-12)
+                .reverse()
+                .map((item, index) =>
+                  h(
+                    'div',
+                    { key: `a${index}`, style: S.actionItem },
+                    h('div', { key: 'w', style: S.actionWhat }, item.what),
+                    h('div', { key: 'y', style: S.sub }, `为什么：${item.why}`),
+                    h('div', { key: 'v', style: S.sub }, `怎么验的：${item.verify}`),
+                    h('div', { key: 'i', style: S.sub }, `影响面：${item.impact}`),
+                  ),
+                )
+            : [h('p', { key: 'none', style: S.sub }, '还没记过。它在真干了活之后会用 inner_note 记一条（四要素齐全才记）。')],
       }),
     )
 
-    // ── ④ 记忆：短期按这个会话、长期按项目分组 ──
     const kindSlices = view.memoryKinds.map((item, index) => ({
       label: item.label,
       value: item.count,
@@ -1693,14 +1759,43 @@ function MindPage(props: { sessionId?: string; ctx?: ClientCtx }): unknown {
         }),
       ),
     )
+
+    // 第三块：本会话日记（最流水账，收在最下面，默认收起）
+    //
+    // 为什么单独一张：它的更新方式和别的层不一样——只往后加、永不改写旧条目，
+    // 所以"这条为什么改不了"必须写在它自己身上，混进别的卡就解释不清。
+    tabMemory.push(
+      h(Fold, {
+        key: 'diary',
+        id: 'diary',
+        title: '本会话日记',
+        count: diary.length,
+        note:
+          '这段对话的流水账：只往后加、不改旧条目。换个会话就看不到；'
+          + '别的会话的日记它也能翻，但要它主动去查。',
+        defaultOpen: false,
+        children:
+          diary.length > 0
+            ? [
+                h(
+                  'ul',
+                  { key: 'u', style: S.memList },
+                  ...diary.map((entry, index) => h(MemoryRow, { key: `e${index}`, entry })),
+                ),
+              ]
+            : [h('p', { key: 'none', style: S.sub }, '它还没写日记。攒够一段、或者这段对话结束时才会写。')],
+      }),
+    )
   }
 
   // 刻度说明改成标题右侧那个小问号了（常驻一张"数值怎么读"卡太长，也没人愿意每次往下翻）。
   // 浮层必须是**页面根部的最后一个孩子**：留在卡片里会被卡片的层叠上下文压住，
   // 于是"显示在饼状图下方"（真机上就是这样）。见 `tipLayer` 上面的说明。
   const TAB_LIST = [
-    { id: 'now', label: '此刻', items: tabNow },
-    { id: 'think', label: '想法', items: tabThink },
+    // 两页（2026-11-25 用户定的分法）：
+    //   「数据」= 数值与图表（情绪环形图、心境三条、性格五维、六轴雷达）
+    //   「记忆」= 所有文字（内心记录、它怎么看自己、做过什么、长期库、日记）
+    { id: 'data', label: '数据', items: tabData },
     { id: 'memory', label: '记忆', items: tabMemory },
   ]
   const current = TAB_LIST.find((item) => item.id === tab) ?? (TAB_LIST[0] as (typeof TAB_LIST)[number])
@@ -1836,6 +1931,20 @@ const S: Record<string, Record<string, unknown>> = {
   cardTitle: { margin: '0 0 8px', fontSize: '13px', fontWeight: 600, opacity: 0.9 },
   // 两张卡并排：宽度够就一左一右，不够就自己折成上下（auto-fit，不用管窗口多宽）
   row: { display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(300px, 1fr))', gap: '12px', marginTop: '12px' },
+  /**
+   * 「数据」页的图表网格：**一行两个**（窄屏自己折成一列）。
+   *
+   * 2026-11-25 用户："图表直接铺满，就会很大，得改成一行两个或者是几个的样式才行"。
+   * 之前每张 SVG 都缩放到卡片满宽，一屏看不完两个数；现在 `minmax(300px, 1fr)`：
+   * 容器够宽就并排两个，不够就一列——不用写断点，也不会挤成一条缝。
+   */
+  chartGrid: {
+    display: 'grid',
+    gridTemplateColumns: 'repeat(auto-fit, minmax(300px, 1fr))',
+    gap: '12px',
+    marginTop: 0,
+    alignItems: 'start',
+  },
   hint: { margin: '12px 0 0', fontSize: '12px', opacity: 0.55 },
   list: { margin: 0, paddingLeft: '18px', display: 'grid', gap: '5px' },
   /**
@@ -1874,6 +1983,30 @@ const S: Record<string, Record<string, unknown>> = {
   pieValue: { marginLeft: 'auto', opacity: 0.6, fontVariantNumeric: 'tabular-nums' },
   dot: { width: '9px', height: '9px', borderRadius: '50%', display: 'inline-block', flex: '0 0 auto' },
   bars: { display: 'grid', gap: '9px', marginTop: '12px' },
+  // 行动卡：这是「此刻」最上面那块，读者先看"它在干什么"再看"它心情如何"
+  actionCard: {
+    display: 'grid',
+    gridTemplateColumns: 'auto 1fr',
+    gap: '10px',
+    alignItems: 'start',
+    marginTop: '10px',
+    padding: '10px 12px',
+    borderRadius: '8px',
+    background: 'rgba(127,127,127,.08)',
+  },
+  actionLabel: { fontSize: '12px', opacity: 0.7, whiteSpace: 'nowrap' },
+  actionBody: { display: 'grid', gap: '4px', fontSize: '13px' },
+  actionBlocker: { color: 'var(--dsw-alias-warning, #d9a441)' },
+  // 动作日志：一条四行（改了什么 / 为什么 / 怎么验 / 影响面）
+  actionItem: {
+    display: 'grid',
+    gap: '3px',
+    padding: '8px 0',
+    borderTop: '1px solid rgba(127,127,127,.18)',
+  },
+  actionWhat: { fontWeight: 600, fontSize: '13px' },
+  // 想法 tab 里的行动卡两行（下一步 / 卡在哪）
+  actionLine: { margin: '6px 0 0', fontSize: '13px' },
   barRow: { display: 'grid', gap: '4px' },
   barLabel: { display: 'flex', justifyContent: 'space-between', fontSize: '12px', opacity: 0.85 },
   barValue: { opacity: 0.6, fontVariantNumeric: 'tabular-nums' },

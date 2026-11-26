@@ -18,7 +18,6 @@
 
 import {
   SEGMENT_LIMITS,
-  describeShort,
   memoryCounts,
   renderPersonaSection,
   renderRealtimeSection,
@@ -45,7 +44,6 @@ export const REALTIME_ORDER = 133
  * 把手边记忆挪到请求末尾（见 `realtimeText`）。
  */
 const NO_MEMORY: MemoryState = {
-  short: [],
   session: [],
   global: [],
   pendingSignals: 0,
@@ -57,11 +55,19 @@ const NO_MEMORY: MemoryState = {
 export interface InjectDeps {
   tunables(): MindTunables
   stateOfSession(session: unknown): MindState | undefined
+  /**
+   * 允不允许流露情绪（设置里的「允许外露情绪」）。
+   *
+   * 2026-11-23 从"死配置"接上：以前这个开关在设置页列着，但**没有任何代码读它**，
+   * 用户拨了以为起作用，其实什么都没发生。现在关掉就等于"别演，直接说事"。
+   * 缺省（老调用方不传）按允许处理，保持原有行为。
+   */
+  allowFlavor?(): boolean
 }
 
 /** 人设段正文：自述（它自己写的）优先，没写过就按四轴规则兜底。**变化很慢**。 */
 export function personaText(state: MindState, t: MindTunables): string {
-  return renderPersonaSection(state.persona, NO_MEMORY, t, state.thought.selfPortrait)
+  return renderPersonaSection(state.persona, NO_MEMORY, t, state.thought.selfPortrait, state.character)
 }
 
 /**
@@ -77,11 +83,13 @@ export function realtimeText(
   t: MindTunables,
   now: number,
   personaFallback?: string,
+  /** 「允许外露情绪」：关掉时不给味道。缺省按允许处理。 */
+  allowFlavor = true,
 ): string {
   const parts: string[] = []
   if (personaFallback !== undefined && personaFallback !== '') parts.push(personaFallback)
 
-  const base = renderRealtimeSection(state, now)
+  const base = renderRealtimeSection(state, now, { flavor: allowFlavor })
   if (base !== '') parts.push(base)
 
   // **让它知道自己有记忆**（这一条最关键）。
@@ -104,15 +112,10 @@ export function realtimeText(
     )
   }
 
-  // 手边记忆只给"本工作区 + 全局"：别的项目的细节不在这里串味。
-  // 并且**跨轮轮换**：前几条常驻，其余按回合数滑动——不轮换的话后面的条目永远不露面。
-  // offset 用**回合编号**（`progress.turn`）：它由日志折叠出来、可重放，
-  // 不需要为"轮到哪了"再加一份状态。
-  const short = describeShort(state.memory, t.memoryShortMax, state.workspace, {
-    offset: state.progress.turn,
-    pinned: t.memoryShortPinned,
-  })
-  if (short.length > 0) parts.push(`【手边记着的事】\n${short.map((line) => `　· ${line}`).join('\n')}`)
+  // 短期层已删（2026-11-24）：这里不再有【手边记着的事】那一节。
+  // 记忆一律不注入，它想用得自己去 `recall_memory` 查——这是用户定死的规矩。
+  // 上面那一行"库里有多少条"必须留着：没有它，模型推理不出"我有东西可查"，
+  // 实测档案里 `stats.recalls` 一直是 0，长期库形同不存在。
 
   // 到点了：**点名让它回头看一眼**（"两条腿"的第二条）。
   //
@@ -211,7 +214,7 @@ export function registerRealtimeContext(systemPrompt: SystemPromptService, deps:
         const t = deps.tunables()
         // 人设段没挂上就并进尾巴：宁可多占一点尾巴，也不要让"我是谁"缺席
         const fallback = hasPersonaSection(agent) ? undefined : personaText(state, t)
-        const text = realtimeText(state, t, Date.now(), fallback)
+        const text = realtimeText(state, t, Date.now(), fallback, deps.allowFlavor?.() ?? true)
         logger.debug(
           `[inject] 实况段 ${text.length} 字｜人设段${hasPersonaSection(agent) ? '已在系统提示词' : '并进末尾'}｜${(text.split('\n')[1] ?? text.split('\n')[0] ?? '').slice(0, 40)}`,
         )

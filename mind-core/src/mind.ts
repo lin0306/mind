@@ -79,9 +79,8 @@ export interface AdapterMind {
   tunables(): MindTunables
 }
 
-/** 人设段里的"空记忆"：短期记忆是易变的，不该进系统提示词（见 MindSegments 的说明）。 */
+/** 人设段里的"空记忆"：记忆一律不注入系统提示词（见 MindSegments 的说明）。 */
 const NO_MEMORY: MemoryState = {
-  short: [],
   session: [],
   global: [],
   pendingSignals: 0,

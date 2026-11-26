@@ -232,27 +232,41 @@ test('实况段：工具连续失败后，请求末尾出现情绪词', async ()
   assert.ok(/挫败|烦躁/.test(text), `连续失败后要有负向情绪词，实际：${text}`)
 })
 
-test('人设段：在系统提示词里，且不含短期记忆（短期记忆会毁前缀缓存）', async () => {
+test('人设段：在系统提示词里，且记忆一个字都不进去（会毁前缀缓存，也违背"不注入"）', async () => {
   const host = makeHost()
   await apply(host.ctx, {})
-  // 短期池按工作区过滤（inScope），所以这个会话必须有工作区、条目也得带同一个 ws
   const { session } = birth(host, 's1', 'E:/code/thought')
   const state = host.states.get(session.id)
-  state.memory.short.push({ id: 'm1', kind: 'fact', text: '用户的工作区在 E 盘', importance: 0.8, hits: 1, createdAt: nextTime(), lastAt: nextTime(), because: '用户说的', scope: 'workspace', ws: 'E:/code/thought' })
+  // 2026-11-25：短期层删了，这里改成往**跨会话库**里塞一条——
+  // 要守的规矩没变：记忆一条都不许进提示词。
+  state.memory.global.push({
+    id: 'm1',
+    kind: 'fact',
+    text: '用户的工作区在 E 盘',
+    importance: 0.9,
+    hits: 1,
+    createdAt: nextTime(),
+    lastAt: nextTime(),
+    because: '用户说的',
+    scope: 'workspace',
+    ws: 'E:/code/thought',
+    sessionId: 's1',
+  })
 
   const text = host.sections[0].text()
   assert.match(text, /【我是谁】/)
   // 没有 selfPortrait 时走规则兜底，输出是"我说话：…"而不是老的"说话习惯：偏短、温度适中"
   assert.match(text, /我说话/)
-  assert.ok(!text.includes('用户的工作区在 E 盘'), '短期记忆不能进系统提示词')
+  assert.ok(!text.includes('用户的工作区在 E 盘'), '记忆不能进系统提示词')
   assert.equal(host.sections[0].interpolate, false)
   assert.equal(host.sections[0].order, 132)
   assert.equal(host.contexts[0].order, 133)
 
-  // 手边记忆改去请求末尾
+  // 请求末尾也一样：只有"有多少条"的索引，没有正文（它想用自己去 recall_memory 查）
   const realtime = host.contexts[0].text({ agent: { session } })
-  assert.match(realtime, /【手边记着的事】/)
-  assert.match(realtime, /用户的工作区在 E 盘/)
+  assert.ok(!realtime.includes('用户的工作区在 E 盘'), '正文不许出现在注入里')
+  assert.ok(!realtime.includes('【手边记着的事】'), '短期层没了，那一节不该再出现')
+  assert.match(realtime, /【记忆】/, '但要让它知道"有地方可查"——没这条它一次都不会去查')
 })
 
 test('inner_note：工具调用折成思想，下一轮实况段能看见', async () => {
@@ -435,9 +449,9 @@ test('forget_memory 工具：折叠时删掉（可重放），并对不上时什
     // 而 agreement 会在收束时被**搬进**跨会话库（升格＝搬走，不留副本）。
     arguments: JSON.stringify({ remember: '这个项目用 pnpm，不要用 npm', rememberKind: 'lesson' }),
   })
-  assert.equal(host.states.get(session.id).memory.short.length, 1, '它写下的这一条立刻进短期池')
+  assert.equal(host.states.get(session.id).memory.global.length, 1, '它写下的这一条立刻进短期池')
   feed(host, session, 'turn/end', { turn: 1, reason: 'completed' })
-  assert.equal(host.states.get(session.id).memory.short.length, 1, '收束之后照样在（不够固化门槛）')
+  assert.equal(host.states.get(session.id).memory.global.length, 1, '收束之后照样在（不够固化门槛）')
 
   // 先来一条对不上的：什么都没删
   feed(host, session, 'tool/call', {
@@ -445,7 +459,7 @@ test('forget_memory 工具：折叠时删掉（可重放），并对不上时什
     callId: 'c-miss',
     arguments: JSON.stringify({ text: '完全不相干的一句话' }),
   })
-  assert.equal(host.states.get(session.id).memory.short.length, 1, '对不上就该什么都不删')
+  assert.equal(host.states.get(session.id).memory.global.length, 1, '对不上就该什么都不删')
 
   // 再用原文片段指认：删掉，并记进名单
   feed(host, session, 'tool/call', {
@@ -454,7 +468,7 @@ test('forget_memory 工具：折叠时删掉（可重放），并对不上时什
     arguments: JSON.stringify({ text: '这个项目用 pnpm' }),
   })
   const after = host.states.get(session.id)
-  assert.equal(after.memory.short.length, 0, '折叠时删掉')
+  assert.equal(after.memory.global.length, 0, '折叠时删掉')
   assert.equal(after.memory.forgotten.length, 1, '名单里记一笔')
 })
 
@@ -559,11 +573,11 @@ test('迁移调用点：apply() 真的把 v1 档案拆到新布局（标记与�
   assert.ok(existsSync(path.join(dir, 'archive', 'state.v1.json')), '旧 state.json 改名进 archive/')
 })
 
-test('短期层跨会话：本工作区的落地文件会被新会话接管', async () => {
+test('老短期文件跨会话：盘上那些会被搬进跨会话库（不许丢），并标成已消化', async () => {
   const dir = mkdtempSync(path.join(tmpdir(), 'dsh-mind-short-'))
   mkdirSync(dir, { recursive: true })
   const ws = 'E:/code/thought'
-  // 先按 v2 的正式落点写一份"这个项目手边的事"
+  // 写一份**老版本**留下的短期文件（那一层 2026-11-25 删掉了，但盘上还有）
   saveShort(
     dir,
     ws,
@@ -590,15 +604,13 @@ test('短期层跨会话：本工作区的落地文件会被新会话接管', as
   await apply(host.ctx, { stateDir: dir, personaPath: path.join(dir, 'persona.md') })
   const { session } = birth(host, 's-short', ws)
 
-  // 短期层不带过来的话，同一个项目里新开的会话手边记忆是空的，
-  // 前一段对话里说好的事就接不上了——那正是 v2.0 改动带进来的回归。
   const state = host.states.get(session.id)
-  assert.equal(state.memory.short.length, 1, '新会话该带上前一段留下的手边记忆')
-  assert.equal(state.memory.short[0].text, '不许为了让测试变绿而放宽断言')
-  // 但"带过来"不等于"是这一段的材料"：载入的这批是**上一个会话**留下的，新会话一开始就得
-  // 标成"已消化"，否则收尾兜底会拿它们替这一段代笔——旧日记里
-  // "还没解决什么：[seq 433] 你这个包结构…"就是这么写出来的（内核侧有同一条回归）。
-  assert.deepEqual(state.memory.digested, ['short-1'], '载入的短期条目要标成已消化')
+  // 用户攒了半年的东西不该因为我删了一层就静默消失——搬进库里。
+  assert.equal(state.memory.global.length, 1, '老短期条目要搬进跨会话库')
+  assert.equal(state.memory.global[0].text, '不许为了让测试变绿而放宽断言')
+  // 搬过来的这批**不是"这一段长出来的材料"**：不标已消化，收尾兜底就会拿别的会话的旧账
+  // 替这一段代笔——旧日记里"还没解决什么：[seq 433] 你这个包结构…"就是这么写出来的。
+  assert.deepEqual(state.memory.digested, ['short-1'], '搬进来的老条目要标成已消化')
 })
 
 // ── 清库（v2.4）：三层全清、人设保留，而且划掉的不会被正在跑的会话写回来 ──────────
@@ -615,7 +627,7 @@ const lastEntries = (file) => {
   return last === undefined ? [] : JSON.parse(last).entries
 }
 
-test('清库命令：/mind reset-memory 清记忆三层，人设与统计保留', async () => {
+test('清库命令：/mind reset-memory 清记忆两层，人设与统计保留', async () => {
   const dir = mkdtempSync(path.join(tmpdir(), 'dsh-mind-resetmem-'))
   const host = makeHost()
   await apply(host.ctx, { stateDir: dir, personaPath: path.join(dir, 'persona.md') })
@@ -639,9 +651,9 @@ test('清库命令：/mind reset-memory 清记忆三层，人设与统计保留'
   await sleep(1500) // 等去抖落盘
   assert.ok(loadGlobal(dir).entries.length >= 1, '先得有一条跨会话记忆，才谈得上清')
   const live = host.states.get(session.id)
-  // 升格是**搬走**：pnpm（agreement 0.85）已经进了跨会话库，手边只剩 lesson 那条
-  assert.equal(live.memory.short.length, 1, '手边只剩那条不值得固化的')
-  const shortOnlyId = live.memory.short.find((e) => e.kind === 'lesson').id
+  // 2026-11-25：短期层删掉之后，两条都**直接进跨会话库**（没有"升格"这一步了）
+  assert.equal(live.memory.global.length, 2, '两条都在库里')
+  const lessonId = live.memory.global.find((e) => e.kind === 'lesson').id
   const personaBefore = loadPersonaState(dir)
   assert.ok(personaBefore.forgotten.length === 0, '清之前名单是空的')
 
@@ -650,21 +662,23 @@ test('清库命令：/mind reset-memory 清记忆三层，人设与统计保留'
   assert.match(out, /人设、性情基线、相处统计原样保留/, '要说明"我还是我"')
 
   assert.equal(loadGlobal(dir).entries.length, 0, '跨会话库要清空')
-  assert.deepEqual(lastEntries(shortFile(dir, 'E:/code/thought')), [], '手边要清空（追加一份空快照）')
+  // 短期层不落盘了（2026-11-25 删掉），所以盘上没有"手边"这份要清；老文件由 clearShort 兜底
+  assert.deepEqual(lastEntries(shortFile(dir, 'E:/code/thought')), [], '老短期文件也要清掉（不留残渣）')
   const personaAfter = loadPersonaState(dir)
   assert.ok(personaAfter.forgotten.length >= 1, '清掉的 id 要进遗忘名单（这是"不会长回来"的保证）')
   assert.ok(personaAfter.persona !== null && personaAfter.stats !== null, '人设与统计原样保留')
   assert.ok(
-    personaAfter.forgotten.includes(shortOnlyId),
-    '只住在手边的那条也必须进名单——它进不去，下一次落盘就会把面板上的残留写回盘（2026-11-13 的漏）',
+    personaAfter.forgotten.includes(lessonId),
+    '库里每一条都要进名单——漏一条，下一次落盘就会把面板上的残留写回盘（2026-11-13 的漏）',
   )
 
   // 活状态也要照名单过滤：清完之后**下一个事件**起，面板与注入里就不该再看得见它们。
   feed(host, session, 'turn/start', { turn: 2 })
-  assert.equal(host.states.get(session.id).memory.short.length, 0, '活状态得当场自愈（不然用户看到的就是"命令没生效"）')
+  assert.equal(host.states.get(session.id).memory.global.length, 0, '活状态得当场自愈（不然用户看到的就是"命令没生效"）')
   feed(host, session, 'turn/end', { turn: 2, reason: 'completed' })
   await sleep(1500)
   assert.deepEqual(lastEntries(shortFile(dir, 'E:/code/thought')), [], '接着落一次盘，盘上也不许长回来')
+  assert.equal(loadGlobal(dir).entries.length, 0, '跨会话库也不许长回来')
 })
 
 test('清完之后，会话的**下一次落盘**不许把记忆写回来（名单比对写回更权威）', async () => {
@@ -769,7 +783,7 @@ test('清库把会话日记也清了，连它的 summary.md 一起重生成', as
 
 // ── 按层看 / 按层清 / 按层划（v2.4.x：show / clear / forget <层>）──────────────
 
-test('show：三层各自成段、序号可用；裸 clear 只列条数不真清', async () => {
+test('show：两层各自成段、序号可用；裸 clear 只列条数不真清', async () => {
   const dir = mkdtempSync(path.join(tmpdir(), 'dsh-mind-show-'))
   const host = makeHost()
   await apply(host.ctx, { stateDir: dir, personaPath: path.join(dir, 'persona.md') })
@@ -790,77 +804,34 @@ test('show：三层各自成段、序号可用；裸 clear 只列条数不真清
   feed(host, session, 'turn/end', { turn: 1, reason: 'completed' })
   await sleep(1500)
 
-  // 升格搬走之后：约定（0.85）住库、lesson（0.65）住手边——**一条记忆只在一个地方**
+  // 2026-11-25：短期层删掉之后，两条**都直接进库**（没有"升格"这一步）。
+  // "手边"这个层名会回一句实话（那一层已经不存在了），而不是当成拼错的层名。
   const shortView = cmd('show short')
-  assert.match(shortView, /# 手边/, `要标明是哪一层：${shortView}`)
-  assert.match(shortView, /大文件/)
-  assert.ok(!shortView.includes('pnpm'), '搬进库的那条不该还挂手边')
-  assert.match(shortView, /forget short/, '要告诉人怎么划掉这一条')
+  assert.match(shortView, /短期记忆那一层已经删掉了/, `要如实说这一层没了：${shortView}`)
 
   const globalView = cmd('show global')
   assert.match(globalView, /# 跨会话库/)
-  assert.match(globalView, /pnpm/, '约定（0.85）该固化进库')
-  assert.ok(!globalView.includes('大文件'), 'lesson（0.65）没被反复取用，不该进库')
+  assert.match(globalView, /pnpm/, '约定该在库里')
+  assert.match(globalView, /大文件/, 'lesson 也直接进库（不再先留在手边）')
+  assert.match(globalView, /forget global/, '要告诉人怎么划掉这一条')
 
   const allView = cmd('show')
-  for (const title of ['# 手边', '# 本会话日记', '# 跨会话库']) {
-    assert.ok(allView.includes(title), `不带层名要三层都列：缺 ${title}`)
+  for (const title of ['# 本会话日记', '# 跨会话库']) {
+    assert.ok(allView.includes(title), `不带层名要两层都列：缺 ${title}`)
   }
+  assert.ok(!allView.includes('# 手边'), '手边这一档不该再出现')
 
   const bare = cmd('clear')
   assert.match(bare, /用法：\/mind clear/)
-  assert.match(bare, /手边 1 条/)
-  assert.equal(loadGlobal(dir).entries.length, 1, '裸 clear 不许真清库')
-  assert.equal(host.states.get(session.id).memory.short.length, 1, '裸 clear 不许真清手边')
+  assert.match(bare, /跨会话库 2 条/, '裸 clear 要如实报当前有几条')
+  assert.equal(loadGlobal(dir).entries.length, 2, '裸 clear 不许真清库')
+  assert.equal(host.states.get(session.id).memory.global.length, 2, '裸 clear 不动活状态')
 })
 
-test('clear short：只清当前项目的手边，别的项目那份与跨会话库都不动', async () => {
-  const dir = mkdtempSync(path.join(tmpdir(), 'dsh-mind-clearshort-'))
-  const host = makeHost()
-  await apply(host.ctx, { stateDir: dir, personaPath: path.join(dir, 'persona.md') })
-  const { session, agent } = birth(host, 's-cs', 'E:/code/thought')
-  const cmd = (rawInput) => textOf(host.commands[0].handler({ agent, rawInput }))
+// 2026-11-25：「clear short」整块删掉——短期层不存在了，这条命令现在会回一句
+// 「短期记忆那一层已经删掉了」（`show short` 那条测试已经覆盖了这句实话）。
 
-  // 别的项目先留一条手边：这条**不许**被"清当前项目的手边"带走
-  saveShort(
-    dir,
-    'E:/code/other',
-    [
-      {
-        id: 'm-other-1',
-        kind: 'fact',
-        text: '别的项目的事',
-        importance: 0.6,
-        hits: 0,
-        createdAt: 1,
-        lastAt: 1,
-        scope: 'workspace',
-        ws: 'E:/code/other',
-      },
-    ],
-    Date.now(),
-    { reason: 'manual' },
-  )
-
-  feed(host, session, 'turn/start', { turn: 1 })
-  feed(host, session, 'tool/call', {
-    name: 'inner_note',
-    callId: 'c1',
-    // lesson 留在手边（0.65 不够固化门槛）：这条测试要清的就是手边这一层
-    arguments: JSON.stringify({ remember: '这个项目用 pnpm', rememberKind: 'lesson' }),
-  })
-  feed(host, session, 'turn/end', { turn: 1, reason: 'completed' })
-  await sleep(1500)
-  assert.equal(loadGlobal(dir).entries.length, 0, '本测试只关心手边，库里应当是空的')
-
-  const out = cmd('clear short')
-  assert.match(out, /已清掉 当前项目的手边/, `实际：${out}`)
-  assert.deepEqual(lastEntries(shortFile(dir, 'E:/code/thought')), [], '当前项目的手边清空了')
-  assert.equal(lastEntries(shortFile(dir, 'E:/code/other')).length, 1, '别的项目的手边一个字都不许动')
-  assert.equal(loadGlobal(dir).entries.length, 0, '跨会话库不许动（本测试里它本来就是空的）')
-})
-
-test('clear global：只清跨会话库，手边留着', async () => {
+test('clear global：只清跨会话库，本会话日记不动', async () => {
   const dir = mkdtempSync(path.join(tmpdir(), 'dsh-mind-clearglobal-'))
   const host = makeHost()
   await apply(host.ctx, { stateDir: dir, personaPath: path.join(dir, 'persona.md') })
@@ -879,50 +850,14 @@ test('clear global：只清跨会话库，手边留着', async () => {
   const out = cmd('clear global')
   assert.match(out, /已清掉 跨会话库：1 条/, `实际：${out}`)
   assert.equal(loadGlobal(dir).entries.length, 0, '库空了')
-  // 手边本来就是空的：这条升格时已经搬进库，清库不欠它一份副本
-  assert.equal(host.states.get(session.id).memory.short.length, 0, '手边没有副本')
-  assert.deepEqual(lastEntries(shortFile(dir, 'E:/code/thought')), [], '盘上也没有')
-})
-
-test('forget short 1：只划手边那条，库里那条留着；名单看得见', async () => {
-  const dir = mkdtempSync(path.join(tmpdir(), 'dsh-mind-forgetlayer-'))
-  const host = makeHost()
-  await apply(host.ctx, { stateDir: dir, personaPath: path.join(dir, 'persona.md') })
-  const { session, agent } = birth(host, 's-fl', 'E:/code/thought')
-  const cmd = (rawInput) => textOf(host.commands[0].handler({ agent, rawInput }))
-
-  feed(host, session, 'turn/start', { turn: 1 })
-  feed(host, session, 'tool/call', {
-    name: 'inner_note',
-    callId: 'c1',
-    arguments: JSON.stringify({ remember: '这个项目用 pnpm', rememberKind: 'agreement' }),
-  })
-  // 再加一条只住手边的（lesson 0.65 不固化），这样"只划手边"才有得划
-  feed(host, session, 'tool/call', {
-    name: 'inner_note',
-    callId: 'c2',
-    arguments: JSON.stringify({ remember: '大文件不要一次全读进来', rememberKind: 'lesson' }),
-  })
-  feed(host, session, 'turn/end', { turn: 1, reason: 'completed' })
-  await sleep(1500)
-  const shortId = host.states.get(session.id).memory.short[0].id
-  const globalId = loadGlobal(dir).entries[0].id
-  assert.notEqual(shortId, globalId, '手边那条与库里那条是两条不同的记忆（不是同一条的副本）')
-
-  const out = cmd('forget short 1')
-  assert.match(out, /已划掉（手边）/, `实际：${out}`)
-  assert.equal(loadGlobal(dir).entries.length, 1, '库里那条不许被顺手划掉')
-
-  // 活状态在**下一个事件**起自愈（命令改不了它，名单能）
+  // 活状态由日志派生、命令改不了它——名单在**下一个事件**起生效（这条本来就有文档说明）
   feed(host, session, 'turn/start', { turn: 2 })
-  assert.equal(host.states.get(session.id).memory.short.length, 0, '手边那条没了')
-
-  const list = cmd('show forgotten')
-  assert.match(list, /遗忘名单/, `实际：${list}`)
-  assert.ok(list.includes(shortId) || list.includes('pnpm'), '名单里要看得到它')
+  assert.equal(host.states.get(session.id).memory.global.length, 0, '下一个事件起活状态也干净了')
 })
 
-// ── 回收站：假删的闭环（清 → 列 → 捞回 → 活状态复活 → 撤销遗忘 → 真删）────────
+// 2026-11-25：「forget short 1」整块删掉。短期层不存在了，`forget short …`
+// 现在回的是「短期记忆那一层已经删掉了」；而"按序号划掉库里某一条"已经由
+// 上面那条 `clear global` 与下面的回收站测试覆盖。
 
 test('清掉的东西进回收站，能捞回来并当场复活；真删是另一回事', async () => {
   const dir = mkdtempSync(path.join(tmpdir(), 'dsh-mind-trashloop-'))
@@ -935,32 +870,36 @@ test('清掉的东西进回收站，能捞回来并当场复活；真删是另�
   feed(host, session, 'tool/call', {
     name: 'inner_note',
     callId: 'c1',
-    // lesson（0.65）留在手边，才能测"清手边 → 进回收站"（agreement 会被搬进库）
+    // 2026-11-25：短期层删了，`remember` 直接进库（不再"看它够不够格固化"）
     arguments: JSON.stringify({ remember: '这个项目用 pnpm', rememberKind: 'lesson' }),
   })
   feed(host, session, 'turn/end', { turn: 1, reason: 'completed' })
   await sleep(1500)
 
-  assert.match(cmd('clear short'), /已清掉/)
+  assert.match(cmd('clear global'), /已清掉/)
   const listed = cmd('show trash')
   assert.match(listed, /# 回收站（\d+ 条/, `清单要列出来：${listed}`)
   assert.match(listed, /pnpm/, '正文要留在回收站里（这就是假删）')
-  assert.match(listed, /手边/, '要写明它原来在哪一层')
+  assert.match(listed, /跨会话库/, '要写明它原来在哪一层')
   assert.match(listed, /为什么/, '要写明为什么掉的')
 
-  // 捞回来：写回手边 + 撤销遗忘 + 下一个事件补回活状态
+  // 捞回来：写回库 + 撤销遗忘 + 下一个事件补回活状态
   assert.match(cmd('restore 1'), /恢复了 1 条/, '第一条应当能恢复')
   feed(host, session, 'turn/start', { turn: 2 })
   feed(host, session, 'turn/end', { turn: 2, reason: 'completed' })
   await sleep(1500)
   assert.ok(
-    host.states.get(session.id).memory.short.some((e) => e.text.includes('pnpm')),
-    '恢复之后活状态里要真的有它（面板与注入立刻可见）',
+    host.states.get(session.id).memory.global.some((e) => e.text.includes('pnpm')),
+    '恢复之后活状态里要真的有它（面板与查询立刻可见）',
   )
-  assert.equal(lastEntries(shortFile(dir, 'E:/code/thought')).length, 1, '盘上也写回去了')
+  assert.equal(
+    loadGlobal(dir).entries.filter((e) => e.text.includes('pnpm')).length,
+    1,
+    '盘上也写回去了',
+  )
 
   // 再清一次，这回真删
-  cmd('clear short')
+  cmd('clear global')
   assert.match(cmd('purge 1'), /已真删/, '真删要如实说不可逆')
   assert.equal(
     cmd('show trash').includes('pnpm'),
@@ -986,7 +925,7 @@ test('模型自己划掉的（工具走日志）也会进回收站——捕获�
   feed(host, session, 'turn/end', { turn: 1, reason: 'completed' })
   await sleep(1500)
 
-  const id = host.states.get(session.id).memory.short[0].id
+  const id = host.states.get(session.id).memory.global[0].id
   feed(host, session, 'tool/call', {
     name: 'forget_memory',
     callId: 'cf',
@@ -1010,13 +949,13 @@ test('撤销遗忘 + 捞回来：划错了能完整撤回', async () => {
   feed(host, session, 'tool/call', {
     name: 'inner_note',
     callId: 'c1',
-    // lesson 留在手边：`forget short 1` 需要手边真的有一条
+    // 2026-11-25：短期层删了，这条直接进库——所以划的是 `forget global`
     arguments: JSON.stringify({ remember: '这个项目用 pnpm', rememberKind: 'lesson' }),
   })
   feed(host, session, 'turn/end', { turn: 1, reason: 'completed' })
   await sleep(1500)
 
-  assert.match(cmd('forget short 1'), /已划掉（手边）/)
+  assert.match(cmd('forget global 1'), /已划掉（跨会话库）/)
   assert.match(cmd('show forgotten'), /遗忘名单/, '划掉之后名单里能看到')
   assert.match(cmd('unforget 1'), /已从遗忘名单里撤掉/)
   assert.match(
@@ -1031,7 +970,7 @@ test('撤销遗忘 + 捞回来：划错了能完整撤回', async () => {
   feed(host, session, 'turn/end', { turn: 2, reason: 'completed' })
   await sleep(1500)
   assert.ok(
-    host.states.get(session.id).memory.short.some((e) => e.text.includes('pnpm')),
-    '撤销遗忘 + 捞回来之后，它真的回到手边了',
+    host.states.get(session.id).memory.global.some((e) => e.text.includes('pnpm')),
+    '撤销遗忘 + 捞回来之后，它真的回到库里了',
   )
 })

@@ -21,6 +21,10 @@ import type { ThoughtState } from './types.js'
 export interface InnerNote {
   /** 我此刻在意的是什么。 */
   intent?: string
+  /** 下一步具体做什么（行动卡的一行）。 */
+  nextAction?: string
+  /** 卡在哪（人话）。没卡着就不填；填了就是"这一轮我被什么挡住了"。 */
+  blocker?: string
   /** 我打算怎么做（工作判断）。 */
   workingJudgment?: string
   /** 悬着的张力 0..1：有没解决的矛盾就 >0。 */
@@ -36,6 +40,31 @@ export interface InnerNote {
    * 注入时优先用这段原文，没有才回退到按四轴拼的规则文案。
    */
   selfPortrait?: string
+  /**
+   * 记一条**动作日志**：这一轮真正做了什么。
+   *
+   * 四要素缺一不可（`what` / `why` / `verify` / `impact`）——只写"改了 render.ts"
+   * 下次查不到任何有用的东西，那等于没记。所以缺项就整条不记。
+   */
+  action?: { what?: string; why?: string; verify?: string; impact?: string }
+  /**
+   * 调一下**内核**：我的名字/自称，或我认的理的权重。
+   *
+   * 2026-11-24 新增。内核以前只能靠"自评反复出现"慢慢沉淀（`settleKernel`），
+   * 那条路已经删了——它拿自评当证据，而自评是错的。
+   * 现在改由**它自己显式调整**：真想清楚"我是个什么样的人"时写一次，
+   * 每次改动都会留一条快照（可回滚、可审计）。
+   *
+   * **硬边界（`boundaries`）不在这里**：那是安全底线，只有用户能改。
+   */
+  kernel?: {
+    /** 名字 / 自称。 */
+    name?: string
+    /** 我认的理的权重（键 -> 0..1）。只改传上来的那些键，其余不动。 */
+    values?: Record<string, number>
+    /** 为什么这么改（写进快照，将来回看时知道当时的理由）。 */
+    why?: string
+  }
 }
 
 /** 人设自述的长度上限。 */
@@ -67,6 +96,17 @@ export function applyNote(
   return {
     tension,
     intent: clip(note.intent, 60) ?? thought.intent,
+    // 下一步与卡点：**写了才覆盖**。没写就保留上一份——它们比判断更"持久"，
+    // 一轮没提不等于"没有下一步"了。
+    nextAction: clip(note.nextAction, t.noteMaxChars) ?? thought.nextAction,
+    // 卡点相反：写空串视为"卡点解除了"（它自己说通了）。`clip('')` 返回 null，
+    // 所以这里不能用 `??`，要区分"没传"和"传了空串"。
+    blocker:
+      note.blocker === undefined
+        ? thought.blocker
+        : note.blocker.trim() === ''
+          ? null
+          : clip(note.blocker, t.noteMaxChars),
     judgment: clip(note.workingJudgment, t.noteMaxChars) ?? thought.judgment,
     metaCheck: clip(note.metaCheck, t.noteMaxChars) ?? thought.metaCheck,
     curiosity: clip(note.curiosity, t.noteMaxChars) ?? thought.curiosity,

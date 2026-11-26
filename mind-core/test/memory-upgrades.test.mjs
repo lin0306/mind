@@ -18,10 +18,8 @@ import {
   DEFAULT_TUNABLES as T,
   bm25Scores,
   bm25Text,
-  describeShort,
   emptyMemory,
   rememberLong,
-  rememberShort,
   sensitiveReason,
 } from '../lib/index.js'
 
@@ -40,9 +38,9 @@ test('敏感内容整条不入库：认得出、返回同一引用、不回显�
   // 入库被整条拦下，而且**返回同一引用**——换了新对象会让适配层的 Object.is 闸门
   // 以为状态变了，白写一次盘（也会白白多出一次投影版本）。
   const memory = emptyMemory(0)
-  assert.equal(rememberShort(memory, { kind: 'fact', text, at: 1000 }, T), memory)
   assert.equal(rememberLong(memory, { kind: 'fact', text, at: 1000 }, T), memory)
-  assert.equal(memory.short.length, 0)
+  assert.equal(rememberLong(memory, { kind: 'fact', text, at: 1000 }, T), memory)
+  assert.equal(memory.global.length, 0)
   // v2.0：长期库改名"全局层"（`.long` → `.global`），三层都得是空的
   assert.equal(memory.global.length, 0)
   assert.equal(memory.session.length, 0, '敏感内容也不许漏进会话日记')
@@ -61,35 +59,9 @@ test('多打无关词不该把命中压下去（旧版按全查询词归一化�
   assert.ok(bm25Text(1000, T) > bm25Text(1, T), '单调递增（分越高越大，但有上限）')
 })
 
-test('短期注入按轮次轮换：钉住的常驻，其余轮流露面', () => {
-  // 六条**互不相似**的事（相似度高会被 `isDuplicate` 判成重复，只剩一条，测试就成了假通过）
-  const facts = [
-    '这个项目用 pnpm 装依赖',
-    '注释一律用中文',
-    '提交前跑全量测试',
-    '不要写 as any',
-    '英文标识符保持原样',
-    '临时文件丢到 tmp 目录',
-  ]
-  let memory = emptyMemory(0)
-  facts.forEach((text, i) => {
-    memory = rememberShort(memory, { kind: 'fact', text, importance: 0.3 + i * 0.02, at: 1000 + i }, T)
-  })
-  assert.equal(memory.short.length, 6, '六条互不相似的事都该留下')
-  const batch = (offset) => describeShort(memory, 3, undefined, { offset, pinned: 1 })
-
-  const first = batch(0)
-  assert.equal(first.length, 3)
-  const anchored = first[0]
-  for (const offset of [1, 2, 3]) {
-    assert.equal(batch(offset)[0], anchored, '钉住的那条（最重的）每轮都在')
-  }
-  assert.notDeepEqual(first.slice(1), batch(1).slice(1), '轮次一变，其余名额就换人')
-
-  // 不传 rotation 就是老行为：老老实实取前 limit 条（旧调用方不受影响）
-  assert.deepEqual(
-    describeShort(memory, 3),
-    describeShort(memory, 3, undefined, { offset: 0, pinned: 0 }),
-    '省略 rotation 时与"不钉住、从第 0 个开始"等价',
-  )
-})
+// 2026-11-25：「短期注入按轮次轮换」整条删掉。
+//
+// 它守的是 `describeShort` 的滑动窗口——那套东西存在的唯一理由是
+// "手边只能装十几条，剩下的靠轮换才有机会露面"。短期层删掉之后：
+//   · 记忆**一条都不注入**（用户定死的规矩：长期记忆不进上下文，靠工具查）；
+//   · 也就没有"名额"和"轮换"这回事——`describeShort` 已随短期层一起删除。

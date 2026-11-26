@@ -10,11 +10,13 @@
 import type { MindTunables } from './config.js'
 import { describeEmotions } from './affect.js'
 import { describeVector } from './dynamics.js'
+import { describeFlavor } from './express.js'
 import { wordOf } from './lexicon.js'
-import { describeEntry, describeMemory, describeShort } from './memory.js'
-import { describePersona, settledTraits } from './persona.js'
+import { describeEntry, describeMemory } from './memory.js'
+import { describePersona } from './persona.js'
+import { describeAxis } from './character.js'
 import { describeThought, hasSomething } from './thought.js'
-import type { AffectState, MindPersist, MindState, MindStats, PulseRecord, SelfPortrait } from './types.js'
+import type { AffectState, CharacterState, MindPersist, MindState, MindStats, PulseRecord, SelfPortrait } from './types.js'
 
 /** 硬上限：任何一段都不许超过它。 */
 export const SEGMENT_LIMITS = {
@@ -95,9 +97,18 @@ const PORTRAIT_STALE_MS = 7 * 24 * 60 * 60 * 1000
  */
 export function renderPersonaSection(
   persona: MindState['persona'],
-  memory: MindState['memory'],
+  /**
+   * **现在不用了**（2026-11-24）。
+   *
+   * 它原来唯一的作用是把"手边记着的事"（短期记忆）塞进人设段；短期层退役后
+   * 人设段里不再有任何记忆内容——记忆一律走 `recall_memory` 查，不注入。
+   * 参数先留着，是因为调用处有十来个（适配层 + 测试），而它随时可能再需要
+   * "按记忆条数决定要不要提醒它去写自述"这类判断；改成 `_` 前缀表示刻意不用。
+   */
+  _memory: MindState['memory'],
   t: MindTunables,
   portrait: SelfPortrait | null = null,
+  character?: CharacterState,
 ): string {
   const lines: string[] = []
   lines.push('【我是谁】这一节是我的立场与习惯，不是任务清单；它随经历缓慢变化。')
@@ -116,25 +127,33 @@ export function renderPersonaSection(
   } else {
     const voiceText = describeVoiceAsText(persona.voice)
     lines.push(`我说话：${voiceText}。`)
+    // 从来没写过自述 → 邀请它写。
+    // 这一条以前是死路：没写过时注入里一声不响，它就永远不会想起来写自己的"我是谁"
+    //（2026-11-23 用户问"怎么上下文里一直看不到人设自述"，就是这里漏了）。
+    // 不新起模型调用，也不硬性要求——只给一句提示，写不写、什么时候写由它自己判断。
+    lines.push(
+      '（我还没写过"我是谁"。可以在这轮顺口问一句用户希望我是个什么样的人，' +
+        '也可以先观察几轮再写；写的时候用 inner_note 的 selfPortrait。）',
+    )
   }
 
-  // ② 我对自己有数的几点：只说结论，不报"见过几次"（那是面板的审计信息）
-  const traits = settledTraits(persona, t)
-  if (traits.length > 0) {
-    lines.push('我对自己有数的几点：')
-    for (const trait of traits.slice(0, 5)) lines.push(`　· ${trait.label}`)
+  // ② 我这个人：**从行为算出来的**（不是它自己说的）。
+  // 证据不够的维度一律不出现——一两次行为就定性，比不写更糟。
+  if (character !== undefined) {
+    const floor = t.characterEvidenceFloor
+    const strong = (Object.keys(character) as (keyof CharacterState)[])
+      .map((key) => describeAxis(key, character[key], floor))
+      .filter((line): line is string => line !== null)
+    if (strong.length > 0) lines.push(`我这个人：${strong.join('；')}`)
   }
 
   // ③ 我认的理：分档翻译，不带数值
   const values = describeValues(persona.kernel.values)
   if (values !== '') lines.push(`我认的理：${values}`)
 
-  // ④ 手边记着的事
-  const short = describeShort(memory, t.memoryShortMax)
-  if (short.length > 0) {
-    lines.push('手边记着的事（短期记忆，不用查）：')
-    for (const line of short) lines.push(`　· ${line}`)
-  }
+  // ④ 手边记着的事 —— **已删**（2026-11-24）。
+  // 短期层退役：上下文本身就是短期记忆，再注入一份"手边"只会让压缩后的旧结论继续生效。
+  // 长期记忆一律不注入，它想用自己去 `recall_memory` 查（这是用户定死的规矩）。
 
   // ⑤ 不越过的线：原文照抄（用户自己写的话）
   if (persona.kernel.boundaries.length > 0) {
@@ -285,27 +304,42 @@ function describeAdvice(state: MindState): string {
  */
 // 第二个参数保留在签名里（调用方按位置传），但这一段确实用不到时间——
 // 用 `_` 前缀是按 TypeScript 约定标注"故意不用"，比删掉参数安全（不会让调用方错位）。
-export function renderRealtimeSection(state: MindState, _now: number): string {
+export function renderRealtimeSection(
+  state: MindState,
+  _now: number,
+  /** 允不允许流露情绪（设置里的"允许外露情绪"）。关掉时**整块味道都不给**。 */
+  options?: { flavor?: boolean },
+): string {
   const lines: string[] = []
+  const thought = state.thought
 
-  // ① 在场情绪（全部参与，按权重分档）
+  // ① 行动卡：**先说要干什么**。
+  // 这一层是 2026-11-23 第三期改的重点：以前这一段全是"我此刻什么感觉"，
+  // 模型读完知道自己什么心情，但不知道自己该干什么。
+  if (thought.intent !== null) {
+    // 张力高但没说卡在哪：只加一个"还没落地"的标记，不重复 intent 的正文
+    const pending = thought.blocker === null && thought.tension > 0.1 ? '（还没落地）' : ''
+    lines.push(`在做什么：${thought.intent}${pending}`)
+  }
+  if (thought.nextAction !== null) lines.push(`下一步：${thought.nextAction}`)
+  if (thought.blocker !== null) lines.push(`卡在哪：${thought.blocker}`)
+
+  // ② 在场情绪（全部参与，按权重分档）
   const feelings = describeFeelings(state.affect)
   if (feelings !== '') lines.push(feelings)
 
-  // ② 合起来的基调（toward 三维加权）
+  // ③ 合起来的基调（toward 三维加权）
   const tone = describeTone(state.affect)
   if (tone !== '') lines.push(tone)
 
-  // ③ 思想：它自己写的原文，原样引用，不加解释
-  const thought = state.thought
+  // ④ 想法：它自己写的原文，原样引用，不加解释
   if (hasSomething(thought)) {
     if (thought.judgment) lines.push(`我的判断：${thought.judgment}`)
-    if (thought.intent && thought.tension > 0.1) lines.push(`还没落地：${thought.intent}`)
     if (thought.metaCheck) lines.push(`自查：${thought.metaCheck}`)
     if (thought.curiosity) lines.push(`想多看：${thought.curiosity}`)
   }
 
-  // ④ 相处：只翻成"要不要收着说"，不报次数
+  // ⑤ 相处：只翻成"要不要收着说"，不报次数
   const rel = state.persona.relation
   if (rel.turns > 0) {
     if (rel.pushbacks > 0 && rel.pushbacks / Math.max(rel.turns, 1) > 0.15) {
@@ -315,9 +349,19 @@ export function renderRealtimeSection(state: MindState, _now: number): string {
     }
   }
 
-  // ⑤ 这一轮就这么说
+  // ⑥ 这一轮就这么说
   const advice = describeAdvice(state)
   if (advice !== '') lines.push(advice)
+
+  // ⑦ 味道：只在刚发生过情境转变时给，且**允许它不说**。
+  // 这一句是人机感的落点——没有它，前面那些情绪与四轴都只是读数。
+  // 「允许外露情绪」关掉时整块不给：那个开关以前是个死配置（设置页列着、没人读它），
+  // 2026-11-23 接上——关掉就等于"别演，直接说事"。
+  const allowFlavor = options?.flavor !== false
+  if (allowFlavor) {
+    const flavor = describeFlavor(state, _now)
+    if (flavor !== null) lines.push(flavor)
+  }
 
   if (lines.length === 0) return ''
   const body = clip(lines.join('\n'), SEGMENT_LIMITS.realtime)
@@ -373,10 +417,8 @@ export function renderPanel(
       lines.push(`　· ${describeEntry(entry, i + 1, now)}`)
     })
   }
-  if (state.memory.short.length > 0) {
-    lines.push('短期记忆清单：')
-    for (const line of describeShort(state.memory, 8)) lines.push(`　· ${line}`)
-  }
+  // 短期层 2026-11-24 删掉，这里不再有"手边记着的事"那一节。
+  // 老档案里的短期条目会在规范化时被搬进跨会话库（见 state.ts），所以这里也没东西可列。
   lines.push('')
   lines.push('## 累计')
   lines.push(

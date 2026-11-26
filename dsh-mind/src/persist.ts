@@ -84,7 +84,7 @@ export function loadArchive(raw: string, now: number): { persist: MindPersist; n
     ...base,
     // 全局层直接用手里的条目，不再过一遍 `normalizeMemory`：`where` / `legacy` 这类
     // "只对磁盘有意义"的字段要原样活着穿过这一层——摘要里那行"当年没记归属"就是靠它写的。
-    memory: { ...base.memory, global: global.entries, short: [], session: [] },
+    memory: { ...base.memory, global: global.entries, session: [] },
     savedAt: now,
   }
   const bits = [state === undefined ? '首次运行，还没有存档' : '已读存档', `跨会话库 ${global.entries.length} 条`]
@@ -108,7 +108,6 @@ export function signature(persist: MindPersist): string {
     persona: persist.persona,
     // 三层都要算：少了哪一层，那一层的变化就写不进盘（会话日记那一层最容易漏）。
     memory: {
-      short: persist.memory.short,
       session: persist.memory.session,
       global: persist.memory.global,
     },

@@ -103,28 +103,32 @@ const USAGE = [
   '　/mind log　　　　  插件自己记的日志（宿主日志在 headless 下看不见）',
   '　/mind config　　　 配置与降级自检',
   '　/mind sessions　　  有哪些会话记忆、各写了些什么（跨会话读取前先看这个）',
-  '　/mind show [short|session|global|all|forgotten|trash]　看某一层（不带层名＝三层一起看）',
-  '　/mind clear <short|session|global|all>　清某一层（裸写只列各层条数，不真清；清＝假删，进回收站）',
+  '　/mind show [session|global|all|forgotten|trash]　看某一层（不带层名＝两层一起看）',
+  '　/mind clear <session|global|all>　清某一层（裸写只列各层条数，不真清；清＝假删，进回收站）',
   '　/mind restore <序号|all> [层]　从回收站捞回来（默认回原层；可指定 global 换层）',
   '　/mind unforget <序号|id>　撤销一次遗忘（划错了能撤回）',
   '　/mind purge <序号|trash>　**真删**（不可逆；别的路径一律只做假删）',
   '　/mind remember [词]  它记得什么、为什么记着（＝ show global 的别名）',
-  '　/mind forget [short|session|global] <序号|片段>　划掉一条记忆（改档案，下一个会话起彻底查不到）',
+  '　/mind forget [session|global] <序号|片段>　划掉一条记忆（改档案，下一个会话起彻底查不到）',
   '　/mind rollback <n>　把内核回滚到第 n 份快照之前（只改档案，下一个会话生效）',
   '　/mind reset-memory　 清空记忆三层（手边 / 本会话日记 / 跨会话库），人设与统计保留',
   '　/mind reset-archive　清空跨会话档案（人设自我认知 + 长期记忆），并留下一枚标记：**重启 DSH 后**才彻底干净',
 ].join('\n')
 
 /** `/mind show|clear|forget|restore` 认的层名。 */
+// `short` 仍在联合类型里：它已经不存在了，但**留着这个成员**是为了让"用户说 short"
+// 能被认出来并回一句实话（`SHORT_GONE`），而不是当成拼错的层名。
 export type MemoryLayerArg = 'short' | 'session' | 'global' | 'all' | 'forgotten' | 'trash'
 
 /**
  * 把用户写的层名翻成内部层名；认不出返回 `''`（调用方给用法）。
- * 中文别名一并认：用户是中文用户，"清手边"比"clear short"顺口。
+ *
+ * 2026-11-24：`short` 这一层删掉了，所以层名只剩 session / global。
+ * `short` 和它的中文别名仍然**认**（返回 `''` 会变成"用法错误"，老用户的肌肉记忆会撞墙），
+ * 但会明确告诉他已经没有这一层了——见 `SHORT_GONE`。
  */
 export function parseLayer(arg: string): MemoryLayerArg | '' {
   const key = arg.trim().toLowerCase()
-  if (key === 'short' || key === '手边' || key === '当前想法') return 'short'
   if (key === 'session' || key === '会话' || key === '本会话' || key === '日记') return 'session'
   if (key === 'global' || key === '跨会话' || key === '库') return 'global'
   if (key === 'all' || key === '全部') return 'all'
@@ -132,6 +136,16 @@ export function parseLayer(arg: string): MemoryLayerArg | '' {
   if (key === 'trash' || key === '回收站') return 'trash'
   return ''
 }
+
+/** 说要"手边"时回的一句实话（那一层 2026-11-24 删掉了）。 */
+export function isShortLayer(arg: string): boolean {
+  const key = arg.trim().toLowerCase()
+  return key === 'short' || key === '手边' || key === '当前想法'
+}
+
+export const SHORT_GONE =
+  '短期记忆那一层已经删掉了（上下文本身就是短期记忆，再存一份只会读到过时的旧结论）。' +
+  '现在只有两层：本会话日记 `/mind show session`、跨会话库 `/mind show global`。'
 
 /**
  * `show`：把某一层摊开给人看。**序号与 `forget <层> <序号>` 对齐**（各层各自从 1 开始）。
@@ -150,19 +164,18 @@ function showMemory(
   const layer = parseLayer(arg)
   if (arg !== '' && layer === '') {
     return [
-      '用法：/mind show [short|session|global|all|forgotten]',
+      '用法：/mind show [session|global|all|forgotten]',
       '',
-      '　· short　　手边（当前想法：每次说话都带上来的那几条）',
       '　· session　本会话日记（这一段写过什么，只增不改）',
       '　· global　　跨会话库（不注入，只有主动查才看得见）',
       '　· forgotten　遗忘名单（划过什么、凭据）',
-      '　不带层名 = 三层一起看。',
+      '　不带层名 = 两层一起看。',
     ].join('\n')
   }
-  const short = state?.memory.short ?? persist.memory.short
+  // 短期层已删（2026-11-24）：只剩本会话日记与跨会话库。
   const session = state?.memory.session ?? persist.memory.session
   const global = persist.memory.global
-  const hint = '划掉某一条：`/mind forget <层> <序号>`（例：`/mind forget short 2`）。'
+  const hint = '划掉某一条：`/mind forget <层> <序号>`（例：`/mind forget global 2`）。'
 
   if (layer === 'forgotten') {
     const ids = [...new Set([...forgotten, ...persist.memory.forgotten])]
@@ -170,9 +183,9 @@ function showMemory(
       return ['# 遗忘名单是空的', '', '划过的东西会记在这儿——不再被查出来，也不会被重新接管回来。'].join('\n')
     }
     const rows = ids.map((id) => {
-      const found = [...short, ...session, ...global].find((entry) => entry.id === id)
+      const found = [...session, ...global].find((entry) => entry.id === id)
       return found === undefined
-        ? `　· ${id}（原件已经不在三层里）`
+        ? `　· ${id}（原件已经不在两层里）`
         : `　· [${KIND_LABEL[found.kind]}] ${found.text}　${id}`
     })
     return [
@@ -184,7 +197,7 @@ function showMemory(
     ].join('\n')
   }
 
-  const list = (title: string, entries: MindState['memory']['short'], extra?: string): string[] => {
+  const list = (title: string, entries: MindState['memory']['session'], extra?: string): string[] => {
     if (entries.length === 0) return [`# ${title}`, '', '空的。']
     return [
       `# ${title}（${entries.length} 条，序号用于 /mind forget）`,
@@ -198,9 +211,6 @@ function showMemory(
 
   const all = arg === '' || layer === 'all'
   const parts: string[] = []
-  if (all || layer === 'short') {
-    parts.push(...list('手边（当前想法：每次说话都带上来的那几条）', short))
-  }
   if (all || layer === 'session') {
     parts.push(
       ...list(
@@ -214,7 +224,7 @@ function showMemory(
     parts.push(...list('跨会话库（不注入，只有主动查才看得见）', global))
   }
   if (all) {
-    parts.push('', '只看某一层：`/mind show short|session|global`；清某一层：`/mind clear <层>`。')
+    parts.push('', '只看某一层：`/mind show session|global`；清某一层：`/mind clear <层>`。')
   }
   return parts.join('\n')
 }
@@ -298,6 +308,8 @@ export function mindCommand(deps: CommandDeps): CommandSpec {
 
       if (raw === 'show' || raw.startsWith('show ')) {
         const arg = raw.slice('show'.length).trim()
+        // 说"手边"的：那一层已经删了，回它一句实话
+        if (isShortLayer(arg)) return SHORT_GONE
         if (parseLayer(arg) === 'trash') return deps.trashList()
         return showMemory(arg, state, deps.persist(), deps.forgotten(), Date.now())
       }
@@ -317,7 +329,10 @@ export function mindCommand(deps: CommandDeps): CommandSpec {
       }
 
       if (raw === 'clear' || raw.startsWith('clear ')) {
-        const layer = parseLayer(raw.slice('clear'.length).trim())
+        const spec = raw.slice('clear'.length).trim()
+        // 说"手边"的：那一层已经删了，回它一句实话
+        if (isShortLayer(spec)) return SHORT_GONE
+        const layer = parseLayer(spec)
         // `clear all` 与 `reset-memory` 是同一件事：复用同一段实现，别写两遍
         // （两遍就有第二个真相，迟早一处改了另一处没改）。
         if (layer === 'all') return deps.resetMemory()
@@ -337,11 +352,13 @@ export function mindCommand(deps: CommandDeps): CommandSpec {
 
       if (raw.startsWith('forget')) {
         const arg = raw.slice('forget'.length).trim()
-        // `forget short 3` / `forget global 三` —— 层名可选；不带层时
-        // 纯数字按跨会话库（兼容老习惯），片段则三层里找唯一命中的那条。
+        // `forget global 3` / `forget session 三` —— 层名可选；不带层时
+        // 纯数字按跨会话库（兼容老习惯），片段则两层里找唯一命中的那条。
         const [head, ...rest] = arg.split(/\s+/)
+        // 说"手边"的人会撞上已删的层：回一句实话，而不是当成拼错的层名。
+        if (isShortLayer(head ?? '')) return SHORT_GONE
         const layer = parseLayer(head ?? '')
-        if (layer === 'short' || layer === 'session' || layer === 'global') {
+        if (layer === 'session' || layer === 'global') {
           return deps.forget(rest.join(' ').trim(), layer, state)
         }
         return deps.forget(arg, undefined, state)

@@ -80,6 +80,21 @@ export function globalSummaryFile(raw: string): string {
   return path.join(globalDir(raw), 'summary.md')
 }
 
+/**
+ * 动作日志：**做过什么**，纯追加、永不修改。
+ *
+ * 为什么不放进 `global/memory.jsonl.zst`：那份是**可修订**的（全量快照、整份覆盖）。
+ * 动作日志要的是"这件事发生过"这种不可变事实——放进去迟早被下一次整理抹平。
+ *
+ * 也不按会话切分：`这个项目怎么跑测试` 跟哪个会话干的无关。
+ * 但**存储上不切分 ≠ 会注入上下文**：读它只有一条路，`recall_memory` 工具显式去查。
+ *
+ * 用 `.jsonl`（不压缩）是因为它要**追加**：zstd 整份压缩写不了增量。
+ */
+export function actionsFile(raw: string): string {
+  return path.join(globalDir(raw), 'actions.jsonl')
+}
+
 /** `trash/`：回收站。假删（清 / 划）的落点；宿主停着时整目录搬走就能彻底清掉。 */
 export function trashDir(raw: string): string {
   return path.join(rootDir(raw), 'trash')

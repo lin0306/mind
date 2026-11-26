@@ -28,12 +28,14 @@ import {
   reinforce,
   rememberAuto,
   sensitiveReason,
-  solidify,
   worthRemembering,
   type RecallScope,
 } from './memory.js'
-import { noteInteraction, observeSelfStatement, settleKernel, driftVoice } from './persona.js'
+import { noteInteraction, applyKernelNote, driftVoice, noteRigor } from './persona.js'
 import { applyNote, relieve, tickTension, type InnerNote } from './thought.js'
+import { detectRecovered, detectSpike, detectStuck, isHardAsk, pushEpisode } from './express.js'
+import { makeAction, pushAction } from './actions.js'
+import { isVerificationTool, observeRound, claimsDone } from './character.js'
 import type { MemoryEntry, MemoryScope, MindState, Signal, SurfaceOp } from './types.js'
 
 /** 写内心记录的工具名（与适配层 `tools.ts` 的 `INNER_NOTE_TOOL` 必须是同一个字符串）。 */
@@ -107,9 +109,10 @@ function isRealUserMessage(data: unknown): boolean {
 }
 
 /** 统计助手这条消息的体量。 */
-function assistantMetrics(data: unknown): { chars: number; totalTokens?: number; outputTokens?: number } {
+function assistantMetrics(data: unknown): { chars: number; text: string; totalTokens?: number; outputTokens?: number } {
   const o = asRecord(data)
   let chars = 0
+  let text = ''
   const stream = o['stream']
   if (Array.isArray(stream)) {
     for (const rec of stream) {
@@ -117,12 +120,22 @@ function assistantMetrics(data: unknown): { chars: number; totalTokens?: number;
       if (r['kind'] !== undefined && r['kind'] !== 'text-chunks') continue
       const texts = r['texts']
       if (Array.isArray(texts)) {
-        for (const piece of texts) if (typeof piece === 'string') chars += piece.length
+        for (const piece of texts) {
+          if (typeof piece !== 'string') continue
+          chars += piece.length
+          text += piece
+        }
       }
     }
   }
-  if (chars === 0) chars = extractText(o['message']).length
-  if (chars === 0) chars = extractText(data).length
+  if (chars === 0) {
+    text = extractText(o['message'])
+    chars = text.length
+  }
+  if (chars === 0) {
+    text = extractText(data)
+    chars = text.length
+  }
 
   const usage = asRecord(o['usage'])
   const total = usage['totalTokens']
@@ -136,6 +149,7 @@ function assistantMetrics(data: unknown): { chars: number; totalTokens?: number;
   ].find((value): value is number => typeof value === 'number' && Number.isFinite(value))
   return {
     chars,
+    text,
     ...(typeof total === 'number' ? { totalTokens: total } : {}),
     ...(output === undefined ? {} : { outputTokens: output }),
   }
@@ -198,16 +212,54 @@ export function parseNote(raw: unknown): InnerNote | null {
   const tension = typeof o['tension'] === 'number' ? o['tension'] : undefined
   const note: InnerNote = {}
   const intent = pick('intent')
+  const nextAction = pick('nextAction')
+  const blocker = pick('blocker')
   const judgment = pick('workingJudgment')
   const metaCheck = pick('metaCheck')
   const curiosity = pick('curiosity')
   const selfPortrait = pick('selfPortrait')
   if (intent !== undefined) note.intent = intent
+  if (nextAction !== undefined) note.nextAction = nextAction
+  if (blocker !== undefined) note.blocker = blocker
   if (judgment !== undefined) note.workingJudgment = judgment
   if (metaCheck !== undefined) note.metaCheck = metaCheck
   if (curiosity !== undefined) note.curiosity = curiosity
   if (selfPortrait !== undefined) note.selfPortrait = selfPortrait
+  // 动作日志：对象形状（`{ what, why, verify, impact }`），缺项由 `makeAction` 拦掉
+  const actionRaw = toRecord(o['action'])
+  if (actionRaw !== null) {
+    const field = (k: string): string | undefined => (typeof actionRaw[k] === 'string' ? (actionRaw[k] as string) : undefined)
+    const what = field('what')
+    const why = field('why')
+    const verify = field('verify')
+    const impact = field('impact')
+    note.action = {
+      ...(what !== undefined ? { what } : {}),
+      ...(why !== undefined ? { why } : {}),
+      ...(verify !== undefined ? { verify } : {}),
+      ...(impact !== undefined ? { impact } : {}),
+    }
+  }
   if (tension !== undefined) note.tension = tension
+  // 内核：对象形状（`{ name, values, why }`）。`boundaries` 不在这里认——
+  // 那是安全底线，只有用户能改（`applyKernelNote` 也压根不读它）。
+  const kernelRaw = toRecord(o['kernel'])
+  if (kernelRaw !== null) {
+    const name = typeof kernelRaw['name'] === 'string' ? kernelRaw['name'] : undefined
+    const why = typeof kernelRaw['why'] === 'string' ? kernelRaw['why'] : undefined
+    const valuesRaw = toRecord(kernelRaw['values'])
+    const values: Record<string, number> = {}
+    if (valuesRaw !== null) {
+      for (const [key, value] of Object.entries(valuesRaw)) {
+        if (typeof value === 'number' && Number.isFinite(value)) values[key] = value
+      }
+    }
+    note.kernel = {
+      ...(name === undefined ? {} : { name }),
+      ...(why === undefined ? {} : { why }),
+      ...(Object.keys(values).length === 0 ? {} : { values }),
+    }
+  }
   return Object.keys(note).length > 0 ? note : null
 }
 
@@ -243,14 +295,15 @@ function locationOf(
   workspace: string,
   sessionId?: string,
 ): { ws: string | null; sessionId?: string; scope: MemoryScope } {
-  // 偏好是关于"人"的（全局 `''`），其余绑定当前工作区；
-  // 工作区未知（会话没选工作区）时落 `null`，**不能**落成全局——否则
-  // 没选工作区时说的一句"这个项目用 pnpm"会跟着走进每一个项目。
+  // ⚠️ 归属层在这里定下来（v2.0 起不再让下游靠 `ws` 的四态反推）。
   //
-  // v2.0：归属层在这里**直接定下来**（`scope`），不再让下游靠 `ws` 的四态去反推。
-  if (kind === 'preference') return { ws: '', scope: 'global' }
-  if (workspace !== '') return { ws: workspace, scope: 'workspace' }
-  // 没绑工作区 → 会话日记那一层（`ws: null` 仍是它的"在哪儿不知道"的意思）
+  // 2026-11-24：**短期层整个删掉了**（用户裁定"彻底删吧，不记录多余的短期记忆了"）。
+  // 所以"带工作区"的条目现在**直接进跨会话库**，标出处（`ws`）不串味。
+  // `sessionId` 一起带上：收尾拼日记时要能认出"哪一条是这一段写的"。
+  if (kind === 'preference') return { ws: '', scope: 'global', ...(sessionId === undefined ? {} : { sessionId }) }
+  if (workspace !== '') {
+    return { ws: workspace, scope: 'global', ...(sessionId === undefined ? {} : { sessionId }) }
+  }
   return sessionId !== undefined && sessionId !== ''
     ? { ws: null, sessionId, scope: 'session' }
     : { ws: null, scope: 'session' }
@@ -269,7 +322,7 @@ function withSignals(state: MindState, signals: Signal[], now: number, t: MindTu
   if (signals.length === 0) return state
   const { affect, pulses } = evolveAffect(state.affect, signals, now, t)
   const thought = tickTension(state.thought, now, t)
-  return {
+  const next: MindState = {
     ...state,
     affect,
     thought,
@@ -277,6 +330,9 @@ function withSignals(state: MindState, signals: Signal[], now: number, t: MindTu
     folded: state.folded + 1,
     updatedAt: now,
   }
+  // 情绪刚涨起来也记一条情境：这是"可以说一句"的另一个入口。
+  // 放在这里而不是渲染时算，是因为它要**跨轮比较**（"刚涨起来"≠"一直是高的"）。
+  return detectSpike(next, now)
 }
 
 /** 只让时间过去（回合结束时用一次）。 */
@@ -315,6 +371,8 @@ function onUserMessage(state: MindState, event: SessionEventLike, t: MindTunable
       interrupt: has('user_interrupt'),
       question: has('user_question'),
       repeat: has('user_repeat'),
+      // 认错速度的证据：用户明确指出"这是你的错"
+      ownFault: has('own_fault'),
     },
     event.time,
     t,
@@ -323,16 +381,31 @@ function onUserMessage(state: MindState, event: SessionEventLike, t: MindTunable
   const next: MindState = {
     ...state,
     persona,
-    progress: { ...state.progress, notesThisTurn: 0, toolCallsThisTurn: 0 },
+    progress: { ...state.progress, notesThisTurn: 0, toolCallsThisTurn: 0, pushbackThisTurn: has('user_pushback') },
   }
-  return withSignals(next, signals, event.time, t)
+  // 派了个硬活：记一条，好让这一轮能自然应一句"这个有点难度"。
+  const asked = isHardAsk(text, t) ? pushEpisode(next, 'hard', event.time) : next
+  return withSignals(asked, signals, event.time, t)
 }
 
 function onToolCall(state: MindState, event: SessionEventLike, opts: FoldOptions): MindState {
   const t = opts.tunables
   const o = asRecord(event.data)
   const name = typeof o['name'] === 'string' ? o['name'] : ''
-  const progress = { ...state.progress, toolCallsThisTurn: state.progress.toolCallsThisTurn + 1 }
+  // 性格证据：这一轮用了哪些工具、是不是验证类工具。
+  // 判的是**工具名**而不是它的自我描述——"我验过了"这句话不算证据。
+  const seenTools = state.progress.seenTools.includes(name)
+    ? state.progress.seenTools
+    : [...state.progress.seenTools, name]
+  const isNew = !state.progress.seenTools.includes(name)
+  const progress = {
+    ...state.progress,
+    toolCallsThisTurn: state.progress.toolCallsThisTurn + 1,
+    toolNamesThisTurn: [...state.progress.toolNamesThisTurn, name],
+    newToolsThisTurn: state.progress.newToolsThisTurn + (isNew ? 1 : 0),
+    verifiedThisTurn: state.progress.verifiedThisTurn || isVerificationTool(name),
+    seenTools,
+  }
 
   if (name !== INNER_NOTE_TOOL) return { ...state, progress, folded: state.folded + 1, updatedAt: event.time }
 
@@ -341,15 +414,24 @@ function onToolCall(state: MindState, event: SessionEventLike, opts: FoldOptions
   if (!note) return { ...state, progress, folded: state.folded + 1, updatedAt: event.time }
 
   const thought = applyNote(state.thought, note, event.time, t)
-  // 自我认知来自**自己反复说过的判断**，而不是来自一次自我宣示。
-  const statement = note.workingJudgment ?? note.intent ?? note.metaCheck ?? ''
-  let persona = statement ? observeSelfStatement(state.persona, statement, event.time, t) : state.persona
-  persona = settleKernel(persona, event.time, t)
+  // 动作日志：四要素齐全才记（缺项由 `makeAction` 返回 null 拦掉）。
+  // **不可变**：只追加，不改旧条目——"当时做了什么"和"现在认为什么"必须分开。
+  const record = note.action === undefined ? null : makeAction(note.action, event.time, state.session)
+  const actions =
+    record === null ? state.actions : pushAction(state.actions, record, t.actionLogMax)
+  // 内核：**它自己显式调**（`inner_note.kernel`），不再从自评里沉淀。
+  // 旧做法（`observeSelfStatement` → `traits` → `settleKernel`）拿"它说过的判断"
+  // 当证据，沉淀出来的是任务判断而不是性格——用户裁定过那是根本性错误。
+  const persona =
+    note.kernel === undefined
+      ? state.persona
+      : applyKernelNote(state.persona, note.kernel, event.time, t)
 
   return {
     ...state,
     thought,
     persona,
+    actions,
     progress: { ...progress, notesThisTurn: progress.notesThisTurn + 1 },
     folded: state.folded + 1,
     updatedAt: event.time,
@@ -391,7 +473,16 @@ function onToolResult(state: MindState, event: SessionEventLike, t: MindTunables
       ? relieve(state.thought, t.tensionRelief, event.time)
       : state.thought
 
-  return withSignals({ ...state, progress, thought }, signals, event.time, t)
+  // 卡住 / 从卡住里出来：**只在跨过阈值的那一刻**记，不是"现在有几个失败"。
+  // 后者会让卡着的每一轮都记一条，注入里就一直在说"这条走不通"。
+  let next: MindState = { ...state, progress, thought }
+  const errorsBefore = state.progress.consecutiveErrors
+  const stuck = detectStuck(failed, errorsBefore)
+  if (stuck !== null) next = pushEpisode(next, stuck, event.time)
+  const recovered = detectRecovered(failed, errorsBefore)
+  if (recovered !== null) next = pushEpisode(next, recovered, event.time)
+
+  return withSignals(next, signals, event.time, t)
 }
 
 function onAssistantMessage(state: MindState, event: SessionEventLike, t: MindTunables): MindState {
@@ -415,7 +506,17 @@ function onAssistantMessage(state: MindState, event: SessionEventLike, t: MindTu
   else if (metrics.chars > 0 && metrics.chars < 200) persona = driftVoice(persona, { brevity: 1 }, event.time, t)
 
   return withSignals(
-    { ...state, persona, progress: { ...state.progress, lastAssistantChars: metrics.chars } },
+    {
+      ...state,
+      persona,
+      progress: {
+        ...state.progress,
+        lastAssistantChars: metrics.chars,
+        // 性格证据：这一条回复里有没有"搞定了 / 完成了"这类声明。
+        // 光有声明不算证据——回合结束时还要看这一轮到底验没验（见 `observeRound`）。
+        claimedDoneThisTurn: state.progress.claimedDoneThisTurn || claimsDone(metrics.text),
+      },
+    },
     signals,
     event.time,
     t,
@@ -498,7 +599,6 @@ function onTurnEnd(state: MindState, event: SessionEventLike, t: MindTunables): 
   if (reason === 'completed') thought = relieve(thought, t.tensionRelief * 0.5, event.time)
 
   let persona = noteInteraction(state.persona, { turn: true }, event.time, t)
-  persona = settleKernel(persona, event.time, t)
 
   // v1.2 自更新闭环最慢的一环：性情基线跟着心境漂（半衰期按天算）。
   // 出厂基线取配置里的 `t.baseline`，所以漂移永远有界；只在回合收束时动一次。
@@ -512,12 +612,39 @@ function onTurnEnd(state: MindState, event: SessionEventLike, t: MindTunables): 
     progress.summaryReason = null
   }
 
+  // 较真这一根：回合收尾时才判得准（这一轮到底验没验、有没有空口说完成）。
+  persona = noteRigor(persona, state.progress.verifiedThisTurn, state.progress.claimedDoneThisTurn, event.time, t)
+
   const next: MindState = {
     ...state,
     affect,
     thought,
     persona,
     progress,
+  }
+  // 性格：**回合收尾时算一次**，证据全部来自这一轮的实际行为（工具名、验证动作、被否）。
+  // 算完就把本回合的临时统计清空——它们只服务这一次结算，不该留在档案里。
+  const stuck = state.express.episodes.some((e) => e.kind === 'stuck' && event.time - e.at < 30 * 60 * 1000)
+  const recovered = state.express.episodes.some((e) => e.kind === 'recovered' && event.time - e.at < 30 * 60 * 1000)
+  next.character = observeRound(next.character, {
+    verified: state.progress.verifiedThisTurn,
+    claimedDone: state.progress.claimedDoneThisTurn,
+    toolNames: state.progress.toolNamesThisTurn,
+    newTools: state.progress.newToolsThisTurn,
+    hadError: stuck,
+    recovered,
+    pushback: state.progress.pushbackThisTurn,
+    // 主动开口的证据在 `proactive` 那条线上（它在回合之间判定），这里拿不到；
+    // 传 false 而不是猜一个——猜出来的"外向"是编的。
+    spokeUp: false,
+  })
+  next.progress = {
+    ...progress,
+    toolNamesThisTurn: [],
+    newToolsThisTurn: 0,
+    pushbackThisTurn: false,
+    verifiedThisTurn: false,
+    claimedDoneThisTurn: false,
   }
   return withSignals(next, signals, event.time, t)
 }
@@ -759,12 +886,9 @@ function withMemory(state: MindState, event: SessionEventLike, opts: FoldOptions
       return { ...state, memory, updatedAt: event.time }
     }
 
-    if (event.type === 'turn/end') {
-      // 回合收束只做一件事：把"被反复取用 / 重要度高"的短期条目**固化**进全局库。
-      // （v2.3 起这里不再"结算听来的原句"——用户的原话根本不入库，见 `user/message` 分支。）
-      const solidified = solidify(state.memory, event.time, t)
-      return solidified === state.memory ? state : { ...state, memory: solidified, updatedAt: event.time }
-    }
+    // 回合收束这里**不再做任何事**（2026-11-24）。
+    // 它原来干的是"把够格的手边条目固化进全局库"——短期层删掉之后，这件事没有来源了：
+    // 它自己记一条就直接进长期库，不需要中转；日记永远是日记，不会被搬成"我认的理"。
   } catch {
     // 想不起来是可以接受的失败；把折叠搞挂不是
   }
@@ -838,12 +962,21 @@ export function finalize(state: MindState, now: number, opts: FoldOptions, seq?:
   const t = opts.tunables
   let memory = state.memory
 
-  // 材料 = **这一段自己长出来的**条目（`digested` 名单之外的那些，见 types.ts）。
-  // 不能拿"手边这一池"当材料：短期池是按工作区从磁盘载入的，里面装着别的会话留下的陈年
-  // 条目；拿它代笔就会写出"还没解决什么：[seq 433] 你这个包结构…"——那是几个月前的事，
-  // 跟这一段毫无关系，却成了它的日记。适配层在载入短期池时把载入的那批标成已消化。
+  // 材料 = **这一段它自己记下的**条目（跨会话库里带本会话 id 的那些，且不在 digested 里）。
+  //
+  // 2026-11-25 短期层删掉之后改的：以前拿"手边这一池"当材料，而短期池是按工作区
+  // 从磁盘载入的——里面装着别的会话留下的陈年条目，拿它代笔就会写出
+  // "还没解决什么：[seq 433] 你这个包结构…"，那是几个月前的事。
+  // 现在库里每条都记着"哪一段写的"（`sessionId`），材料就能精确到这一段。
+  //
+  // 两个来源都认：状态里的 `session`（由投影的 `init` 从会话头读）与 `opts.sessionId`
+  // （适配层直接传）。正常情况下两者一样；但状态那边读不到会话头时会是空串，
+  // 只认它就会把"这一段写的"全判成外人。
   const digested = new Set(memory.digested ?? [])
-  const material = memory.short.filter((entry) => entry.scope !== 'session' && !digested.has(entry.id))
+  const mine = new Set([state.session, opts.sessionId ?? ''].filter((id) => id !== ''))
+  const material = memory.global.filter(
+    (entry) => typeof entry.sessionId === 'string' && mine.has(entry.sessionId) && !digested.has(entry.id),
+  )
   if (material.length === 0) {
     // 如实说一声：适配层据此在本会话的 summary.md 里写"这一段没有值得留下的"
     opts.note?.('[记忆] 这一段没有值得留下的，会话日记没有新增')

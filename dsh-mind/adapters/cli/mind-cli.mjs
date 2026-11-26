@@ -133,7 +133,6 @@ function main() {
       dynamic: segments.dynamic,
       emotions,
       tension: Number(state.thought.tension.toFixed(2)),
-      short: state.memory.short.length,
       session: state.memory.session.length,
       global: state.memory.global.length,
     }
@@ -143,7 +142,7 @@ function main() {
     say(`── 第 ${report.turn} 轮收束（已折 ${folded} 个事件）`)
     say(report.dynamic || '（这一段是空的——没有值得说的东西时它就该空着）')
     say(
-      `　情绪：${report.emotions || '平静'}｜张力 ${report.tension}｜手边记忆 ${report.short} 条｜本会话日记 ${report.session} 条｜跨会话库 ${report.global} 条`,
+      `　情绪：${report.emotions || '平静'}｜张力 ${report.tension}｜本会话日记 ${report.session} 条｜跨会话库 ${report.global} 条`,
     )
   }
 
@@ -160,9 +159,9 @@ function main() {
   say()
   say('## 面板 / 跨会话档案')
   const persist = mind.persist(at(6))
-  say(`　档案里有：人设 1 份、跨会话库 ${persist.memory.global.length} 条、本会话日记 ${persist.memory.session.length} 条、手边记忆 ${persist.memory.short.length} 条`)
+  say(`　档案里有：人设 1 份、跨会话库 ${persist.memory.global.length} 条、本会话日记 ${persist.memory.session.length} 条`)
   say(`　性情基线 ${persist.baseline.valence.toFixed(2)}/${persist.baseline.arousal.toFixed(2)}/${persist.baseline.dominance.toFixed(2)}`)
-  say('　落盘三处（v3：一行一份快照，读最后一行）：global/memory.jsonl.zst（跨会话库）、sessions/<会话 id>/memory.jsonl.zst（本会话日记，可修订）、short/<工作区>.jsonl.zst（短期，全量覆盖）')
+  say('　落盘两处（v3：一行一份快照，读最后一行）：global/memory.jsonl.zst（跨会话库）、sessions/<会话 id>/memory.jsonl.zst（本会话日记，可修订）。短期层已删（2026-11-25），盘上若还有 short/ 下的老文件，启动时会被搬进跨会话库。')
   say(`　累计：回合 ${persist.stats.turns}｜情绪脉冲 ${persist.stats.pulses}｜主动开口 ${persist.stats.proactive}`)
 
   if (has('--json')) {

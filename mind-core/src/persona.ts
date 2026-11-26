@@ -14,8 +14,7 @@
  */
 
 import type { MindTunables } from './config.js'
-import { DAY } from './dynamics.js'
-import type { KernelSnapshot, PersonaState, Trait, VoiceState } from './types.js'
+import type { PersonaState, VoiceState } from './types.js'
 
 /** 说话习惯的允许区间（相对初始 0.5 的 ±limit）。 */
 function voiceBounds(limit: number): { lo: number; hi: number } {
@@ -27,108 +26,65 @@ function clampVoice(v: number, limit: number): number {
   return v < lo ? lo : v > hi ? hi : v
 }
 
-/** 自我陈述 -> 主题键。 */
-export function traitKeyOf(text: string): string {
-  // 去掉标点与空白，取前 12 个字作为"同一件事"的判定依据。
-  // 这是个刻意的粗粒度做法：宁可把两件相近的事算成一件，也不要把同一件事算成十件。
-  const cleaned = text.replace(/[\s，。；：、！？"'（）()【】\[\]—…·]/g, '')
-  return cleaned.slice(0, 12)
-}
-
 /**
- * 从一条自我陈述里积累证据。
- * 同一个主题反复出现，并且**跨越了时间**，才会被提升为自我认知。
+ * 内核调整：**它自己显式改**，不靠"自评反复出现"。
+ *
+ * 2026-11-24 重做。原来这里叫 `settleKernel`，做法是从 `traits`（它自己说过的判断）
+ * 里挑"反复出现且跨了时间"的，慢慢把权重推向 1。两个问题：
+ *
+ *  1. **证据是自评**。"我每次都跑测试"被记成"重视验证"，哪怕一次没跑——
+ *     用户已经裁定过这是根本性错误。
+ *  2. **产物不是性格**。实机上沉淀出来的是"用户看截图挑细节，说明要的是肉眼可验证的一致性"
+ *     这种**任务判断**，把它当成人设的一部分纯属张冠李戴。
+ *
+ * 用户的裁定是："内核可以由用户调整，大模型也可以自己调整，内核这个东西也不是一成不变的，
+ * 就比如是个人就不会一直不变。"所以改由它自己显式调用（`inner_note.kernel`）。
+ *
+ * 三条纪律：
+ *  · **硬边界不动**：`boundaries` 是安全底线，只有用户能改，模型的调整碰不到它；
+ *  · **单次改动有天花板**（`kernelDrift`）：一次想通不等于换个人；
+ *  · **每次改动留快照**：可回滚、可审计，理由（`why`）一起存下来。
  */
-export function observeSelfStatement(
+export function applyKernelNote(
   persona: PersonaState,
-  text: string,
+  note: { name?: string; values?: Record<string, number>; why?: string },
   at: number,
   t: MindTunables,
 ): PersonaState {
-  const label = text.replace(/\s+/g, ' ').trim()
-  const key = traitKeyOf(label)
-  if (!key) return persona
+  const name = typeof note.name === 'string' ? note.name.trim() : ''
+  const incoming = note.values ?? {}
+  const keys = Object.keys(incoming).filter((key) => Number.isFinite(incoming[key]))
+  if (name === '' && keys.length === 0) return persona
 
-  const traits = persona.traits.map((x) => ({ ...x }))
-  const existing = traits.find((x) => x.key === key)
-  if (existing) {
-    existing.hits += 1
-    existing.lastAt = at
-    existing.label = label
-    existing.spanDays = (existing.lastAt - existing.firstAt) / DAY
-    // 反复被印证 -> 权重涨，但涨得很慢。
-    existing.weight = Math.min(existing.weight + t.traitDrift / 4, 1)
-    if (existing.hits < t.traitMinHits || existing.spanDays < t.traitMinSpanDays) {
-      // 证据还不够：留在候选区（traits 里 weight 低的那批），不参与提示词。
-      return { ...persona, traits, updatedAt: at }
-    }
-  } else {
-    traits.push({
-      key,
-      label,
-      weight: 0.2,
-      hits: 1,
-      firstAt: at,
-      lastAt: at,
-      spanDays: 0,
-      settledAt: null,
-    })
-    return { ...persona, traits, updatedAt: at }
+  const values = { ...persona.kernel.values }
+  const changes: string[] = []
+  for (const key of keys) {
+    const target = Math.min(Math.max(incoming[key] as number, 0), 1)
+    const before = values[key] ?? 0
+    // 单次最多挪 kernelDrift：想通一次不等于换个人。
+    const delta = Math.min(Math.max(target - before, -t.kernelDrift), t.kernelDrift)
+    const after = Number((before + delta).toFixed(4))
+    if (after === before) continue
+    values[key] = after
+    changes.push(`${key} ${before.toFixed(2)}→${after.toFixed(2)}`)
   }
+  const renamed = name !== '' && name !== persona.kernel.name
+  if (!renamed && changes.length === 0) return persona
 
-  // 到达阈值 -> 正式提升（这里只标记，权重已经在上面涨过了）。
-  const promoted = traits.find((x) => x.key === key)
-  if (promoted && promoted.weight < 0.5) promoted.weight = 0.5
-  return { ...persona, traits, driftCount: persona.driftCount, updatedAt: at }
-}
-
-/** 已经立住的自我认知（进提示词的就是这些）。 */
-export function settledTraits(persona: PersonaState, t: MindTunables): Trait[] {
-  return persona.traits
-    .filter((x) => x.hits >= t.traitMinHits && x.spanDays >= t.traitMinSpanDays && x.weight >= 0.5)
-    .sort((a, b) => b.weight - a.weight)
-}
-
-/**
- * 内核沉淀：反复出现的自我认知，久了会变成"我就是这样的人"。
- * 这是那人设按年变化的唯一入口，四条限制都在这里。
- */
-export function settleKernel(persona: PersonaState, at: number, t: MindTunables): PersonaState {
-  const candidates = persona.traits.filter(
-    (x) =>
-      x.settledAt === null && x.hits >= t.kernelMinEvidence && x.spanDays >= t.kernelMinSpanDays,
-  )
-  if (candidates.length === 0) return persona
-
-  let values = { ...persona.kernel.values }
-  const history: KernelSnapshot[] = [...persona.kernelHistory]
-  let changed = 0
-
-  for (const trait of candidates) {
-    const before = values[trait.key] ?? 0
-    // 单次改动幅度天花板（kernelDrift），方向永远朝"更像那件事"。
-    const after = before + Math.sign(1 - before || 1) * t.kernelDrift
-    const bounded = Math.abs(after - before) > t.kernelDrift ? before + t.kernelDrift : after
-    history.push({
-      at,
-      reason: `「${trait.label}」被反复印证 ${trait.hits} 次、跨 ${trait.spanDays.toFixed(0)} 天，沉淀成内核的一部分`,
-      evidence: [`hits=${trait.hits}`, `spanDays=${trait.spanDays.toFixed(1)}`],
-      values: { ...values },
-    })
-    values[trait.key] = Number(bounded.toFixed(4))
-    changed += 1
-  }
-
-  const traits = persona.traits.map((x) =>
-    candidates.some((c) => c.key === x.key) ? { ...x, settledAt: at } : x,
-  )
-
+  const reason = note.why?.trim()
   return {
     ...persona,
-    kernel: { ...persona.kernel, values },
-    kernelHistory: history.slice(-t.kernelHistoryKeep),
-    traits,
-    driftCount: persona.driftCount + changed,
+    kernel: { ...persona.kernel, ...(renamed ? { name } : {}), values },
+    kernelHistory: [
+      ...persona.kernelHistory,
+      {
+        at,
+        reason: reason !== undefined && reason !== '' ? reason : '它自己调整了内核',
+        evidence: [...(renamed ? [`自称 → ${name}`] : []), ...changes],
+        values: { ...values },
+      },
+    ].slice(-t.kernelHistoryKeep),
+    driftCount: persona.driftCount + (renamed ? 1 : 0) + changes.length,
     updatedAt: at,
   }
 }
@@ -172,12 +128,18 @@ export function driftVoice(
       persona.voice.initiative + Math.sign(delta.initiative ?? 0) * step,
       t.voiceDrift,
     ),
+    // 2026-11-23 新增的两根。它们的驱动源是**实际行为**（验没验 / 认不认错），
+    // 所以跟"说得多认真"无关——这正是它们存在的理由。
+    rigor: clampVoice(persona.voice.rigor + Math.sign(delta.rigor ?? 0) * step, t.voiceDrift),
+    candor: clampVoice(persona.voice.candor + Math.sign(delta.candor ?? 0) * step, t.voiceDrift),
   }
   if (
     voice.brevity === persona.voice.brevity &&
     voice.warmth === persona.voice.warmth &&
     voice.directness === persona.voice.directness &&
-    voice.initiative === persona.voice.initiative
+    voice.initiative === persona.voice.initiative &&
+    voice.rigor === persona.voice.rigor &&
+    voice.candor === persona.voice.candor
   ) {
     return persona
   }
@@ -200,6 +162,8 @@ export function noteInteraction(
     question?: boolean
     repeat?: boolean
     turn?: boolean
+    /** 用户明确指出"这是你的错"（`own_fault`）：认错速度往上抬。 */
+    ownFault?: boolean
   },
   at: number,
   t: MindTunables,
@@ -220,11 +184,32 @@ export function noteInteraction(
   // 主动：被追问 → 多给一层；被打断 → 说明多嘴了
   if (ev.question) delta.initiative = 1
   if (ev.interrupt) delta.initiative = -1
+  // 认错速度：被指出是自己的错 → 抬；被否之后仍然硬顶（驳回但没认）→ 压
+  if (ev.ownFault) delta.candor = 1
+  if (ev.pushback && ev.ownFault !== true) delta.candor = -1
   // 同时被谢又被打断这种矛盾输入：让"收着"压过"暖"，宁可少说一句
   if (ev.interrupt && delta.warmth !== undefined && delta.warmth > 0) delta.warmth = -1
 
   if (Object.keys(delta).length === 0) return next
   return driftVoice(next, delta, at, t)
+}
+
+/**
+ * 较真这一根单独走：它的驱动源只在**回合收尾**时才齐（验没验 / 说没说完成）。
+ *
+ * 为什么不并进 `noteInteraction`：那个函数在用户说话的当口调用，那时这一轮还没验完，
+ * 拿它来判"较真"会永远判成"没验"。
+ */
+export function noteRigor(
+  persona: PersonaState,
+  verified: boolean,
+  claimedDone: boolean,
+  at: number,
+  t: MindTunables,
+): PersonaState {
+  if (verified) return driftVoice(persona, { rigor: 1 }, at, t)
+  if (claimedDone) return driftVoice(persona, { rigor: -1 }, at, t)
+  return persona
 }
 
 /** 用户给的 persona.md 直接接管内核（这不算演化，不写快照）。 */
@@ -256,16 +241,10 @@ export function describePersona(persona: PersonaState, t: MindTunables): string[
   lines.push(
     `语气：简洁 ${v.brevity.toFixed(2)} / 温度 ${v.warmth.toFixed(2)} / 直给 ${v.directness.toFixed(2)}（区间 ±${t.voiceDrift}）`,
   )
-  const settled = settledTraits(persona, t)
-  const pending = persona.traits.length - settled.length
-  if (settled.length > 0) {
-    lines.push('自我认知（已立住）：')
-    for (const trait of settled.slice(0, 5)) {
-      lines.push(`　· ${trait.label}（见过 ${trait.hits} 次，前后跨 ${trait.spanDays.toFixed(1)} 天）`)
-    }
-  }
+  // 自我认知那一节删掉了（2026-11-24）：它列的是 `traits`——从自评提炼的东西。
+  // 现在"它是什么样的人"由 `character.ts` 的行为五维回答，那条线看面板。
+  // 内核改由它自己调（`inner_note.kernel`），历史在 `kernelHistory` 里。
   // 这些话是给人看的：不用"沉淀""年尺度"这类内部说法
-  if (pending > 0) lines.push(`候选自我认知：${pending} 条（还不足以写进"我是谁"，先记着）`)
   const kernelKeys = Object.keys(persona.kernel.values)
   lines.push(
     kernelKeys.length === 0

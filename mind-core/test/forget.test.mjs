@@ -18,12 +18,11 @@ import {
   describeMemory,
   emptyMemory,
   emptyState,
+  appendSession,
   findEntries,
   forgetEntries,
   normalizeMemory,
   rememberLong,
-  rememberShort,
-  solidify,
 } from '../lib/index.js'
 
 const T = DEFAULT_TUNABLES
@@ -86,33 +85,32 @@ test('findEntries：不带词列全部，带词按重合度排，对不上就是
   assert.equal(findEntries(memory, '今天天气不错', 5).length, 0, '只对一个「不」字不算命中，对不上就该是空')
 })
 
-test('forgetEntries：三层一起删，并留下遗忘名单', () => {
+test('forgetEntries：两层一起删，并留下遗忘名单', () => {
+  // 2026-11-25 改：短期层删掉之后只剩"日记 / 跨会话库"两层，
+  // `solidify`（升格）也没有了——它记下的东西直接进库。
   let memory = emptyMemory(0)
-  memory = rememberShort(memory, { kind: 'agreement', text: '这个项目用 pnpm', importance: 0.85, at: 1000 }, T)
-  // 固化才是"同一条进入全局库"的正路：`rememberLong` 会把已有的近重复条目当重复而跳过（这是对的，
-  // 不然短期里记过一句、全局库里又存一遍，检索时就会看到两条一模一样的东西）。
-  memory = solidify(memory, 1000, T)
-  // v2.4.y：升格是**搬走**，不是复制——手边不再留同一份，库里只有一条。
-  assert.equal(memory.short.length, 0, '搬走之后手边没了（不再有同一条的两个副本）')
-  assert.equal(memory.global.length, 1, '重要度 0.85 ≥ 0.75，够固化条件')
+  memory = rememberLong(memory, { kind: 'agreement', text: '这个项目用 pnpm', importance: 0.85, at: 1000 }, T)
+  memory = appendSession(
+    memory,
+    { kind: 'fact', text: '这一段试过用 npm 装，装不上', at: 1200, ws: null, sessionId: 's-x' },
+    T,
+  )
+  assert.equal(memory.global.length, 1)
+  assert.equal(memory.session.length, 1)
 
-  // 再放一条**不够格固化**的手边条目，这样"三层一起删"才真的有两层可删
-  memory = rememberShort(memory, { kind: 'fact', text: '手边只留这一条', importance: 0.5, at: 1500 }, T)
-  assert.equal(memory.short.length, 1)
-
-  const shortId = memory.short[0].id
+  const sessionId = memory.session[0].id
   const globalId = memory.global[0].id
-  const after = forgetEntries(memory, [shortId, globalId], 2000)
-  assert.equal(after.short.length, 0)
-  assert.equal(after.global.length, 0, '全局库里那条也要删（按它自己的 id）')
-  assert.deepEqual(after.forgotten, [shortId, globalId], '名单必须记下来，否则下次落盘它会长回来')
+  const after = forgetEntries(memory, [sessionId, globalId], 2000)
+  assert.equal(after.session.length, 0)
+  assert.equal(after.global.length, 0, '库里那条也要删（按它自己的 id）')
+  assert.deepEqual(after.forgotten, [sessionId, globalId], '名单必须记下来，否则下次落盘它会长回来')
   assert.match(describeMemory(after).join('\n'), /已遗忘：2 条/, '划掉过几条也要如实说')
 
   assert.equal(forgetEntries(memory, [], 3000), memory, '没给 id 就原样返回（引用不变）')
 
   // 已经不在库里的 id：列表不动，但名单仍然记它——这是"别的会话接管档案时不许长回来"的保证
   const ghost = forgetEntries(memory, ['m不存在'], 3000)
-  assert.equal(ghost.short.length, memory.short.length)
+  assert.equal(ghost.session.length, memory.session.length)
   assert.equal(ghost.global.length, memory.global.length)
   assert.deepEqual(ghost.forgotten, ['m不存在'])
 })
@@ -135,8 +133,8 @@ test('模型调 forget_memory：折叠时删掉，且同一份日志重放得到
   for (const event of events) state = fold(state, event)
   // 没有工作区的会话：条目落在**本会话日记**那一层（v2.0 的 resolveScope），
   // 所以"库里有几条"得把三层都数上，不能只看 short。
-  const count = (m) => m.short.length + m.session.length + m.global.length
-  const entriesOf = (m) => [...m.short, ...m.session, ...m.global]
+  const count = (m) => m.session.length + m.global.length
+  const entriesOf = (m) => [...m.session, ...m.global]
   assert.equal(count(state.memory), 1, '它自己写了一条')
 
   const id = entriesOf(state.memory)[0].id
@@ -158,8 +156,8 @@ test('forget_memory 指认不明时什么都不删（遗忘不可逆，宁可不
   let state = emptyState(T, 0)
   state = fold(state, toolCall('inner_note', { remember: '这个项目用 pnpm', rememberKind: 'agreement' }, 1000))
   // v2.0 起了三层，所以"库里有几条"要把三层都数上
-  const count = (m) => m.short.length + m.session.length + m.global.length
-  const entriesOf = (m) => [...m.short, ...m.session, ...m.global]
+  const count = (m) => m.session.length + m.global.length
+  const entriesOf = (m) => [...m.session, ...m.global]
   const before = count(state.memory)
 
   const noMatch = fold(state, toolCall('forget_memory', { text: '完全不相干的一句话' }, 2000))

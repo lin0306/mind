@@ -19,6 +19,7 @@ import {
   memoryCounts,
   normalizePersist,
   normalizeState,
+  rememberAuto,
   rememberLong,
   toPersist,
 } from '../lib/index.js'
@@ -45,28 +46,32 @@ test('分级写库：偏好不带工作区，约定/事实带当前工作区', (
   let state = { ...fresh(), workspace: HERE }
   state = fold(state, note({ remember: '回复先给结论，不要长篇铺垫', rememberKind: 'preference' }, 2, 150))
 
-  const pref = state.memory.short.find((e) => e.kind === 'preference')
-  assert.ok(pref, '偏好要被认出来并进短期')
+  const pref = state.memory.global.find((e) => e.kind === 'preference')
+  assert.ok(pref, '偏好要被认出来并进库')
   assert.equal(pref.ws, '', '关于"人"的偏好显式标成全局（空串），不是缺省——两者面板上是两档')
   assert.equal(pref.scope, 'global', 'v2.0：归属写进 scope，不再靠 ws 猜')
 
   state = fold(state, note({ remember: '这个项目用 pnpm，不要用 npm', rememberKind: 'agreement' }, 3, 200))
-  const rule = state.memory.short.find((e) => e.kind === 'agreement')
+  const rule = state.memory.global.find((e) => e.kind === 'agreement')
   assert.ok(rule, '明确的规矩要被认出来')
   assert.equal(rule.ws, HERE, '关于"项目"的记忆带写入时的工作区键')
-  assert.equal(rule.scope, 'workspace', '有工作区就是"这个项目的"，与"关于人"的全局不是同一档')
+  // 2026-11-25 改：短期层删掉之后，带工作区的条目**直接进跨会话库**（`scope: 'global'`），
+  // 靠 `ws` 标出处来区分"这个项目的"和"关于人的"。以前那一档叫 `workspace`，是手边层。
+  assert.equal(rule.scope, 'global', '进跨会话库；"这个项目的"由 ws 标出来，不是另一档 scope')
 })
 
 /** 造三条不同归属的记忆：会话日记 / 显式全局 / 某个工作区。 */
 function layered() {
   let memory = fresh().memory
-  memory = rememberLong(
+  // 用 `rememberAuto`（按 scope 分流的正路），不是 `rememberLong`——
+  // 后者会把"该进日记的"也硬塞进库，那样测出来的路由是假的。
+  memory = rememberAuto(
     memory,
     { kind: 'agreement', text: '这个会话里先用 pnpm 试试依赖', importance: 0.8, ws: null, sessionId: 's-1', seq: 7, at: 0 },
     T,
   )
-  memory = rememberLong(memory, { kind: 'preference', text: '我讨厌长篇铺垫，回复要先给结论', importance: 0.9, ws: '', at: 0 }, T)
-  memory = rememberLong(memory, { kind: 'fact', text: '本项目的构建脚本放在 scripts 目录', importance: 0.7, ws: HERE, at: 0 }, T)
+  memory = rememberAuto(memory, { kind: 'preference', text: '我讨厌长篇铺垫，回复要先给结论', importance: 0.9, ws: '', at: 0 }, T)
+  memory = rememberAuto(memory, { kind: 'fact', text: '本项目的构建脚本放在 scripts 目录', importance: 0.7, ws: HERE, at: 0 }, T)
   return memory
 }
 
@@ -81,8 +86,10 @@ test('按层路由：会话归属进日记，别的进全局库', () => {
   assert.equal(memory.global.length, 2, '显式全局 / 某个工作区，都进全局库（一个库，两种归属）')
   assert.equal(memory.global.find((e) => e.kind === 'preference').scope, 'global')
   const fact = memory.global.find((e) => e.kind === 'fact')
+  // 2026-11-25：带工作区的条目住在**库**里（短期层删了），但 `scope` 仍然是 `workspace`——
+  // 那个字段管的是**可见性**（只在这个项目里算"本处"），不是"住在哪一层"。
   assert.equal(fact.scope, 'workspace')
-  assert.equal(fact.ws, HERE, '空串与具体工作区在存储层是同一条路，靠 scope 区分')
+  assert.equal(fact.ws, HERE, '空串与具体工作区在存储层是同一条路，靠 ws 区分')
 })
 
 test('计数按层分：日记不算"别处"，只有别的工作区才叫 other', () => {
@@ -106,7 +113,11 @@ test('落盘往返：归属（scope / ws / sessionId）与 seq 都要原样回�
   assert.equal(back.memory.session[0].sessionId, 's-1')
   assert.equal(back.memory.session[0].seq, 7, 'seq 记的是"写在第几个事件上"，回放日志要用')
   assert.equal(back.memory.global.length, 2)
-  assert.equal(back.memory.global.find((e) => e.kind === 'fact').scope, 'workspace', 'scope 不能被规范化吃掉')
+  // 归属要原样往返。注意 `scope` 对"带工作区的条目"存的是 `workspace`——
+  // 那是**可见性**标记（只在这个项目里算"本处"），不是"住在哪一层"（它住在库里）。
+  const backFact = back.memory.global.find((e) => e.kind === 'fact')
+  assert.equal(backFact.ws, HERE, '工作区键要原样回来')
+  assert.equal(backFact.scope, 'workspace', '可见性标记不能被规范化吃掉')
 })
 
 test('老档案没有归属信息：按 ws 的老语义推导，不替历史编归属', () => {
@@ -128,7 +139,6 @@ test('老档案没有归属信息：按 ws 的老语义推导，不替历史编�
     0,
   )
 
-  assert.equal(old.memory.short.length, 0)
   assert.equal(old.memory.session.length, 1, 'ws:null + sessionId 的老条目 → 会话日记那一层')
   assert.equal(old.memory.session[0].text, '那次会话里说的事')
   assert.equal(old.memory.global.length, 3, '其余进全局库')

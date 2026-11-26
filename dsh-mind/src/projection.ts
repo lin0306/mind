@@ -12,10 +12,10 @@
 import {
   KIND_LABEL,
   applyEvent,
+  AXIS_LABEL,
   describeEmotions,
   describeMemory,
   describePersona,
-  describeShort,
   describeThought,
   dominantEmotion,
   emptyState,
@@ -52,7 +52,7 @@ export const PROJECTION_KEY = 'mind'
 export const STATE_VERSION = 3
 
 /** 会话状态里**必须**存在的顶层键（zod 降级 shim 与自检都用它）。 */
-export const STATE_KEYS = ['affect', 'thought', 'persona', 'memory', 'workspace', 'session', 'progress', 'pulses', 'folded', 'updatedAt'] as const
+export const STATE_KEYS = ['affect', 'thought', 'persona', 'memory', 'express', 'character', 'actions', 'workspace', 'session', 'progress', 'pulses', 'folded', 'updatedAt'] as const
 
 /** zod 是否可用（诊断输出要如实报告）。 */
 export const hasZod = (() => {
@@ -91,6 +91,13 @@ export function buildStateSchema(): unknown {
       // 会话 id 同样是字符串（空串 = 拿不到头）。它只用来标"这条记忆是哪个会话写的"
       session: z['string']?.() ?? anyNode,
       progress: anyNode,
+      // 表达层：情境转变记录。**必须声明**，否则 zod 会把它剥掉——
+      // 剥掉的表现是"注入里永远没有味道"，而且静默无声（这个坑踩过两次）。
+      express: anyNode,
+      // 性格（从行为算的五维，带证据条数）
+      character: anyNode,
+      // 动作日志（做过什么）：**不可变、纯追加**，跟上面那些可修订的层分开
+      actions: z['array']?.(anyNode) ?? anyNode,
       pulses: z['array']?.(anyNode) ?? anyNode,
       folded: numberNode,
       updatedAt: numberNode,
@@ -149,13 +156,17 @@ export function buildViewSchema(): unknown {
         emotionWords: arrayNode,
         tension: z['number']?.(),
         thoughtAt: z['number']?.(),
+        nextAction: anyNode,
+        intent: anyNode,
+        blocker: anyNode,
         selfPortrait: anyNode,
+        expressEpisodes: arrayNode,
+        character: arrayNode,
+        actions: arrayNode,
         folded: z['number']?.(),
         mood: anyNode,
         voice: anyNode,
         voiceTraits: arrayNode,
-        shortMemory: arrayNode,
-        shortGroups: arrayNode,
         sessionMemory: arrayNode,
         longGroups: arrayNode,
         memoryKinds: arrayNode,
@@ -218,6 +229,12 @@ export interface MindView {
    * （用户盯着一条两天前的记录问过）。有了这个时间戳，面板才能如实说"最近一次"。
    */
   thoughtAt: number
+  /** 下一步要做什么（行动卡）。没写过就是 null。 */
+  nextAction: string | null
+  /** 在做什么（行动卡第一行）。没写过就是 null。 */
+  intent: string | null
+  /** 卡在哪（人话）。没卡着就是 null。 */
+  blocker: string | null
   /**
    * 它自己写的人设自述（`inner_note` 的 `selfPortrait` 参数）。
    *
@@ -225,6 +242,22 @@ export interface MindView {
    * 没写过就是 null——此时注入侧走规则兜底，面板如实说"还没写过"。
    */
   selfPortrait: { text: string; at: number } | null
+  /**
+   * 最近发生过哪些情境转变（表达层用，面板给"此刻"那一栏画时间线）。
+   *
+   * 它只记**发生过的**（卡住 / 刚搞定 / 给了个硬活 / 某情绪涨起来），不记"现在是不是"——
+   * 后者由当前状态现算。给面板是为了让你看见"它什么时候被允许说一句人话"。
+   */
+  expressEpisodes: { kind: string; at: number; word?: string }[]
+  /** 性格五维：数值 + 证据条数（证据不足时面板显示"证据不足"，注入里也不出现）。 */
+  character: { key: string; label: string; value: number; evidence: number }[]
+  /**
+   * 动作日志（做过什么）：**给面板画时间线用的镜像**。
+   *
+   * 注意它**不进注入**——长期的东西一律不注入，只能靠 `recall_memory` 工具查。
+   * 这里给面板，是为了让你能看见"它到底记了什么"。
+   */
+  actions: { id: string; what: string; why: string; verify: string; impact: string; at: number }[]
   /** 本会话折叠过多少事件。 */
   folded: number
   /**
@@ -243,21 +276,17 @@ export interface MindView {
     drift: number
   }
   /**
-   * 候选中的自我认知（还没沉淀进内核的那些）。
+   * 候选中的自我认知 —— **已停用**（2026-11-24）。
    *
-   * 只给 `label` 和两个计数：面板要让人看见"它正往哪个方向认识自己"，
-   * 而不是一行"5 条"了事。
+   * 那批东西是从**它自己说的话**里提炼的（`observeSelfStatement`），
+   * 于是列表里全是"用户看截图挑细节，说明要的是肉眼可验证的一致性"这种——
+   * 那是它对某个任务的判断，不是性格。面板 2026-11-23 就不再画它了。
+   *
+   * 字段先留着（恒为空数组）只是为了不让旧宿主读到 undefined；
+   * 它背后的机制该不该整个删掉（连"内核随年月演化"一起），得由用户拍板。
    */
   voiceTraits: { label: string; hits: number; spanDays: number }[]
-  /** 本会话的手边记忆（短期），平铺一份；面板改为按项目折叠后用它。 */
-  shortMemory: MemoryView[]
-  /**
-   * 手边记忆**按工作区分组**（标题就是项目路径，见 `groupByWorkspace`）。
-   *
-   * 为什么不复用 `shortMemory` 让客户端自己分：路径与措辞只在服务端有一处真相，
-   * 也省得客户端再实现一遍"没标注"那一档。
-   */
-  shortGroups: MemoryGroupView[]
+  // `shortMemory` / `shortGroups` 已删（2026-11-24 短期层删掉，面板不再有那两张卡）
   /**
    * **本会话的日记**（只增不改），按时间正序给最近若干条。
    *
@@ -502,22 +531,13 @@ function makeView(state: MindState, t: MindTunables): MindView {
     }
   })
   const dominant = dominantEmotion(state.affect)
-  // 手边记忆只给"本工作区 + 全局"；长期库仍然照实报总数，另加一行库存分布
-  // 面板跟注入用**同一套轮换参数**：面板上看到的必须是模型真的看到的那几条，不能两套
-  const short = describeShort(state.memory, t.memoryShortMax, state.workspace, {
-    offset: state.progress.turn,
-    pinned: t.memoryShortPinned,
-  })
   const long = describeMemory(state.memory)
   const counts = memoryCounts(state.memory, state.workspace)
 
   const thoughtLines = describeThought(state.thought)
 
-  const memoryLines = [
-    ...(short.length > 0
-      ? short.map((line) => `手边 · ${line}`)
-      : ['手边没记着什么（跨会话库要靠它自己 recall_memory 去查）']),
-  ]
+  // 短期层已删（2026-11-24）：这里不再有"手边 · xxx"那几行。
+  const memoryLines: string[] = []
   if (state.memory.session.length > 0) memoryLines.push(`本会话日记 ${state.memory.session.length} 条（只增不改）`)
   if (counts.here + counts.global + counts.other > 0) {
     memoryLines.push(
@@ -535,13 +555,14 @@ function makeView(state: MindState, t: MindTunables): MindView {
   ]
 
   // ── 结构化那一套：面板要画饼 / 画条 / 按项目分组，另外给一份 ──
-  const shortMemory = state.memory.short.slice(0, t.memoryShortMax).map((entry) => toMemoryView(entry, state.workspace))
+  //
+  // 短期层 2026-11-24 删掉：`shortMemory` / `shortGroups` 一并消失，
+  // 面板上那两张卡也不存在了（「状态」页只有情绪、内心记录、性格；
+  // 「记忆」页只有动作日志、长期库、日记）。
 
   // 跨会话库**按工作区分组**：本项目 / 未标注 / 全局 / 其他项目。
   // 四组都列出来，因为这是"弱绑定"的全部意义——记忆跟着工作区走，但你能看见别处有什么。
   const longGroups = groupByWorkspace(state.memory.global, state.workspace, GROUP_DETAIL_LIMIT)
-  // 手边那批同样按项目分组，标题直接写路径（"当前想法"卡片的折叠面板就用它）。
-  const shortGroups = groupByWorkspace(state.memory.short, state.workspace, t.memoryShortMax)
   // 本会话日记：只增不改，按时间正序给最近若干条（面板只画，不再分组）。
   const sessionMemory = state.memory.session
     .slice(-GROUP_DETAIL_LIMIT)
@@ -562,7 +583,19 @@ function makeView(state: MindState, t: MindTunables): MindView {
     emotionWords: allWords(),
     tension: Number(state.thought.tension.toFixed(3)),
     thoughtAt: state.thought.updatedAt,
+    nextAction: state.thought.nextAction,
+    intent: state.thought.intent,
+    blocker: state.thought.blocker,
     selfPortrait: state.thought.selfPortrait,
+    expressEpisodes: state.express.episodes,
+    // 性格：摊平成数组给面板画条；`label` 走 core 的 `AXIS_LABEL`，措辞只有一处真相
+    character: (Object.keys(state.character) as (keyof typeof state.character)[]).map((key) => ({
+      key,
+      label: AXIS_LABEL[key],
+      value: Number(state.character[key].value.toFixed(3)),
+      evidence: state.character[key].evidence,
+    })),
+    actions: state.actions,
     folded: state.folded,
     mood: {
       valence: Number(state.affect.mood.valence.toFixed(3)),
@@ -576,15 +609,9 @@ function makeView(state: MindState, t: MindTunables): MindView {
       initiative: Number(state.persona.voice.initiative.toFixed(3)),
       drift: t.voiceDrift,
     },
-    voiceTraits: state.persona.traits
-      .filter((trait) => trait.settledAt === null)
-      .map((trait) => ({
-        label: trait.label,
-        hits: trait.hits,
-        spanDays: Math.round(trait.spanDays),
-      })),
-    shortMemory,
-    shortGroups,
+    // 恒为空：那批"候选自我认知"是从自评提炼的，面板已不用（见类型上的说明）。
+    // 先不删字段，是为了旧宿主读到的是 [] 而不是 undefined。
+    voiceTraits: [],
     sessionMemory,
     longGroups,
     memoryKinds,

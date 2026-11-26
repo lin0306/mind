@@ -26,9 +26,18 @@ import {
   regress,
   renderRealtimeSection,
   renderPersonaSection,
-  rememberShort,
-  settledTraits,
-  settleKernel,
+  describeFlavor,
+  isHardAsk,
+  makeAction,
+  pushAction,
+  matchActions,
+  ACTIONS_MAX,
+  emptyCharacter,
+  observeRound,
+  describeAxis,
+  noteRigor,
+  applyKernelNote,
+  rememberLong,
   withDefaults,
 } from '../lib/index.js'
 
@@ -186,35 +195,11 @@ test('工具调用能被折成思想，且参数是 JSON 字符串也能解析',
 
 // ── 人设三档速度 ────────────────────────────────────────
 
-test('自我认知要证据：说一次不算，跨天说三次才算', () => {
-  const text = '先确认再动手，别一次改多处'
-  let state = fresh(0)
-  /** 在某一刻说一次同样的自我判断。 */
-  const say = (at) => {
-    state = fold(state, {
-      type: 'tool/call',
-      seq: Math.round(at),
-      time: at,
-      data: { name: 'inner_note', arguments: JSON.stringify({ workingJudgment: text }), turn: 1, step: 1, callId: `c${at}` },
-    })
-    return state.persona
-  }
-
-  const once = say(1000)
-  assert.equal(once.traits.length, 1)
-  assert.equal(once.traits[0].hits, 1)
-  assert.equal(settledTraits(once, T).length, 0, '一次不该立住')
-
-  // 同一天里再说两次：hits 够了但跨度不够
-  say(2000)
-  const sameDay = say(3000)
-  assert.equal(sameDay.traits[0].hits, 3)
-  assert.equal(settledTraits(sameDay, T).length, 0, '同一天说三次也不算"反复"')
-
-  // 隔两天再说 -> 跨度够了，正式立住
-  const later = say(3000 + 2 * DAY)
-  assert.equal(settledTraits(later, T).length, 1, '跨天三次应该立住')
-})
+// 2026-11-24：原来的「自我认知要证据：说一次不算，跨天说三次才算」整块删掉。
+// 它守的是 `observeSelfStatement` → `traits` 那条路，而那条路已经删了——
+// 它把"它说过的判断"当证据沉淀成自我认知，正是用户裁定的根本性错误。
+// 现在"它是什么样的人"由 `character.ts` 从**实际行为**算（见下面性格那一组），
+// 内核由它自己显式调（见下面内核那一组）。
 
 test('说话习惯漂移有硬上限（±0.2）', () => {
   let state = fresh(0)
@@ -225,50 +210,71 @@ test('说话习惯漂移有硬上限（±0.2）', () => {
   assert.ok(state.persona.voice.warmth >= 0.3)
 })
 
-test('内核是年尺度：证据与跨度都够了才沉淀，且每次只挪一点点、留快照', () => {
-  const label = '先确认再动手'
+// 2026-11-24 重写：内核改由**它自己显式调**（`inner_note.kernel`），
+// 不再从"自评反复出现"里沉淀。原来的测试守的是自评那条路（`settleKernel` +
+// `traits`），那条路整个删掉了——它拿自评当证据，沉淀出来的是任务判断而不是性格。
+test('内核：它自己调才动，单次改动有天花板，每次留快照', () => {
   let persona = fresh(0).persona
-  const first = 0
-  for (let i = 0; i < T.kernelMinEvidence; i += 1) {
-    // 前 7 次都在短期内 -> 不该沉淀
-    persona = { ...persona, traits: [] }
-  }
 
-  // 手动造一条"跨 61 天、被印证 8 次"的自我认知
-  persona = {
-    ...fresh(0).persona,
-    traits: [
-      {
-        key: '先确认再动手',
-        label,
-        weight: 0.5,
-        hits: 8,
-        firstAt: first,
-        lastAt: first + 61 * DAY,
-        spanDays: 61,
-        settledAt: null,
-      },
-    ],
-  }
-  const after = settleKernel(persona, first + 61 * DAY, T)
-  assert.equal(Object.keys(after.kernel.values).length, 1)
-  assert.equal(after.kernelHistory.length, 1, '内核变化必须留快照')
-  assert.ok(Math.abs(after.kernel.values['先确认再动手']) <= T.kernelDrift + 1e-9, '单次改动不得超过天花板')
-  assert.equal(after.traits[0].settledAt !== null, true)
+  // 什么都不传：原样返回（不打掉引用纪律）
+  assert.equal(applyKernelNote(persona, {}, 1000, T), persona, '没参数就不动')
 
-  // 再来一次：已沉淀过的不重复沉淀
-  const again = settleKernel(after, first + 70 * DAY, T)
-  assert.equal(again.kernelHistory.length, 1)
+  // 推一个价值观：单次最多挪 kernelDrift
+  const one = applyKernelNote(persona, { values: { 先确认再动手: 1 }, why: '想通了' }, 1000, T)
+  assert.equal(one.kernelHistory.length, 1, '内核变化必须留快照')
+  assert.ok(
+    Math.abs(one.kernel.values['先确认再动手']) <= T.kernelDrift + 1e-9,
+    `单次改动不得超过天花板，实际 ${one.kernel.values['先确认再动手']}`,
+  )
+  assert.equal(one.kernelHistory[0].reason, '想通了', '理由要原样存进快照')
+
+  // 改名
+  const two = applyKernelNote(one, { name: '小希' }, 2000, T)
+  assert.equal(two.kernel.name, '小希')
+  assert.equal(two.kernelHistory.length, 2)
+
+  // 硬边界碰不到：传了 boundaries 也不认（只有用户能改）
+  const three = applyKernelNote(two, { boundaries: ['随便删东西'] }, 3000, T)
+  assert.deepEqual(three.kernel.boundaries, two.kernel.boundaries, '模型的调整碰不到硬边界')
+})
+
+test('内核走 inner_note 这条路：参数能被解析、真的落到人设上、可重放', () => {
+  // 这条守的是**接线**：`parseNote` 认不认 `kernel` 这个键。
+  // 光有 `applyKernelNote` 没用——参数解析不出来，那条路就是死的（这类"少写一层"在本项目出过三次）。
+  const call = (payload, seq, time) => ({
+    type: 'tool/call',
+    seq,
+    time,
+    data: { name: 'inner_note', arguments: JSON.stringify(payload) },
+  })
+
+  let state = fresh(0)
+  state = fold(state, call({ kernel: { name: '小希', values: { 服理: 0.9 }, why: '想清楚了' } }, 1, 1000))
+
+  assert.equal(state.persona.kernel.name, '小希', '名字要真的落进内核')
+  assert.ok(state.persona.kernel.values['服理'] > 0, '价值观权重要真的挪了一点')
+  assert.equal(state.persona.kernelHistory.length, 1, '留了快照')
+  assert.equal(state.persona.kernelHistory[0].reason, '想清楚了')
+
+  // 没写 kernel 的一轮：内核不动（别每次 inner_note 都当成"改人设"）
+  const before = state.persona.kernel
+  state = fold(state, call({ workingJudgment: '先跑测试' }, 2, 2000))
+  assert.deepEqual(state.persona.kernel, before, '没写 kernel 就不许动内核')
+
+  // 可重放：同一份日志折两次得到同一份内核
+  let again = fresh(0)
+  again = fold(again, call({ kernel: { name: '小希', values: { 服理: 0.9 }, why: '想清楚了' } }, 1, 1000))
+  assert.deepEqual(again.persona.kernel, fold(fresh(0), call({ kernel: { name: '小希', values: { 服理: 0.9 }, why: '想清楚了' } }, 1, 1000)).persona.kernel, '纯函数，可重放')
 })
 
 // ── 记忆 ────────────────────────────────────────────────
 
 test('重复的记忆只加固，不新增', () => {
   let memory = fresh(0).memory
-  memory = rememberShort(memory, { kind: 'agreement', text: '以后别再用 pnpm install 改 profile', at: 1 }, T)
-  memory = rememberShort(memory, { kind: 'agreement', text: '以后不要再用 pnpm install 改 profile', at: 2 }, T)
-  assert.equal(memory.short.length, 1, '几乎一样的两句应判为同一条')
-  assert.ok(memory.short[0].hits >= 1)
+  memory = rememberLong(memory, { kind: 'agreement', text: '以后别再用 pnpm install 改 profile', at: 1 }, T)
+  memory = rememberLong(memory, { kind: 'agreement', text: '以后不要再用 pnpm install 改 profile', at: 2 }, T)
+  assert.equal(memory.global.length, 1, '几乎一样的两句应判为同一条')
+  assert.ok(memory.global[0].hits >= 1)
 })
 
 test('全局记忆查不到就老实返回空，不硬凑', () => {
@@ -300,14 +306,13 @@ test('没有任何情绪时显示平静', () => {
 })
 
 test('规范化：残缺/陌生的输入不会炸，且字段齐全', () => {
-  const messy = { affect: { current: { valence: 'x' } }, persona: { traits: [{ key: '' }, { key: 'k', hits: '3' }] }, folded: 'nan' }
+  // `persona.traits` 2026-11-24 删掉了：这里改成塞一个陌生字段，验证"陌生东西不炸"。
+  const messy = { affect: { current: { valence: 'x' } }, persona: { 胡说八道: 1 }, folded: 'nan' }
   const s = normalizeState(messy, T, 123)
   assert.equal(s.affect.current.valence, T.baseline.valence)
-  assert.equal(s.persona.traits.length, 1, '没有 key 的条目应被丢掉')
-  assert.equal(s.persona.traits[0].hits, 1, '非数字回落到默认值')
   assert.equal(s.progress.toolCallsThisTurn, 0)
   assert.equal(s.memory.global.length, 0)
-  assert.equal(s.memory.session.length, 0, '三层都要在：规范化之后形状必须齐全')
+  assert.equal(s.memory.session.length, 0, '两层都要在：规范化之后形状必须齐全')
 })
 
 test('状态是纯数据：可以 JSON 往返，不会有 class / Date 漏进去', () => {
@@ -406,3 +411,370 @@ test('人设段：价值观不许以「标签(数值)」的形式出现', () => 
   assert.match(text, /认真/, '但要翻译成人话：程度词 + 性格词')
   assert.ok(!text.includes('随便'), '低于 0.5 的价值观不写（写了等于给"我可以不认真"的许可）')
 })
+
+// ── 表达层：什么时候可以让它说一句人话（2026-11-23 第一期）──
+//
+// 用户要的是这种人味：难题时说"这个好难啊，我想想"，搞定后说"真不容易，终于解决了"。
+// 这一组守四件事：
+//   1. 情境只在**转变点**记（不是"现在是什么状态"），否则卡着的每一轮都说"走不通"；
+//   2. 每种情境有**时间窗口**，过了就不提，免得陈年旧事一直挂在注入里；
+//   3. 提示里**允许它不说**（硬要求说就会变表演）；
+//   4. 提示里**不给台词**（给了就每轮同一句），只给"调子"。
+
+/** 造一个工具结果事件。 */
+const toolResult = (time, failed, seq = 1) => ({
+  type: 'tool/result',
+  seq,
+  time,
+  data: failed ? { name: 'bash', error: { name: 'ExitError' } } : { name: 'bash', message: { isError: false } },
+})
+
+test('表达层：连续失败只在跨过阈值那一次记「卡住」，不是每轮都记', () => {
+  let state = fresh(0)
+  // 三次连续失败
+  for (let i = 1; i <= 3; i += 1) {
+    state = fold(state, toolResult(i * 1000, true, i))
+  }
+  const stuck = state.express.episodes.filter((e) => e.kind === 'stuck')
+  assert.equal(stuck.length, 1, `连续失败三轮只该记一条 stuck，实际 ${stuck.length} 条`)
+})
+
+test('表达层：卡住之后成功 → 记「刚出来」（用户要的"真不容易"就在这一刻）', () => {
+  let state = fresh(0)
+  state = fold(state, toolResult(1000, true, 1))
+  state = fold(state, toolResult(2000, true, 2))
+  state = fold(state, toolResult(3000, true, 3))
+  state = fold(state, toolResult(4000, false, 4))
+
+  const last = state.express.episodes[state.express.episodes.length - 1]
+  assert.equal(last.kind, 'recovered', '从卡住里出来要记一条 recovered')
+
+  const flavor = describeFlavor(state, 5000)
+  assert.ok(flavor !== null, '窗口内必须给出味道')
+  assert.match(flavor, /总算通了|真不容易/, '调子要对——这就是人机感')
+  assert.match(flavor, /说一句就够|不必端着/, '要明说"一句就够"：多了就成表演')
+})
+
+test('表达层：一次就成功不算"不容易"，不记 recovered', () => {
+  let state = fresh(0)
+  state = fold(state, toolResult(1000, false, 1))
+  const recovered = state.express.episodes.filter((e) => e.kind === 'recovered')
+  assert.equal(recovered.length, 0, '没卡过就不叫"终于搞定了"')
+})
+
+test('表达层：过了时间窗口就不再提，陈年旧事不许一直挂着', () => {
+  let state = fresh(0)
+  state = fold(state, toolResult(1000, true, 1))
+  state = fold(state, toolResult(2000, true, 2))
+  state = fold(state, toolResult(3000, false, 3))
+  assert.ok(describeFlavor(state, 4000) !== null, '刚发生时要给')
+  assert.equal(describeFlavor(state, 3000 + 11 * 60 * 1000), null, '过了十分钟就不提了')
+})
+
+test('表达层：没发生过任何情境时不给味道（平静时闭嘴）', () => {
+  const state = fresh(0)
+  assert.equal(describeFlavor(state, 1000), null)
+  assert.equal(state.express.episodes.length, 0)
+})
+
+test('表达层：硬活只在真难或话很长时才算，普通消息不算', () => {
+  assert.equal(isHardAsk('这个很难，你想想办法', T), true)
+  assert.equal(isHardAsk('这个有点棘手', T), true)
+  assert.equal(isHardAsk('好的', T), false, '普通对话不算硬活')
+  assert.equal(isHardAsk('嗯', T), false)
+  assert.equal(isHardAsk('x'.repeat(T.longUserChars), T), true, '很长的需求一般确实不轻')
+})
+
+test('表达层：派了个硬活 → 注入里出现"可以应一句"的提示', () => {
+  let state = fresh(0)
+  state = fold(state, {
+    type: 'user/message',
+    seq: 1,
+    time: 1000,
+    data: { text: '这个很难，改了好几遍都不对，你想想办法', role: 'user' },
+  })
+  const last = state.express.episodes[state.express.episodes.length - 1]
+  assert.equal(last.kind, 'hard')
+  const flavor = describeFlavor(state, 2000)
+  assert.ok(flavor !== null)
+  assert.match(flavor, /有点难度|不轻/, '要允许它说"这活不轻"')
+  assert.match(flavor, /硬撑着说|反而更假/, '要点明"承认难不等于没把握"')
+})
+
+test('表达层：味道里不许有台词直给（给了就每轮同一句）', () => {
+  let state = fresh(0)
+  state = fold(state, toolResult(1000, true, 1))
+  state = fold(state, toolResult(2000, true, 2))
+  state = fold(state, toolResult(3000, false, 3))
+  const flavor = describeFlavor(state, 4000) ?? ''
+  assert.ok(!/请说[:：]/.test(flavor), '不许命令它照念')
+  assert.match(flavor, /可以|不必|别/, '给的是倾向与边界，不是台词')
+})
+
+// ── 动作日志：做过什么（2026-11-23 第二期）──
+//
+// 用户的原话是"就像写代码，改了什么，要有对应的 changelog 记录"。
+// 但这里记的是**不可变事实**，不是 changelog 那种可修订的东西。
+// 这一组守三件事：
+//   1. 四要素缺一不可——允许缺项的话它一定只写 `what`，日志就退化成"改了 xxx"；
+//   2. 纯追加、只去重不改写——"当时做了什么"和"现在认为什么"必须分开；
+//   3. 不注入上下文，只能靠工具查。
+
+const FULL_ACTION = {
+  what: '改了 render.ts 的 renderRealtimeSection',
+  why: '数值模型读不懂，要换成文案',
+  verify: 'node --test 246 通过、validate 53 项',
+  impact: '内核改动，装完要重启宿主',
+}
+
+test('动作日志：四要素齐全才记，缺任何一个都不记', () => {
+  const ok = makeAction(FULL_ACTION, 1000)
+  assert.ok(ok !== null, '四要素齐全要能记下')
+  assert.equal(ok.what, FULL_ACTION.what)
+
+  for (const missing of ['what', 'why', 'verify', 'impact']) {
+    const partial = { ...FULL_ACTION }
+    delete partial[missing]
+    assert.equal(
+      makeAction(partial, 1000),
+      null,
+      `缺 ${missing} 就不许记——只写一半的日志跟没记一样`,
+    )
+  }
+  assert.equal(makeAction({ ...FULL_ACTION, what: '   ' }, 1000), null, '空白也算缺')
+})
+
+test('动作日志：同一条重放不会记两遍（按 id 去重）', () => {
+  const one = makeAction(FULL_ACTION, 1000)
+  assert.ok(one !== null)
+  const first = pushAction([], one)
+  const second = pushAction(first, one)
+  assert.equal(first.length, 1)
+  assert.equal(second.length, 1, '同一个 id 不许追加两次')
+})
+
+test('动作日志：超上限丢最老的，新的留着', () => {
+  let actions = []
+  for (let i = 1; i <= ACTIONS_MAX + 5; i += 1) {
+    const record = makeAction({ ...FULL_ACTION, what: `第 ${i} 件事` }, i * 1000)
+    assert.ok(record !== null)
+    actions = pushAction(actions, record)
+  }
+  assert.equal(actions.length, ACTIONS_MAX)
+  assert.equal(actions[actions.length - 1].what, `第 ${ACTIONS_MAX + 5} 件事`, '最新的必须在')
+  assert.ok(
+    !actions.some((item) => item.what === '第 1 件事'),
+    '最老的要被丢掉',
+  )
+})
+
+test('动作日志：按字面重合挑相关的那几条，无关的不返回', () => {
+  const a = makeAction({ ...FULL_ACTION }, 1000)
+  const b = makeAction(
+    { what: '改了 recall 工具', why: '用户要按会话 id 直读', verify: '248 通过', impact: '要重启' },
+    2000,
+  )
+  assert.ok(a !== null && b !== null)
+  const hits = matchActions([a, b], 'render 文案', 3)
+  assert.equal(hits.length, 1)
+  assert.match(hits[0].what, /render/)
+  assert.deepEqual(matchActions([a, b], '完全无关的词', 3), [])
+})
+
+test('动作日志：inner_note 带 action 时才写入状态，且四要素缺项不写', () => {
+  const noteCall = (payload, time, seq) => ({
+    type: 'tool/call',
+    seq,
+    time,
+    data: { name: 'inner_note', arguments: JSON.stringify(payload) },
+  })
+
+  let state = fresh(0)
+  state = fold(state, noteCall({ action: FULL_ACTION }, 1000, 1))
+  assert.equal(state.actions.length, 1, '四要素齐全要落进状态')
+  assert.equal(state.actions[0].verify, FULL_ACTION.verify)
+
+  // 只写 what 的那种（实机上最常见的偷懒）不许进日志
+  let lazy = fresh(0)
+  lazy = fold(lazy, noteCall({ action: { what: '改了点东西' } }, 1000, 1))
+  assert.equal(lazy.actions.length, 0, '只写 what 不许进日志')
+})
+
+test('动作日志：不许注入上下文（长期记忆一律不注入）', () => {
+  let state = fresh(0)
+  state = fold(
+    state,
+    {
+      type: 'tool/call',
+      seq: 1,
+      time: 1000,
+      data: { name: 'inner_note', arguments: JSON.stringify({ action: FULL_ACTION }) },
+    },
+  )
+  const text = renderRealtimeSection(state, 2000) + renderPersonaSection(state.persona, state.memory, T)
+  assert.ok(!text.includes(FULL_ACTION.what), '动作日志的内容不许出现在注入里')
+  assert.ok(!text.includes('动作日志'), '连提都不该提')
+})
+
+// ── 行动卡：这一轮要怎么做（2026-11-23 第三期）──
+//
+// 以前的实况段全是"我此刻什么感觉"：模型读完知道自己什么心情，但不知道自己该干什么。
+// 行动卡补的是这三行：在做什么 / 下一步 / 卡在哪。
+
+const noteCall = (payload, time, seq = 1) => ({
+  type: 'tool/call',
+  seq,
+  time,
+  data: { name: 'inner_note', arguments: JSON.stringify(payload) },
+})
+
+test('行动卡：注入里先说要干什么，再说语气', () => {
+  let state = fresh(0)
+  state = fold(
+    state,
+    noteCall(
+      {
+        intent: '把注入从读数改成文案',
+        nextAction: '换成结构性标记，然后跑全量测试',
+        blocker: 'validate 的标记串对不上',
+      },
+      1000,
+    ),
+  )
+  const text = renderRealtimeSection(state, 2000)
+  assert.match(text, /在做什么：把注入从读数改成文案/)
+  assert.match(text, /下一步：换成结构性标记/)
+  assert.match(text, /卡在哪：validate 的标记串对不上/)
+
+  // 行动卡要在**语气之前**：先说干什么，再说怎么说
+  const actionAt = text.indexOf('下一步')
+  const adviceAt = text.indexOf('这一轮就这么说')
+  if (adviceAt >= 0) assert.ok(actionAt < adviceAt, '行动卡必须排在语气建议前面')
+})
+
+test('行动卡：卡点传空串表示"解除了"，不是"没填"', () => {
+  let state = fresh(0)
+  state = fold(state, noteCall({ blocker: '依赖装不上' }, 1000, 1))
+  assert.equal(state.thought.blocker, '依赖装不上')
+
+  state = fold(state, noteCall({ blocker: '' }, 2000, 2))
+  assert.equal(state.thought.blocker, null, '空串要清掉卡点（它自己说通了）')
+})
+
+test('行动卡：这一轮没说下一步，就保留上一份（不会被冲掉）', () => {
+  let state = fresh(0)
+  state = fold(state, noteCall({ nextAction: '先跑测试' }, 1000, 1))
+  state = fold(state, noteCall({ metaCheck: '别放宽断言' }, 2000, 2))
+  assert.equal(state.thought.nextAction, '先跑测试', '没写不等于没有：保留上一份')
+})
+
+test('行动卡：没写过就不出这三行（不编"下一步"）', () => {
+  const state = fresh(0)
+  const text = renderRealtimeSection(state, 1000)
+  assert.ok(!text.includes('下一步'), '没写过就不许出现"下一步"')
+  assert.ok(!text.includes('卡在哪'), '没卡着就不许出现"卡在哪"')
+  assert.ok(!text.includes('在做什么'), '没写过意图就不许出现"在做什么"')
+})
+
+// ── 性格：从行为算，禁止自评（2026-11-23 第四期）──
+//
+// 这是方案里说的"唯一的根本性错误"：原来 `traits` 从**它说的话**提炼——
+// 它说"我每次都跑测试"就被记成"重视验证"，哪怕没跑。
+// 这一组守三件事：
+//   1. 证据来自实际行为（工具名 / 验没验 / 被否后干不干活）；
+//   2. 证据不够（<3）就不许下结论——一两次行为定性 = 编；
+//   3. 注入里不许出现读数。
+
+const EMPTY_ROUND = {
+  verified: false,
+  claimedDone: false,
+  toolNames: [],
+  newTools: 0,
+  hadError: false,
+  recovered: false,
+  pushback: false,
+  spokeUp: false,
+}
+
+/** 攒够证据（默认要 3 条才允许下结论）。 */
+function train(round, times) {
+  let character = emptyCharacter()
+  for (let i = 0; i < times; i += 1) character = observeRound(character, { ...EMPTY_ROUND, ...round })
+  return character
+}
+
+test('性格：说完成但没验，尽责性往下压；验了才往上抬', () => {
+  const sloppy = train({ claimedDone: true, verified: false, toolNames: ['bash'] }, 6)
+  const careful = train({ claimedDone: true, verified: true, toolNames: ['bash'] }, 6)
+  assert.ok(
+    careful.conscientiousness.value > sloppy.conscientiousness.value,
+    `验过的人该更"较真"：${careful.conscientiousness.value} vs ${sloppy.conscientiousness.value}`,
+  )
+  assert.ok(sloppy.conscientiousness.value < 0.5, '空口说完成要落到 0.5 以下')
+})
+
+test('性格：证据不够时不许下结论，也不许进注入', () => {
+  const raw = emptyCharacter()
+  assert.equal(describeAxis('conscientiousness', raw.conscientiousness), null, '零证据时不许说什么')
+
+  const few = train({ claimedDone: true, verified: true, toolNames: ['bash'] }, 2)
+  assert.equal(describeAxis('conscientiousness', few.conscientiousness), null, '两条证据还不够定性')
+
+  const enough = train({ claimedDone: true, verified: true, toolNames: ['bash'] }, 5)
+  assert.ok(describeAxis('conscientiousness', enough.conscientiousness) !== null, '够 3 条才能说')
+})
+
+test('性格：什么都不做的一轮不改变"我是什么样的人"', () => {
+  const before = emptyCharacter()
+  const after = observeRound(before, EMPTY_ROUND)
+  assert.equal(after, before, '空转的一轮必须原样返回（连引用都不换）')
+})
+
+test('性格：人设段用行为证据，不再用"我说过什么"', () => {
+  const character = train({ verified: true, toolNames: ['bash'] }, 5)
+  const state = fresh(0)
+  const text = renderPersonaSection(state.persona, state.memory, T, null, character)
+  assert.match(text, /我这个人：/, '有证据时要出现"我这个人"')
+  assert.ok(!text.includes('我对自己有数的几点'), '不再从自评提炼（那是原来的根本性错误）')
+})
+
+test('性格：注入里不许出现证据条数或数值', () => {
+  const character = train({ verified: true, toolNames: ['bash'] }, 9)
+  const state = fresh(0)
+  const text = renderPersonaSection(state.persona, state.memory, T, null, character)
+  assert.ok(!/evidence|证据\s*\d/.test(text), '不许把证据条数印给模型')
+  assert.ok(!/[0-9]+\.[0-9]+/.test(text), '不许出现小数读数')
+})
+
+test('较真轴：验了往上抬，空口说完成往下压', () => {
+  const base = fresh(0).persona
+  const up = noteRigor(base, true, false, 1000, T)
+  const down = noteRigor(base, false, true, 1000, T)
+  const still = noteRigor(base, false, false, 1000, T)
+  assert.ok(up.voice.rigor > base.voice.rigor, '验过 → 较真上抬')
+  assert.ok(down.voice.rigor < base.voice.rigor, '没验就说完成 → 较真下压')
+  assert.equal(still, base, '既没验也没说完成 → 原样返回')
+})
+
+// ── 面板/配置修复（2026-11-24，照用户给的截图改）──
+
+test('「允许流露情绪」关掉时不给味道（它以前是个没人读的死配置）', () => {
+  const makeStuck = () => {
+    let state = fresh(0)
+    state = fold(state, toolResult(1000, true, 1))
+    state = fold(state, toolResult(2000, true, 2))
+    return state
+  }
+  const state = makeStuck()
+  const on = renderRealtimeSection(state, 2500)
+  const off = renderRealtimeSection(state, 2500, { flavor: false })
+
+  assert.ok(on.includes('走不通') || on.includes('卡'), '开着的时候要给味道')
+  assert.ok(!off.includes('走不通'), '关掉之后整块味道都不给')
+  // 但**别的都不能少**：只关"味道"，情绪与建议照旧
+  assert.ok(off.includes('【此刻】'), '边界还在')
+  assert.ok(off.includes('这一轮就这么说') || off.includes('合起来'), '情绪与基调照旧')
+})
+
+// 2026-11-24：这两条测试守着"短期层与库里的重复副本"——短期层删掉之后这个场景
+// 不存在了（同一条只可能在日记里或库里，不可能两处都有副本）。整块删掉。

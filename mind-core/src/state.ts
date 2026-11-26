@@ -8,8 +8,14 @@
  */
 
 import { DEFAULT_TUNABLES, type MindTunables } from './config.js'
+import { ACTIONS_MAX } from './actions.js'
+import { emptyCharacter } from './character.js'
 import type {
+  ActionRecord,
   AffectState,
+  BigFiveAxis,
+  CharacterState,
+  ExpressState,
   MemoryEntry,
   MemoryScope,
   MemoryState,
@@ -18,8 +24,8 @@ import type {
   MindStats,
   PersonaState,
   ProgressState,
+  SituationKind,
   ThoughtState,
-  Trait,
   VoiceState,
 } from './types.js'
 
@@ -39,6 +45,8 @@ export function emptyThought(now: number): ThoughtState {
   return {
     tension: 0,
     intent: null,
+    nextAction: null,
+    blocker: null,
     judgment: null,
     metaCheck: null,
     curiosity: null,
@@ -51,14 +59,13 @@ export function emptyThought(now: number): ThoughtState {
 
 /** 初始说话习惯：不短不长，不过分热情，不绕弯，不多也不少给。 */
 export function emptyVoice(): VoiceState {
-  return { brevity: 0.5, warmth: 0.5, directness: 0.5, initiative: 0.5 }
+  return { brevity: 0.5, warmth: 0.5, directness: 0.5, initiative: 0.5, rigor: 0.5, candor: 0.5 }
 }
 
 /** 初始人设：内核为空（等用户填 persona.md），没有任何自我认知。 */
 export function emptyPersona(now: number): PersonaState {
   return {
     voice: emptyVoice(),
-    traits: [],
     relation: { turns: 0, thanks: 0, pushbacks: 0, firstSeenAt: now, lastSeenAt: now },
     kernel: { name: '', values: {}, boundaries: [] },
     kernelHistory: [],
@@ -67,10 +74,9 @@ export function emptyPersona(now: number): PersonaState {
   }
 }
 
-/** 初始记忆：三层都空（短期 / 本会话日记 / 全局）。 */
+/** 初始记忆：两层都空（本会话日记 / 跨会话库）。短期层已删（2026-11-24）。 */
 export function emptyMemory(now: number): MemoryState {
   return {
-    short: [],
     session: [],
     global: [],
     // "这一段已经进过日记的条目"是**一等字段**：它必须在状态里完整地出生、被规范化接住、
@@ -95,7 +101,96 @@ export function emptyProgress(turn: number): ProgressState {
     steps: 0,
     summaryDue: false,
     summaryReason: null,
+    // 性格证据的本回合临时统计（回合结束就清）
+    toolNamesThisTurn: [],
+    newToolsThisTurn: 0,
+    pushbackThisTurn: false,
+    verifiedThisTurn: false,
+    claimedDoneThisTurn: false,
+    seenTools: [],
   }
+}
+
+/** 初始表达层状态：还没发生过任何情境转变。 */
+export function emptyExpress(): ExpressState {
+  return { episodes: [] }
+}
+
+/**
+ * 规范化性格（老状态没有这一项：回落成"全都是 0.5、零证据"）。
+ *
+ * 数值夹在 0..1、证据数不能是负的：这份数据会被面板画成条，
+ * 越界值画出来就是一条错到边上的条，比缺字段更难发现。
+ */
+export function normalizeCharacter(raw: unknown): CharacterState {
+  const o = (raw ?? {}) as Record<string, unknown>
+  const axis = (key: string): BigFiveAxis => {
+    const item = (o[key] ?? {}) as Record<string, unknown>
+    const value = num(item['value'], 0.5)
+    const evidence = num(item['evidence'], 0)
+    return {
+      value: Math.min(Math.max(value, 0), 1),
+      evidence: Math.max(0, Math.floor(evidence)),
+    }
+  }
+  return {
+    conscientiousness: axis('conscientiousness'),
+    stability: axis('stability'),
+    openness: axis('openness'),
+    extraversion: axis('extraversion'),
+    agreeableness: axis('agreeableness'),
+  }
+}
+
+/** 情境种类只有这四种，别的一律丢掉（写坏了不能让它污染判定）。 */
+const SITUATION_KINDS: readonly SituationKind[] = ['hard', 'stuck', 'recovered', 'spike']
+
+/** 最多留这么多条情境：只用来判"最近发生过什么"，留太多没有意义。 */
+const MAX_EPISODES = 12
+
+/**
+ * 规范化动作日志（老状态没有这一项：回落成空数组）。
+ *
+ * 四要素缺一个就丢掉这条：允许缺项的话，实机上它一定只写 `what`，
+ * 日志就退化成"改了 xxx"，跟没记一样。
+ */
+export function normalizeActions(raw: unknown): ActionRecord[] {
+  return arr<unknown>(raw)
+    .map((item) => {
+      const o = (item ?? {}) as Record<string, unknown>
+      const id = str(o['id'])
+      const what = str(o['what'])
+      const why = str(o['why'])
+      const verify = str(o['verify'])
+      const impact = str(o['impact'])
+      if (id === '' || what === '' || why === '' || verify === '' || impact === '') return null
+      const at = num(o['at'], 0)
+      if (!Number.isFinite(at) || at <= 0) return null
+      const sessionId = str(o['sessionId'])
+      return sessionId === ''
+        ? { id, what, why, verify, impact, at }
+        : { id, what, why, verify, impact, at, sessionId }
+    })
+    .filter((x): x is ActionRecord => x !== null)
+    .slice(-ACTIONS_MAX)
+}
+
+/** 规范化表达层。 */
+export function normalizeExpress(raw: unknown): ExpressState {
+  const o = (raw ?? {}) as Record<string, unknown>
+  const episodes = arr<unknown>(o['episodes'])
+    .map((item) => {
+      const e = (item ?? {}) as Record<string, unknown>
+      const kind = str(e['kind'])
+      if (!SITUATION_KINDS.includes(kind as SituationKind)) return null
+      const at = num(e['at'], 0)
+      if (!Number.isFinite(at) || at <= 0) return null
+      const word = str(e['word'])
+      return word === '' ? { kind: kind as SituationKind, at } : { kind: kind as SituationKind, at, word }
+    })
+    .filter((x): x is ExpressState['episodes'][number] => x !== null)
+  // 只留最近的：老的最先丢，顺序保持时间升序（渲染按"最后一条"判断）
+  return { episodes: episodes.slice(-MAX_EPISODES) }
 }
 
 /** 会话状态根。 */
@@ -105,6 +200,9 @@ export function emptyState(t: MindTunables = DEFAULT_TUNABLES, now = 0): MindSta
     thought: emptyThought(now),
     persona: emptyPersona(now),
     memory: emptyMemory(now),
+    express: emptyExpress(),
+    character: emptyCharacter(),
+    actions: [],
     // 空串 = 还没拿到会话头（适配层在 `init` 里按 cwd 填）。它不随时间变化。
     workspace: '',
     // 同上：会话 id 也由会话头填，拿不到就是空串（这时未分组会话的记忆不标出处）。
@@ -167,22 +265,6 @@ function vec(v: unknown, fallback: { valence: number; arousal: number; dominance
   }
 }
 
-function normalizeTrait(v: unknown): Trait | null {
-  const o = (v ?? {}) as Record<string, unknown>
-  const key = str(o['key'])
-  if (!key) return null
-  return {
-    key,
-    label: str(o['label'], key),
-    weight: num(o['weight'], 0.5),
-    hits: num(o['hits'], 1),
-    firstAt: num(o['firstAt'], 0),
-    lastAt: num(o['lastAt'], 0),
-    spanDays: num(o['spanDays'], 0),
-    settledAt: typeof o['settledAt'] === 'number' ? o['settledAt'] : null,
-  }
-}
-
 /** 规范化人设。 */
 export function normalizePersona(raw: unknown, now: number): PersonaState {
   const fallback = emptyPersona(now)
@@ -203,8 +285,11 @@ export function normalizePersona(raw: unknown, now: number): PersonaState {
       directness: num(voice['directness'], fallback.voice.directness),
       // 老档案里没有这一根：缺就退回出厂 0.5，不替历史编一个值
       initiative: num(voice['initiative'], fallback.voice.initiative),
+      // 2026-11-23 新增的两根：同上，缺就退回 0.5
+      rigor: num(voice['rigor'], fallback.voice.rigor),
+      candor: num(voice['candor'], fallback.voice.candor),
     },
-    traits: arr<unknown>(o['traits']).map(normalizeTrait).filter((x): x is Trait => x !== null),
+    // `traits` 已删（2026-11-24）：自评提炼的自我认知，面板与内核都不用它了
     relation: {
       turns: num(relation['turns'], 0),
       thanks: num(relation['thanks'], 0),
@@ -273,6 +358,8 @@ export function normalizeThought(raw: unknown, now: number): ThoughtState {
   return {
     tension: num(o['tension'], 0),
     intent: maybe('intent'),
+    nextAction: maybe('nextAction'),
+    blocker: maybe('blocker'),
     judgment: maybe('judgment'),
     metaCheck: maybe('metaCheck'),
     curiosity: maybe('curiosity'),
@@ -353,20 +440,20 @@ export function normalizeMemory(raw: unknown, now: number): MemoryState {
       ...(typeof s['seq'] === 'number' && Number.isFinite(s['seq']) ? { seq: s['seq'] } : {}),
     }
   }
-  const short = arr<unknown>(o['short'])
-    .map((v) => entry(v, 'short'))
-    .filter((x): x is MemoryEntry => x !== null)
   // `long` 是 v1.x 的名字。两处同时存在时以 `global` 为准（否则同一批条目会被读两遍）
   const legacy = arr<unknown>(o['global']).length > 0 ? [] : arr<unknown>(o['long'])
   const rest = [
     ...arr<unknown>(o['session']).map((v) => entry(v, 'session')),
     ...legacy.map((v) => entry(v, 'legacy')),
     ...arr<unknown>(o['global']).map((v) => entry(v, 'global')),
+    // **老档案里的短期条目搬进跨会话库**（2026-11-24 短期层删掉）。
+    // 不搬的话它们会在这里被静默丢掉——用户攒了半年的东西不该因为我删了一层就没了。
+    // 搬的时候不带任何"它原来是手边的"标记：现在它就是一条普通的长期记忆。
+    ...arr<unknown>(o['short']).map((v) => entry(v, 'global')),
   ].filter((x): x is MemoryEntry => x !== null)
   // 重建完按归属**分家**：会话层的进日记，其余进全局库。
   // 老档案里"没绑工作区 + 有 sessionId"的条目，就是在这里搬到日记那一档的（DESIGN §22.8）。
   return {
-    short,
     session: rest.filter((e) => e.scope === 'session'),
     global: rest.filter((e) => e.scope !== 'session'),
     // 一律物化成数组（而不是留着 undefined）：规范化出来的形状必须是**完整**的，
@@ -408,6 +495,17 @@ export function normalizeProgress(raw: unknown, turn = 0): ProgressState {
       o['summaryReason'] === 'signal'
         ? o['summaryReason']
         : null,
+    // 性格证据的本回合统计：老档案没有，回落成空
+    toolNamesThisTurn: arr<unknown>(o['toolNamesThisTurn'])
+      .map((item) => str(item))
+      .filter((item) => item !== ''),
+    newToolsThisTurn: num(o['newToolsThisTurn'], 0),
+    pushbackThisTurn: o['pushbackThisTurn'] === true,
+    verifiedThisTurn: o['verifiedThisTurn'] === true,
+    claimedDoneThisTurn: o['claimedDoneThisTurn'] === true,
+    seenTools: arr<unknown>(o['seenTools'])
+      .map((item) => str(item))
+      .filter((item) => item !== ''),
   }
 }
 
@@ -422,6 +520,12 @@ export function normalizeState(raw: unknown, t: MindTunables = DEFAULT_TUNABLES,
     thought: normalizeThought(o['thought'], now),
     persona: normalizePersona(o['persona'], now),
     memory: normalizeMemory(o['memory'], now),
+    // 老状态没有表达层（2026-11-23 才加）：回落成"没发生过任何情境转变"，不炸
+    express: normalizeExpress(o['express']),
+    // 老状态没有性格（2026-11-23 才加）：回落成"全都是 0.5、零证据"（等于"还不知道"）
+    character: normalizeCharacter(o['character']),
+    // 老状态也没有动作日志（2026-11-23 才加）：回落成空数组
+    actions: normalizeActions(o['actions']),
     // 老状态没有 workspace：回落成空串（未知工作区 = 只认全局条目），不炸
     workspace: str(o['workspace']),
     // 老状态也没有会话 id：回落成空串（这时未分组会话的记忆不标出处，是坦白不是编造）

@@ -79,27 +79,36 @@ export interface MindTunables {
   /** 说话习惯的漂移上限（周尺度）。 */
   voiceDrift: number
   /** 自我认知的漂移上限（周–月尺度）。 */
-  traitDrift: number
   /** 内核的漂移上限（年尺度）——单次改动的幅度天花板。 */
   kernelDrift: number
   /** 提升为自我认知所需的最少印证次数。 */
-  traitMinHits: number
   /** 提升为自我认知所需的最少跨越天数（"反复"而不是"一次"）。 */
-  traitMinSpanDays: number
   /** 改动内核所需的最少证据条数。 */
-  kernelMinEvidence: number
   /** 改动内核所需的证据跨越天数。 */
-  kernelMinSpanDays: number
   /** 内核变化历史保留条数。 */
   kernelHistoryKeep: number
 
   // ── 记忆 ─────────────────────────────────────────────
   /** 短期记忆（会被注入）最多留几条。 */
-  memoryShortMax: number
   /** 全局记忆库上限。 */
   memoryLongMax: number
   /** recall 一次最多返回几条。 */
   recallLimit: number
+  /**
+   * 性格一个维度要见过多少次行为证据才算数（2026-11-24 新增）。
+   *
+   * 低于这个数时：面板显示"证据不足"，注入里也不出现那一维。
+   * 为什么必须有个门槛：一两次行为就给它定性，等于编一个人格出来——
+   * "它昨天跑了一次测试"不能推出"它是个较真的人"。
+   */
+  characterEvidenceFloor: number
+  /**
+   * 动作日志最多留几条（2026-11-24 新增）。
+   *
+   * 这份日志是**纯追加、不压缩**的（它记的是不可变事实，压缩会把"当时做了什么"抹掉），
+   * 所以必须有个条数上限兜底，超了丢最老的。
+   */
+  actionLogMax: number
   /** 记忆条目的字符上限（**从用户话里摘的原句**用这一档，默认 160）。 */
   memoryMaxChars: number
   /**
@@ -127,7 +136,6 @@ export interface MindTunables {
    * 模型也就永远不知道它们存在（这也是"跨会话效果不好"的原因之一）。
    * 常驻的几条是"每轮都得知道的事"（约定、偏好），轮换的是事实与教训——一轮一轮翻，总能翻到。
    */
-  memoryShortPinned: number
   /** BM25 词频饱和参数：越大，同一个词重复出现带来的加分越早到顶。 */
   bm25K1: number
   /** BM25 长度归一化强度：0 = 不按长度归一，1 = 完全按长度归一。 */
@@ -181,24 +189,21 @@ export const DEFAULT_TUNABLES: MindTunables = {
   noteMaxChars: 120,
 
   voiceDrift: 0.2,
-  traitDrift: 0.1,
   kernelDrift: 0.02,
-  traitMinHits: 3,
-  traitMinSpanDays: 2,
-  kernelMinEvidence: 8,
-  kernelMinSpanDays: 60,
   kernelHistoryKeep: 20,
 
   // 与设置页那份保持一致（那边是 6 / 400）。两处不同的默认值 = 用户永远调不到他看到的那个数。
   // 短期 6 条：这些是每轮都要注入的，多于六条就是拿上下文换"记性"，不划算。
-  memoryShortMax: 6,
   memoryLongMax: 400,
   recallLimit: 5,
+  // 跟 `character.ts` 的 `EVIDENCE_FLOOR` 一致（那里是这条规则的"消费者"）
+  characterEvidenceFloor: 3,
+  // 跟 `actions.ts` 的 `ACTIONS_MAX` 默认一致
+  actionLogMax: 200,
   memoryMaxChars: 160,
   memorySelfMaxChars: 400,
   digestMaxChars: 600,
   memorySummarySteps: 20,
-  memoryShortPinned: 2,
   bm25K1: 1.2,
   bm25B: 0.75,
   bm25Half: 1.5,
