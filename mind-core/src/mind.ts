@@ -81,8 +81,7 @@ export interface AdapterMind {
 
 /** 人设段里的"空记忆"：记忆一律不注入系统提示词（见 MindSegments 的说明）。 */
 const NO_MEMORY: MemoryState = {
-  session: [],
-  global: [],
+  entries: [],
   pendingSignals: 0,
   forgotten: [],
   updatedAt: 0,
@@ -149,7 +148,7 @@ export function createMind(
     state = {
       ...state,
       persona: persist.persona,
-      memory: { ...state.memory, global: persist.memory.global },
+      memory: { ...state.memory, entries: persist.memory.entries },
       // 基线是唯一跨会话保留的情感量：接管它，等于"我还是那个脾气，但此刻重新开始"
       affect: { ...state.affect, baseline: persist.baseline, current: persist.baseline, mood: persist.baseline },
       updatedAt: now,
@@ -199,7 +198,7 @@ export function createMind(
         now,
         t,
         opts.ws ?? state.workspace,
-        opts.scope ?? 'this',
+        opts.scope ?? 'session',
         opts.others ?? [],
       )
       return limit === undefined ? hits : hits.slice(0, limit)

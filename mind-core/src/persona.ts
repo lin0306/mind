@@ -14,6 +14,7 @@
  */
 
 import type { MindTunables } from './config.js'
+import { normalizeDocText } from './state.js'
 import type { PersonaState, VoiceState } from './types.js'
 
 /** 说话习惯的允许区间（相对初始 0.5 的 ±limit）。 */
@@ -210,6 +211,77 @@ export function noteRigor(
   if (verified) return driftVoice(persona, { rigor: 1 }, at, t)
   if (claimedDone) return driftVoice(persona, { rigor: -1 }, at, t)
   return persona
+}
+
+/**
+ * `inner_note` 里与人设有关的那部分参数。
+ *
+ * 2026-11-29：思想层删掉之后，这个工具只剩两件事可写——人设自述、内核调整。
+ * 两件都是"我是谁"的东西，所以类型也搬到了这一层（原先是 `thought.ts` 的 `InnerNote`）。
+ */
+export interface PersonaNote {
+  /**
+   * 重写人格文档（`inner_note.persona`）。
+   *
+   * 参数名从 `selfPortrait` 改成 `persona`（2026-12-01）：它写的不是"一段自述"，
+   * 是"我是谁"这份文档本身，名字该对得上它干的事。
+   */
+  persona?: string
+  /** 内核调整：`{ name, values, why }`。`boundaries` 不在这里——只有用户能改。 */
+  kernel?: { name?: string; values?: Record<string, number>; why?: string }
+}
+
+/** `applyNote` 的结果：新状态 + 一句要递出去的话（有没有写成）。 */
+
+/**
+ * 把一条人设记述并进人设。
+ *
+ * 两条路各管各的：人格文档走 `document`（**只覆盖**，它就是"最新那一版我是谁"），
+ * 内核走 `applyKernelNote`（有天花板、留快照、可回滚）。
+ * 顺序不重要——两者碰的是 `PersonaState` 上互不相交的字段。
+ *
+ * ## 2026-12-02：取消"用户定的就不许模型改"（那个闸门是错的）
+ *
+ * 前一天我在这里加过一个闸门：`source === 'user'` 时模型改写不生效。
+ * 用户当场纠正：
+ *
+ * > 「人格用户初始化，然后后续大模型自己调整，而不是只能用户自己调整」
+ *
+ * 对。人格的生命流程是「**用户给起点 → 它自己维护**」。
+ * 那道闸门等于说"用户改过一次之后，它就再也不能成长了"——那不是保护，是把人格冻住。
+ *
+ * 现在改成：**谁最后改的，`source` 就是谁**。用户改 → `user`；它自己改 → `self`。
+ * 两者都能写，`source` 只用来在面板上标明"这份现在归谁"，不再有任何拦截力。
+ *
+ * ## 那"用户调好的人格被随手冲掉"怎么办
+ *
+ * 不靠写入层拦，靠三处约束（都在别处）：
+ *  1. `inner_note` 的工具描述写明"人格是慢变量，不要为了一轮方便重写"；
+ *  2. 重生成时 prompt 里带 `previous`，并明确要求"只改需要改的"；
+ *  3. `fold.ts` 在它改人格时记一条日志——**留痕，不拦截**。
+ *
+ * 这个取舍的道理：人格要是只能被用户改，那它就不是人格，是一份配置文件。
+ */
+export function applyNote(persona: PersonaState, note: PersonaNote, at: number, t: MindTunables): PersonaState {
+  let next = persona
+  // `normalizeDocText` 只裁首尾、归一空行，**不压平换行**——人格靠小节分结构，
+  // 压平之后就是一行 800 字的糊（旧版就是 `.replace(/\s+/g,' ')`，见 state.ts 的说明）。
+  const doc = normalizeDocText(note.persona)
+  if (doc !== '') {
+    next = { ...next, document: { text: doc, at, source: 'self', evidence: [] }, updatedAt: at }
+  }
+  if (note.kernel !== undefined) next = applyKernelNote(next, note.kernel, at, t)
+  return next
+}
+
+/**
+ * 这份人格是谁写的（`self` / `generated` / `user`）。
+ *
+ * **它只用来展示，没有任何拦截力**（2026-12-02 起）。想判"能不能改"的调用方
+ * 请重新想一遍：人格就是它自己的，它想改就能改。
+ */
+export function documentSourceOf(persona: PersonaState): 'self' | 'generated' | 'user' | null {
+  return persona.document === null ? null : persona.document.source
 }
 
 /** 用户给的 persona.md 直接接管内核（这不算演化，不写快照）。 */

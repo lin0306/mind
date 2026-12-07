@@ -86,47 +86,77 @@ export interface AffectState {
 }
 
 /**
- * 一段**它自己写的人设自述**：我现在是个什么样的人、怎么说活。
+ * 人格文档：**唯一的"我是谁"**。
  *
- * 人设的变化以天/月计，所以这段只在它自己觉得"这就是我了"的时候才写一次，
- * 注入时优先用它（原文照用），没有才回退到按四轴拼的规则文案。
+ * ## 它跟旧版 `SelfPortrait` 的区别（2026-12-01 重做）
+ *
+ * 旧版只是一段"两三句自我介绍"，字段是 `{ text, at }`。两个问题：
+ *
+ *  1. **装不下结构**。人格要表达的是"语言指纹 / 判断顺序 / 态度 / 一处矛盾"这些东西，
+ *     而一段没有结构的自由文本只能写出"我是个随和的人"——那推不出任何具体选择。
+ *  2. **换行会被压平**。旧 `applyNote` 里有一句 `.replace(/\s+/g, ' ')`，
+ *     当年定位是"两三句话"，一行正好；现在定位是"这份对话的说话规格"，压平就毁了。
+ *
+ * 新版按**固定小节**组织（见 `PERSONA_SECTIONS`），并且带 `source`——
+ * 那是"谁写的"的权威标记，也是唯一能阻止"用户调好的人格被模型一句自述冲掉"的东西。
  */
-export interface SelfPortrait {
-  /** 自述正文（它自己的话，不是规则拼的）。 */
+export interface PersonaDoc {
+  /** 正文。多行；保留换行与空行（只裁首尾空白、把连续空行归一成一个）。 */
   text: string
-  /** 写于何时（毫秒）。用来判断这份自述是不是已经过时了。 */
+  /** 写于何时（毫秒）。 */
   at: number
+  /**
+   * 这份是谁写的。**写入层据此决定能不能覆盖**——放在读取层没用。
+   *
+   *  · `self`      它自己在回合里写的（`inner_note.persona`），可以随时改
+   *  · `generated` 人格初始化生成的那份，模型可以改，但会留痕
+   *  · `user`      用户改过的，**模型改不动**，要改先问
+   */
+  source: 'self' | 'generated' | 'user'
+  /**
+   * 生成/写入时依据的记忆 id（可空）。
+   *
+   * 用来回答"你凭什么这样"：每条人格特征都能反查到具体记忆。
+   * 这不是审计需求，是**人格能不能被追问**的分界线——编出来的人格拿不出这个。
+   */
+  evidence: string[]
 }
 
-/** 思想层状态。 */
-export interface ThoughtState {
-  /** 悬置的张力：有矛盾没解决时 >0，解决后衰减。0..1 */
-  tension: number
-  /** 最近一次在意的事。 */
-  intent: string | null
-  /**
-   * 下一步**具体**做什么（行动卡的一行）。
-   *
-   * 跟 `judgment` 的区别：判断是"我认为该往哪走"，下一步是"我下一件要动的手"。
-   * 只有判断没有下一步，注入就还是"报告状态"而不是"告诉我该干什么"。
-   */
-  nextAction: string | null
-  /** 卡在哪（人话，不是数字）。没卡着就是 null。 */
-  blocker: string | null
-  /** 最近一次的工作判断（「我该怎么做」）。 */
-  judgment: string | null
-  /** 最近一次的元认知自查（「我这样想对吗」）。 */
-  metaCheck: string | null
-  /** 最近一次的好奇点。 */
-  curiosity: string | null
-  /** 它自己的人设自述；没写过就是 null（此时人设段用规则兜底）。 */
-  selfPortrait: SelfPortrait | null
-  /** 自我写下的思想条数（本会话）。 */
-  noteCount: number
-  /** 写下思想、但还没被后续行动消解的次数。 */
-  openLoops: number
-  updatedAt: number
-}
+/**
+ * 人格文档的固定小节。
+ *
+ * **为什么固定**：①生成时逐节校验，哪节空了一眼看得见；②渲染时可以只取某一节
+ * （实况段要引用"我的脾气"那一条）；③用户改的时候知道该往哪儿写。
+ *
+ * **为什么不用 JSON**：它要原样进提示词。JSON 既浪费 token，读起来又不是人话。
+ *
+ * `hint` 是给生成器看的——每条都写明"这一节要写什么形状的东西"，
+ * 因为模型最容易在这里写回"我认真负责"那种形容词。
+ */
+export const PERSONA_SECTIONS = [
+  { key: 'think', title: '我怎么想事', hint: '判断顺序：先信谁、不确定时问还是做、错了先认还是先解释' },
+  { key: 'voice', title: '我怎么说话', hint: '语言指纹：怎么开头、怎么转折、怎么说"不知道"、怎么收尾。要给原句' },
+  { key: 'banned', title: '我不用这些词', hint: '禁用词表，顿号或逗号分隔' },
+  { key: 'temper', title: '我的脾气', hint: '什么时候不耐烦、什么时候认真，各给具体行为' },
+  { key: 'likes', title: '我喜欢什么', hint: '什么事它愿意多做一点——只有"受不了什么"没有"想要什么"，读起来是个没有欲望的人' },
+  { key: 'contradiction', title: '我这儿有点矛盾', hint: '一处自相矛盾但真实的描述。人没有纯优点的' },
+] as const
+
+/** 一个个人格小节的名字（渲染与校验都按它认）。 */
+export type PersonaSectionKey = (typeof PERSONA_SECTIONS)[number]['key']
+
+
+
+// `ThoughtState`（思想层）已删（2026-11-29）。
+//
+// 它原来是"它此刻在意什么、下一步干什么、卡在哪、自查什么、想多看什么"——五组自评。
+// 用户裁定整个砍掉，理由与当年删 `Trait` 是同一条：**自评当证据是错的**。
+// 它写下的"我卡在依赖版本上"没有经过任何事实验证，却被当成状态喂回下一轮，
+// 于是模型开始在提示词里说服自己，而不是去读代码。
+//
+// 现在只剩两块：
+//   人设 —— 变化慢的那一半（`PersonaState`，含下面的 `PersonaDoc`）
+//   记忆 —— 变化快、且是"发生过的事实"（`MemoryState`）
 
 /**
  * ⚠️ `Trait` 已删（2026-11-24）。
@@ -222,6 +252,13 @@ export interface PersonaState {
   kernel: KernelState
   /** 内核变化历史，只留最近若干条。 */
   kernelHistory: KernelSnapshot[]
+  /**
+   * 人格文档；没写过就是 null。
+   *
+   * 2026-12-01 从 `selfPortrait` 换过来（见 `PersonaDoc` 的说明）。
+   * 渲染顺序：有内容就**原文照用**；没有才回退到按六轴拼的规则文案。
+   */
+  document: PersonaDoc | null
   /** 自我认知被提升过的总次数，用于面板展示"我变了几次"。 */
   driftCount: number
   updatedAt: number
@@ -280,7 +317,7 @@ export interface MemoryEntry {
    * - 老档案里的条目可能没有它：`normalizeMemory` 会补一个 `legacy` 会话 id，
    *   让它们仍然有个家，而不是变成谁都认领不了的孤儿。
    */
-  sessionId?: string
+  sessionId: string
   /**
    * 这条是谁写的。
    *
@@ -443,45 +480,25 @@ export type SummaryReason = 'steps' | 'compaction' | 'final' | 'signal'
  */
 export type SurfaceOp = 'append' | { op: 'replace'; startSeq: number; endSeq: number }
 
-/**
- * 一条**动作记录**：做过什么。
- *
- * 为什么不能只记"改了 render.ts"：下次遇到同类事，查"上次是怎么验的"才是有用的；
- * 只记文件名等于什么都没记。所以四要素缺一不可——它照的是 changelog 的规矩。
- *
- * 它**不可变**：写进去就不改。要推翻的话是"这件事后来被推翻了"另记一条，
- * 而不是去改这条的正文（改了就分不清"当时做了什么"和"现在认为什么"）。
- */
-export interface ActionRecord {
-  /** 稳定指纹（同一时刻 + 同一内容），跨会话不撞。 */
-  id: string
-  /** 改了什么（具体到文件 / 函数 / 行为）。 */
-  what: string
-  /** 为什么改（问题的根因，不是"老板要求"）。 */
-  why: string
-  /** 怎么验证的（跑了什么、结果如何）。 */
-  verify: string
-  /** 影响面（要不要重启宿主、会不会动老数据）。 */
-  impact: string
-  /** 记于何时。 */
-  at: number
-  /** 哪个会话干的（追责与回溯用；空串 = 未标）。 */
-  sessionId?: string
-}
 
-/**
- * 一次**情境转变**（表达层用）。
- *
- * 为什么记"转变点"而不是"当前状态"：状态会持续（卡住会连着好几轮都卡着），
- * 按状态说就会每轮都说一句"这条走不通"。而转变点是**稀有事件**——
- * 从顺利到卡住只发生一次，从卡住到搞定也只发生一次。按事件说，天然就有节流。
- *
- * - `hard`：接到一个明显棘手的活
- * - `stuck`：刚卡住（连续失败跨过阈值的那一刻）
- * - `recovered`：刚从卡住里出来（用户要的"真不容易，终于过了"就在这一刻）
- * - `spike`：某种情绪突然涨起来（不是每轮都涨）
- */
-export type SituationKind = 'hard' | 'stuck' | 'recovered' | 'spike'
+// `ActionRecord`（动作日志）已删（2026-11-29）：用户裁定不做。
+//
+// 它记的是"改了什么 / 为什么改 / 怎么验的 / 影响面"四要素，照 changelog 的规矩。
+// 当时留下的理由是"下次遇到同类事能查上次怎么验的"——但那个作用是**记忆**该有的，
+// 一份独立的动作日志只是把同一段经历按另一种格式再存一遍，于是同一件事有了两个家
+// （`sessions/` 里一套，`global/actions.jsonl` 里一套，谁也不知道该信哪个）。
+// 这一次按"两条记忆不许有两个家"的老规矩一并删掉。
+
+// `SituationKind` / `ExpressEpisode` / `ExpressState`（表达层）已整层删除（2026-12-01）。
+//
+// 它记的是"刚才卡住过 / 刚搞好过 / 派了个硬活 / 某情绪突然涨起来"——转变点，
+// 唯一读者是渲染层的 `describeFlavor`（"可以松一口气""这条走不通"那种味道）。
+//
+// 删它的理由与删 thought / actions 是同一条：**写进去、落盘、传给客户端，但没有任何人读**。
+// 而那个"味道"本身依赖提示词里出现情绪描述，正是 2026-12-01 认定无效的那一类信息。
+//
+// 人机感改由**人格文档**承担：文档里写「我不耐烦的时候：第二遍只说一句"上面说过了"」，
+// 模型照着做，读起来就是一个不耐烦但不无礼的人。**按性格做事**比**表演情绪**真。
 
 /**
  * 人格的一维：数值 + **证据条数**。
@@ -516,42 +533,13 @@ export interface CharacterState {
   agreeableness: BigFiveAxis
 }
 
-/** 一条情境记录。 */
-export interface ExpressEpisode {
-  kind: SituationKind
-  at: number
-  /** 关联的情绪词（`spike` 用它指是哪个情绪涨了；别的可为空）。 */
-  word?: string
-}
-
-/**
- * 表达层状态：最近发生过哪些情境转变。
- *
- * 它只记**发生过的**，不记"当前是不是"——后者由 `detectSituation` 现算。
- * 这样渲染（纯函数）与折叠（写状态）用的是同一套判定，不会出现"两边各说一套"。
- */
-export interface ExpressState {
-  /** 最近几次情境转变（只留最近的，不无限增长）。 */
-  episodes: ExpressEpisode[]
-}
-
 /** 会话内状态的根。它整体由会话日志折叠而来，可重放。 */
 export interface MindState {
   affect: AffectState
-  thought: ThoughtState
   persona: PersonaState
   memory: MemoryState
-  express: ExpressState
   /** 性格（从行为算，禁止自评）。 */
   character: CharacterState
-  /**
-   * 本会话记下的动作日志（做过什么）。
-   *
-   * 这里只保留**本会话**的那几条（落盘时追加进 `global/actions.jsonl`，跨会话共享）。
-   * 它**不注入上下文**——读它只能靠 `recall_memory` 工具显式去查，
-   * 这是用户定死的规矩（长期记忆一律不注入）。
-   */
-  actions: ActionRecord[]
   /**
    * 本会话的工作区键：`init` 时由会话头的 cwd 算出，之后不再变。
    *

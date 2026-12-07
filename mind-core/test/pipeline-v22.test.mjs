@@ -27,7 +27,7 @@ import {
   emptyMemory,
   finalize,
   normalizeState,
-  rememberLong,
+  remember,
 } from '../lib/index.js'
 
 const HERE = 'E:/code/thought'
@@ -71,7 +71,7 @@ test('规范化不许有损：已消化名单与进度来路必须穿过 normali
 test('用户的话只点亮信号、一个字都不落库；信号要活过中间那些无关事件', () => {
   let state = norm({ workspace: HERE }, 0)
   state = norm(fold(state, said('记住：这个项目用 pnpm，不要用 npm', 1, 100)), 100)
-  assert.equal(state.memory.global.length, 0, '原话不入库（v2.3：记忆一律由它自己整理）')
+  assert.equal(state.memory.entries.length, 0, '原话不入库（v2.3：记忆一律由它自己整理）')
   assert.equal(state.progress.summaryDue, true, '但要点亮"该总结了"')
   assert.equal(state.progress.summaryReason, 'signal', '来路是"刚说的话里有值得记的"')
 
@@ -82,12 +82,12 @@ test('用户的话只点亮信号、一个字都不落库；信号要活过中�
   assert.equal(state.progress.summaryDue, true, '规范化来回跑也不许吃掉信号')
 
   state = norm(fold(state, turnEnd(1, 4, 150)), 150)
-  assert.equal(state.memory.global.length, 0, '收束也不会凭空长出记忆——得它自己写一条')
+  assert.equal(state.memory.entries.length, 0, '收束也不会凭空长出记忆——得它自己写一条')
 })
 
 // ── ② 参数形态不许决定生死 ──────────────────────────────
 
-test('inner_note 的参数是对象也照样记（对象形态下思想与记忆一起静默失效过）', () => {
+test('inner_note 的参数是对象也照样记（对象形态曾让整条链路静默失效）', () => {
   let state = norm({ workspace: HERE }, 0)
   state = fold(state, {
     type: 'tool/call',
@@ -97,12 +97,37 @@ test('inner_note 的参数是对象也照样记（对象形态下思想与记忆
       name: 'inner_note',
       // 真实宿主给的是 JSON 字符串，但别的调用方/未来的适配层给对象也合情合理：
       // 解析层该宽容，而不是把它当成"空参数"静默丢掉。
-      arguments: { intent: '把它记下来', workingJudgment: '以后先看进度文档', remember: '这个项目用 pnpm', rememberKind: 'fact' },
+      arguments: {
+        persona: '我先确认清楚再动手。',
+        remember: '这个项目用 pnpm',
+        rememberKind: 'fact',
+      },
     },
   })
 
-  assert.ok(state.memory.global.some((e) => e.text.includes('pnpm')), '记忆那条腿要落地')
-  assert.equal(state.progress.notesThisTurn, 1, '思想那条腿也要落地')
+  assert.ok(state.memory.entries.some((e) => e.text.includes('pnpm')), '记忆那条腿要落地')
+  // 2026-11-29：原来这里断言的是「思想那条腿也要落地」（`notesThisTurn`）。
+  // 思想层删掉之后，同一个工具调用里剩下的另一条腿是**人格文档**，就守它。
+  // 守的东西没变：一次调用写了两种东西，解析层的宽容必须让**两种都**落地。
+  //
+  // 2026-12-01：`selfPortrait` → `persona` 参数名、`persona.selfPortrait` → `persona.document` 字段。
+  // **原来的断言错在哪**：它守的是"一段自述原文"，而现在落地的是"一份文档"
+  // （带 source / evidence）。语义没变，形状变了。
+  assert.equal(state.persona.document?.text, '我先确认清楚再动手。', '人格那条腿也要落地')
+})
+
+test('参数用老名字 selfPortrait 也认（改名不该让历史习惯静默失效）', () => {
+  // 参数名 2026-12-01 从 `selfPortrait` 改成 `persona`，但模型的历史习惯改不过来：
+  // 它会读到老的描述、或者从对话历史里学到旧名字。**只认新名字 = 那次调用静默失效**，
+  // 而"参数在、没人读"正是这个项目最怕的那一类 bug（`parseNote` 的注释里写着）。
+  let state = norm({ workspace: HERE }, 0)
+  state = fold(state, {
+    type: 'tool/call',
+    seq: 11,
+    time: 200,
+    data: { name: 'inner_note', arguments: { selfPortrait: '老名字也认。' } },
+  })
+  assert.equal(state.persona.document?.text, '老名字也认。')
 })
 
 test('参数不是合法 JSON 要说一声，而不是静默什么都不做', () => {
@@ -115,7 +140,7 @@ test('参数不是合法 JSON 要说一声，而不是静默什么都不做', ()
   )
 
   assert.ok(notes.some((m) => m.includes('不是合法 JSON')), '要如实说"这一次没生效"')
-  assert.equal(state.memory.global.length, 0, '解析不出来就不写——但不许一声不响')
+  assert.equal(state.memory.entries.length, 0, '解析不出来就不写——但不许一声不响')
 })
 
 // ── ③ 收尾兜底只许用这一段自己的材料 ────────────────────
@@ -123,7 +148,7 @@ test('参数不是合法 JSON 要说一声，而不是静默什么都不做', ()
 test('收尾兜底不拿别的会话的旧条目替这一段代笔（digested 名单）', () => {
   const oldAt = 1000
   let seeded = emptyMemory(oldAt)
-  seeded = rememberLong(
+  seeded = remember(
     seeded,
     {
       kind: 'lesson',
@@ -136,7 +161,7 @@ test('收尾兜底不拿别的会话的旧条目替这一段代笔（digested �
     },
     T,
   )
-  const oldId = seeded.global[0].id
+  const oldId = seeded.entries[0].id
 
   // 「已消化」名单现在是**双保险**：真正挡住外人的是 `sessionId`（那条写的是 s-old，
   // 这一段是 s-1）。名单仍然要生效——它挡的是"这一段自己写过、但已经拼过日记"的那些。
@@ -153,12 +178,26 @@ test('收尾兜底不拿别的会话的旧条目替这一段代笔（digested �
   })
 
   const done = finalize(state, oldAt + 1200, { tunables: T, sessionId: 's-1' }, 2)
-  const text = done.memory.session.map((e) => e.text).join('\n')
-  assert.ok(!text.includes('旧账'), '别的会话的旧条目不许进这一段的日记')
-  assert.ok(text.includes('全量测试'), '这一段自己的材料要进日记')
+  const text = done.memory.entries.map((e) => e.text).join('\n')
+  const written = done.memory.entries.filter((e) => e.origin === 'digest')
   assert.ok(
-    done.memory.session.every((e) => e.origin === 'digest'),
-    '规则拼的日记来源如实标 digest（不许冒充它自己写的）',
+    !written.some((e) => e.text.includes('旧账')),
+    '别的会话的旧条目不进这一段的日记（但它自己的记忆要留着）',
+  )
+  assert.ok(text.includes('全量测试'), '这一段自己的材料要进日记')
+  // 2026-11-26：表里除了拼出来的日记，还有**它自己写的那条**（`origin: 'self'`）。
+  // 早先这条路径是先过手边层，所以能要求"表里全是 digest"；现在写下就入表，
+  // 这个断言要收窄到"拼出来的那几条"——否则测的就不是来源是否如实，而是表里有几条了。
+  const digests = done.memory.entries.filter((e) => e.origin === 'digest')
+  assert.ok(digests.length >= 1, '兜底要拼出至少一条')
+  assert.ok(
+    digests.every((e) => e.because !== ''),
+    '规则拼的日记来源如实标 digest，并带人话的来由',
+  )
+  // 它自己写的那条不许被冒充成 digest
+  assert.ok(
+    done.memory.entries.some((e) => e.origin === 'self'),
+    '它自己写的那条仍然是 self（不许被兜底改写来源）',
   )
 })
 
@@ -203,17 +242,17 @@ test('库满了按"重要度 + 被取用次数"淘汰，新写的重要的那条
   // 先在库里堆到接近上限：全部低重要度、没被取用过
   const filler = Math.min(cap, old.length)
   for (let i = 0; i < filler; i += 1) {
-    memory = rememberLong(memory, { kind: 'lesson', text: old[i], importance: 0.2, at: now - 10 * DAY, ws: HERE }, T)
+    memory = remember(memory, { kind: 'lesson', text: old[i], importance: 0.2, at: now - 10 * DAY, ws: HERE }, T)
   }
-  const before = memory.global.length
+  const before = memory.entries.length
   assert.ok(before > 0, '先得真的堆进去几条')
 
   // 再写一条**重要度很高**的：它必须留下
-  memory = rememberLong(
+  memory = remember(
     memory,
     { kind: 'agreement', text: '这一段刚定下的：提交前跑全量测试', importance: 0.95, at: now, ws: HERE, origin: 'self' },
     T,
   )
-  assert.ok(memory.global.some((e) => e.text.includes('全量测试')), '重要的那条必须留下')
-  assert.ok(memory.global.length <= cap, '库有上限（超了按分数淘汰）')
+  assert.ok(memory.entries.some((e) => e.text.includes('全量测试')), '重要的那条必须留下')
+  assert.ok(memory.entries.length <= cap, '库有上限（超了按分数淘汰）')
 })

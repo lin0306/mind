@@ -8,25 +8,20 @@
  */
 
 import { DEFAULT_TUNABLES, type MindTunables } from './config.js'
-import { ACTIONS_MAX } from './actions.js'
 import { emptyCharacter } from './character.js'
 import type {
-  ActionRecord,
   AffectState,
   BigFiveAxis,
   CharacterState,
-  ExpressState,
   MemoryEntry,
-  MemoryScope,
   MemoryState,
   MindPersist,
   MindState,
   MindStats,
   PersonaState,
   ProgressState,
-  SituationKind,
-  ThoughtState,
   VoiceState,
+  PersonaDoc,
 } from './types.js'
 
 /** 初始情感：就在基线上，没有情绪。 */
@@ -40,22 +35,7 @@ export function emptyAffect(t: MindTunables, now: number): AffectState {
   }
 }
 
-/** 初始思想：干净。 */
-export function emptyThought(now: number): ThoughtState {
-  return {
-    tension: 0,
-    intent: null,
-    nextAction: null,
-    blocker: null,
-    judgment: null,
-    metaCheck: null,
-    curiosity: null,
-    selfPortrait: null,
-    noteCount: 0,
-    openLoops: 0,
-    updatedAt: now,
-  }
-}
+// `emptyThought` 已删（2026-11-29）：思想层整个删掉了，见 types.ts 里那段说明。
 
 /** 初始说话习惯：不短不长，不过分热情，不绕弯，不多也不少给。 */
 export function emptyVoice(): VoiceState {
@@ -69,16 +49,28 @@ export function emptyPersona(now: number): PersonaState {
     relation: { turns: 0, thanks: 0, pushbacks: 0, firstSeenAt: now, lastSeenAt: now },
     kernel: { name: '', values: {}, boundaries: [] },
     kernelHistory: [],
+    // 它还没写过"我是谁"（注入侧据此回退到按六轴拼的规则文案）
+    document: null,
     driftCount: 0,
     updatedAt: now,
   }
 }
 
-/** 初始记忆：两层都空（本会话日记 / 跨会话库）。短期层已删（2026-11-24）。 */
+/**
+ * 老档案里那些"不属于任何会话"的条目的落脚点。
+ *
+ * v1.x/v2.0 有一份跨会话的全局库，v2.0 还有按工作区分的短期池——里面的条目都没有
+ * `sessionId`。改型之后一条记忆必须有家，所以给它们这个假会话 id，而不是丢掉。
+ *
+ * 它是**如实的标注**，不是编造：面板上会写"早先的（早于按会话记录）"，
+ * 意思是"这些不是你现在这几段对话说的"。用户看得见、查得到、删得掉。
+ */
+export const LEGACY_SESSION = 'legacy'
+
+/** 初始记忆：一张空表（短期层与全局库都已删除，2026-11-24 / 2026-11-26）。 */
 export function emptyMemory(now: number): MemoryState {
   return {
-    session: [],
-    global: [],
+    entries: [],
     // "这一段已经进过日记的条目"是**一等字段**：它必须在状态里完整地出生、被规范化接住、
     // 被后续事件看见（理由见 types.ts 的 `digested`）。
     digested: [],
@@ -111,10 +103,7 @@ export function emptyProgress(turn: number): ProgressState {
   }
 }
 
-/** 初始表达层状态：还没发生过任何情境转变。 */
-export function emptyExpress(): ExpressState {
-  return { episodes: [] }
-}
+// `emptyExpress` 已删（2026-12-01）：表达层整层不做，见 types.ts 里 `SituationKind` 那段说明。
 
 /**
  * 规范化性格（老状态没有这一项：回落成"全都是 0.5、零证据"）。
@@ -142,67 +131,17 @@ export function normalizeCharacter(raw: unknown): CharacterState {
   }
 }
 
-/** 情境种类只有这四种，别的一律丢掉（写坏了不能让它污染判定）。 */
-const SITUATION_KINDS: readonly SituationKind[] = ['hard', 'stuck', 'recovered', 'spike']
-
-/** 最多留这么多条情境：只用来判"最近发生过什么"，留太多没有意义。 */
-const MAX_EPISODES = 12
-
-/**
- * 规范化动作日志（老状态没有这一项：回落成空数组）。
- *
- * 四要素缺一个就丢掉这条：允许缺项的话，实机上它一定只写 `what`，
- * 日志就退化成"改了 xxx"，跟没记一样。
- */
-export function normalizeActions(raw: unknown): ActionRecord[] {
-  return arr<unknown>(raw)
-    .map((item) => {
-      const o = (item ?? {}) as Record<string, unknown>
-      const id = str(o['id'])
-      const what = str(o['what'])
-      const why = str(o['why'])
-      const verify = str(o['verify'])
-      const impact = str(o['impact'])
-      if (id === '' || what === '' || why === '' || verify === '' || impact === '') return null
-      const at = num(o['at'], 0)
-      if (!Number.isFinite(at) || at <= 0) return null
-      const sessionId = str(o['sessionId'])
-      return sessionId === ''
-        ? { id, what, why, verify, impact, at }
-        : { id, what, why, verify, impact, at, sessionId }
-    })
-    .filter((x): x is ActionRecord => x !== null)
-    .slice(-ACTIONS_MAX)
-}
-
-/** 规范化表达层。 */
-export function normalizeExpress(raw: unknown): ExpressState {
-  const o = (raw ?? {}) as Record<string, unknown>
-  const episodes = arr<unknown>(o['episodes'])
-    .map((item) => {
-      const e = (item ?? {}) as Record<string, unknown>
-      const kind = str(e['kind'])
-      if (!SITUATION_KINDS.includes(kind as SituationKind)) return null
-      const at = num(e['at'], 0)
-      if (!Number.isFinite(at) || at <= 0) return null
-      const word = str(e['word'])
-      return word === '' ? { kind: kind as SituationKind, at } : { kind: kind as SituationKind, at, word }
-    })
-    .filter((x): x is ExpressState['episodes'][number] => x !== null)
-  // 只留最近的：老的最先丢，顺序保持时间升序（渲染按"最后一条"判断）
-  return { episodes: episodes.slice(-MAX_EPISODES) }
-}
+// `normalizeActions` 已删（2026-11-29）：动作日志不做，见 types.ts 里 `ActionRecord` 那段说明。
+// `emptyExpress` / `normalizeExpress` / `SITUATION_KINDS` / `MAX_EPISODES` 已删（2026-12-01）：
+// 表达层整层不做，见 types.ts 里 `SituationKind` 那段说明。老档案里的 `express` 键折叠时直接忽略。
 
 /** 会话状态根。 */
 export function emptyState(t: MindTunables = DEFAULT_TUNABLES, now = 0): MindState {
   return {
     affect: emptyAffect(t, now),
-    thought: emptyThought(now),
     persona: emptyPersona(now),
     memory: emptyMemory(now),
-    express: emptyExpress(),
     character: emptyCharacter(),
-    actions: [],
     // 空串 = 还没拿到会话头（适配层在 `init` 里按 cwd 填）。它不随时间变化。
     workspace: '',
     // 同上：会话 id 也由会话头填，拿不到就是空串（这时未分组会话的记忆不标出处）。
@@ -265,6 +204,53 @@ function vec(v: unknown, fallback: { valence: number; arousal: number; dominance
   }
 }
 
+/**
+ * 人格正文的规范化：**只裁首尾空白、把连续空行压成一个，绝不压平换行**。
+ *
+ * 这一句是 2026-12-01 重做的直接目标之一。旧版 `applyNote` 里写的是
+ * `.replace(/\s+/g, ' ')`——那是"两三句自我介绍"时代的处理，一行正好；
+ * 而人格文档靠换行分小节，压平之后就是一行 800 字的糊，结构全没了。
+ *
+ * 归一化连续空行是为了防另一个方向的浪费：模型写文档时容易多敲空行，
+ * 那些空行会一路进提示词，白占预算。
+ */
+export function normalizeDocText(raw: unknown): string {
+  if (typeof raw !== 'string') return ''
+  return raw
+    .replace(/\r\n?/g, '\n')
+    .replace(/[ \t]+$/gm, '')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim()
+}
+
+/**
+ * 规范化人格文档。
+ *
+ * 只需要**正文非空 + 写于何时**；正文空、时间不是正数都当成"没写过"（null）——
+ * 注入侧据此回退到按六轴拼的规则文案，而不是拿一段空话当人格。
+ *
+ * `source` 缺省是 `'self'`：老档案里那份确实是它自己写的，标 self 是**如实**，不是妥协。
+ * `evidence` 只在生成路径上有值，缺省空数组。
+ */
+export function normalizePersonaDoc(raw: unknown): PersonaDoc | null {
+  if (raw === null || typeof raw !== 'object') return null
+  const o = raw as Record<string, unknown>
+  const text = normalizeDocText(o['text'])
+  if (text === '') return null
+  const at = num(o['at'], 0)
+  if (!Number.isFinite(at) || at <= 0) return null
+  const source = o['source']
+  const evidence = Array.isArray(o['evidence'])
+    ? o['evidence'].filter((id): id is string => typeof id === 'string' && id.trim() !== '').slice(0, 60)
+    : []
+  return {
+    text,
+    at,
+    source: source === 'generated' || source === 'user' ? source : 'self',
+    evidence,
+  }
+}
+
 /** 规范化人设。 */
 export function normalizePersona(raw: unknown, now: number): PersonaState {
   const fallback = emptyPersona(now)
@@ -311,6 +297,9 @@ export function normalizePersona(raw: unknown, now: number): PersonaState {
         values: (s['values'] ?? {}) as Record<string, number>,
       }
     }),
+    // 2026-12-01：`selfPortrait` → `document`。老档案的搬迁在 `normalizeState` 里做，
+    // 因为那里手里才有 `thought`（自述更早的家）与 `persona.selfPortrait`（上上个家）。
+    document: normalizePersonaDoc(o['document'] ?? o['selfPortrait']),
     driftCount: num(o['driftCount'], 0),
     updatedAt: num(o['updatedAt'], now),
   }
@@ -341,34 +330,8 @@ export function normalizeAffect(raw: unknown, t: MindTunables, now: number): Aff
   }
 }
 
-/** 规范化思想。 */
-export function normalizeThought(raw: unknown, now: number): ThoughtState {
-  const o = (raw ?? {}) as Record<string, unknown>
-  const maybe = (k: string): string | null => (typeof o[k] === 'string' && o[k] ? (o[k] as string) : null)
-  // 老档案没有 `selfPortrait`（2026-11-23 才加的）→ 补成 null，走规则兜底
-  const rawPortrait = o['selfPortrait']
-  const portraitRecord = (rawPortrait ?? null) as Record<string, unknown> | null
-  const portraitText = portraitRecord !== null && typeof portraitRecord === 'object' && typeof portraitRecord['text'] === 'string'
-    ? (portraitRecord['text'] as string)
-    : ''
-  const selfPortrait =
-    portraitText !== ''
-      ? { text: portraitText, at: num(portraitRecord?.['at'], now) }
-      : null
-  return {
-    tension: num(o['tension'], 0),
-    intent: maybe('intent'),
-    nextAction: maybe('nextAction'),
-    blocker: maybe('blocker'),
-    judgment: maybe('judgment'),
-    metaCheck: maybe('metaCheck'),
-    curiosity: maybe('curiosity'),
-    selfPortrait,
-    noteCount: num(o['noteCount'], 0),
-    openLoops: num(o['openLoops'], 0),
-    updatedAt: num(o['updatedAt'], now),
-  }
-}
+// `normalizeThought` 已删（2026-11-29）：思想层整个砍掉，见 types.ts 里那段说明。
+// 它当年唯一还在工作的那一支是 `selfPortrait`，已经搬进 `normalizePersonaDoc`（上面）。
 
 /**
  * 老档案里没有 `scope` 这个字段：按"它住在哪个名单里 + `ws` 当年是什么意思"补出来。
@@ -376,41 +339,32 @@ export function normalizeThought(raw: unknown, now: number): ThoughtState {
  * v1.x 是靠 `ws` 的四态**猜**归属的；v2.0 把归属写成字段，所以这里要把老条目补上。
  * 补出来的只是"它本来就该算哪一层"，不是给它编一段故事。
  */
-function inheritScope(
-  explicit: unknown,
-  list: 'short' | 'session' | 'global' | 'legacy',
-  ws: string | null | undefined,
-  sessionId: string | undefined,
-): MemoryScope {
-  // 新档案自己写了归属：照它说的算
-  if (explicit === 'global' || explicit === 'workspace' || explicit === 'session') return explicit
-  // 住在日记名单里的，当然是会话记忆
-  if (list === 'session') return 'session'
-  // 老口径里 `ws: null` + 具体会话 = "某个没绑工作区的会话说的"——正是日记那一档（DESIGN §22.8）
-  if (ws === null && sessionId !== undefined) return 'session'
-  // 绑了具体工作区的老条目：归属是**工作区**（住处仍是全局库，只是带着 `where` 这个标记）
-  if (typeof ws === 'string' && ws !== '') return 'workspace'
-  // 其余（`ws: ''` 的偏好、以及 `ws` 缺省的老档案）都算全局。
-  // 缺省的那些**不替历史编归属**：它们只是"当年没有这个概念"，不是"关于某个会话"。
-  return 'global'
-}
-
-/** 规范化记忆（三层：短期 / 本会话日记 / 全局）。 */
+/**
+ * 规范化记忆（2026-11-26 改型：一张平表）。
+ *
+ * 老档案有几种形状要接住：`{ session, global }` 两层、更早的 `{ short, long }`、
+ * 以及再早的单层。它们全部**搬进同一张 `entries`**，一条不丢：
+ * - 条目身上有 `ws` 就照旧留着（那是"这个会话属于哪个工作区"的冗余）；
+ * - 条目身上没有 `sessionId`（老档案的"全局偏好"、跨会话那份）→ 补 **`LEGACY_SESSION`**。
+ *
+ * 为什么补 `legacy` 而不是丢掉：丢了就是用户的记忆凭空消失。补一个叫「早先的」的会话，
+ * 它至少**还看得见、还查得到、还能被删**，而且面板上会诚实地写着"不是这几段对话说的"。
+ *
+ * 搬完 `session` / `global` 这两个键就不再读也不再写。老文件留在盘上不动（不删用户的数据）。
+ */
 export function normalizeMemory(raw: unknown, now: number): MemoryState {
   const o = (raw ?? {}) as Record<string, unknown>
-  // 返回类型要显式写出来：不写的话 TS 会把 `origin` 推成字面量 `'self'` 一种，
-  // 后面那个 `x is MemoryEntry` 的收窄就会报 TS2677（"heard" 不在推断出来的类型里）。
-  const entry = (v: unknown, list: 'short' | 'session' | 'global' | 'legacy'): MemoryEntry | null => {
+  const entry = (v: unknown): MemoryEntry | null => {
     const s = (v ?? {}) as Record<string, unknown>
     const text = str(s['text'])
     if (!text) return null
     const kind = str(s['kind'], 'fact')
-    // 老条目没有 `ws` 字段：**保持缺省**，别补空串——缺省是"当年没有这个字段"（未标注），
-    // 与"显式全局（关于人）"不是一回事。三种状态的差别见下面那行展开。
+    // `ws` 三档逐字保留：`null` = 未分组会话、`''` = 显式全局（老档案的偏好）、
+    // 缺省 = 当年还没有这个字段。面板靠这三档分组，折平了就分不出来了。
     const ws = typeof s['ws'] === 'string' || s['ws'] === null ? (s['ws'] as string | null) : undefined
-    // 会话 id 只跟 `ws: null` 一起出现（有工作区的条目"在哪儿"已经说清楚了）。
+    // 会话 id：**必有**。老条目没有就归到 legacy。
     const sessionId =
-      ws === null && typeof s['sessionId'] === 'string' && s['sessionId'] !== '' ? s['sessionId'] : undefined
+      typeof s['sessionId'] === 'string' && s['sessionId'] !== '' ? s['sessionId'] : LEGACY_SESSION
     return {
       id: str(s['id'], `m${Math.round(num(s['createdAt'], now))}`),
       kind: (['fact', 'agreement', 'preference', 'lesson'] as const).includes(kind as 'fact')
@@ -422,43 +376,41 @@ export function normalizeMemory(raw: unknown, now: number): MemoryState {
       createdAt: num(s['createdAt'], now),
       lastAt: num(s['lastAt'], now),
       because: str(s['because']),
-      // v2.0 新字段，**必须在这里接住**，否则规范化一轮就静默丢了（老条目按老口径补出来）
-      scope: inheritScope(s['scope'], list, ws, sessionId),
-      // 三种"在哪儿"逐字保留：`null` 未分组会话、`''` 显式全局（关于人）、缺省 老档案。
-      // 以前把 `''` 折成缺省，于是偏好被当成年老数据，面板的"关于你"那组永远出不来。
+      sessionId,
+      // `ws` 缺省就真的缺省——"当年没有这个字段"是一种要如实留下的状态，不补空串。
       ...(ws !== undefined ? { ws } : {}),
-      // 不在这里接住的话，规范化一轮就把它丢了——第一次折叠之后面板就再也查不到
-      // "这条是哪个没选工作区的会话说的"，而且是静默的。
-      ...(sessionId !== undefined ? { sessionId } : {}),
       // 谁写的：`self` = 它自己写的（缺省 = 从用户原话里摘的），`digest` = 收尾时按规则拼的。
-      // 这里不接住的话，规范化一轮就丢了——面板会把"它自己总结的"重新显示成"听来的原话"，
-      // 或者把机器拼的一段冒充成它的口吻，两种都是用户点名不许发生的事。
       ...(s['origin'] === 'self' || s['origin'] === 'heard' || s['origin'] === 'digest'
         ? { origin: s['origin'] as NonNullable<MemoryEntry['origin']> }
         : {}),
-      // 会话记忆写在第几个事件上（可回到日志）。同样，不接住就等于没有。
+      // 写在第几个事件上（可回到日志）。不接住就等于没有。
       ...(typeof s['seq'] === 'number' && Number.isFinite(s['seq']) ? { seq: s['seq'] } : {}),
     }
   }
-  // `long` 是 v1.x 的名字。两处同时存在时以 `global` 为准（否则同一批条目会被读两遍）
-  const legacy = arr<unknown>(o['global']).length > 0 ? [] : arr<unknown>(o['long'])
-  const rest = [
-    ...arr<unknown>(o['session']).map((v) => entry(v, 'session')),
-    ...legacy.map((v) => entry(v, 'legacy')),
-    ...arr<unknown>(o['global']).map((v) => entry(v, 'global')),
-    // **老档案里的短期条目搬进跨会话库**（2026-11-24 短期层删掉）。
-    // 不搬的话它们会在这里被静默丢掉——用户攒了半年的东西不该因为我删了一层就没了。
-    // 搬的时候不带任何"它原来是手边的"标记：现在它就是一条普通的长期记忆。
-    ...arr<unknown>(o['short']).map((v) => entry(v, 'global')),
-  ].filter((x): x is MemoryEntry => x !== null)
-  // 重建完按归属**分家**：会话层的进日记，其余进全局库。
-  // 老档案里"没绑工作区 + 有 sessionId"的条目，就是在这里搬到日记那一档的（DESIGN §22.8）。
+  // 一张表收几种老形状。**最新那一档出现时，更旧的都不再读**——
+  // 否则一份"升级到一半"的档案（新旧字段并存）会把同一批条目读两遍，
+  // 落盘之后表里就真的有两份了。优先级：entries > （session/short/global/long 兜底）。
+  //
+  // 顺序：`short` 在前——旧格式里它是手边最近的东西，搬到同一张表上该排最前。
+  const newest = arr<unknown>(o['entries'])
+  const fallback =
+    newest.length > 0
+      ? []
+      : [
+          ...arr<unknown>(o['short']),
+          ...arr<unknown>(o['session']),
+          ...arr<unknown>(o['global']),
+          // `long` 是 v1.x 的名字：全局层已经有了就不读它（否则同一批条目读两遍）
+          ...(arr<unknown>(o['global']).length > 0 ? [] : arr<unknown>(o['long'])),
+        ]
+  const entries = [...newest, ...fallback]
+    .map((v) => entry(v))
+    .filter((x): x is MemoryEntry => x !== null)
+
   return {
-    session: rest.filter((e) => e.scope === 'session'),
-    global: rest.filter((e) => e.scope !== 'session'),
+    entries,
     // 一律物化成数组（而不是留着 undefined）：规范化出来的形状必须是**完整**的，
     // 否则"某个字段悄悄不见了"这种事还会再来一次。
-    // 已消化的 id 名单（只给收尾取材用）：留最近 200 个就够——短期池本身只装得下十几条
     digested: arr<unknown>(o['digested'])
       .filter((x): x is string => typeof x === 'string')
       .slice(-200),
@@ -515,17 +467,29 @@ export function normalizeProgress(raw: unknown, turn = 0): ProgressState {
  */
 export function normalizeState(raw: unknown, t: MindTunables = DEFAULT_TUNABLES, now = 0): MindState {
   const o = (raw ?? {}) as Record<string, unknown>
+  // 人格文档换过两次家：
+  //   2026-11-29 之前住在 `thought.selfPortrait`（思想层删掉时搬出来）
+  //   2026-11-29 ~ 2026-12-01 住在 `persona.selfPortrait`
+  //   2026-12-01 起住在 `persona.document`
+  //
+  // 只在**新位置没有**时读老位置：两个位置各有一份的话以新为准，
+  // 否则每次重放都会用旧文本盖掉它后来改的话。
+  const persona = normalizePersona(o['persona'], now)
+  if (persona.document === null) {
+    const old = o['thought']
+    if (old !== null && typeof old === 'object') {
+      const carried = normalizePersonaDoc((old as Record<string, unknown>)['selfPortrait'])
+      if (carried !== null) persona.document = carried
+    }
+  }
   return {
     affect: normalizeAffect(o['affect'], t, now),
-    thought: normalizeThought(o['thought'], now),
-    persona: normalizePersona(o['persona'], now),
+    persona,
     memory: normalizeMemory(o['memory'], now),
     // 老状态没有表达层（2026-11-23 才加）：回落成"没发生过任何情境转变"，不炸
-    express: normalizeExpress(o['express']),
+    // 老状态里的 `express`（表达层）已不做：读的时候**直接忽略**，不迁移、不报错。
     // 老状态没有性格（2026-11-23 才加）：回落成"全都是 0.5、零证据"（等于"还不知道"）
     character: normalizeCharacter(o['character']),
-    // 老状态也没有动作日志（2026-11-23 才加）：回落成空数组
-    actions: normalizeActions(o['actions']),
     // 老状态没有 workspace：回落成空串（未知工作区 = 只认全局条目），不炸
     workspace: str(o['workspace']),
     // 老状态也没有会话 id：回落成空串（这时未分组会话的记忆不标出处，是坦白不是编造）

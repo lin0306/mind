@@ -48,32 +48,11 @@ export interface MindTunables {
    */
   baselineDriftLimit: number
 
-  // ── 决策（情感参与"这一轮该怎么想"） ────────────────
-  /**
-   * 情绪能左右决策的强度。0 = 情绪完全不参与参数决定（决策通道关掉）。
-   *
-   * 这是"躯体标记"在提示词之外的另一个落点：情绪不改变你看到什么，
-   * 只改变**你多放开一点还是多收紧一点**。
-   */
-  decisionGain: number
-  /** 张力高到这个程度，才值得"多推一步"（推理强度上调）。 */
-  decisionUrgencyFloor: number
-
-  // ── 主动开口 ─────────────────────────────────────────
-  /** 张力高到这个程度，才值得主动开口。 */
-  proactiveTensionFloor: number
-  /** 离静息状态至少这么远才值得主动开口（太平静时不要找话说）。 */
-  proactiveDeviationFloor: number
-  /** 两次主动开口之间至少隔多少分钟。 */
-  proactiveCooldownMin: number
-
-  // ── 思想 ─────────────────────────────────────────────
-  /** 张力（未解矛盾）的半衰期（分钟）。没人管它，它自己也会淡。 */
-  tensionHalfLifeMin: number
-  /** 一次成功行动能消解多少张力。 */
-  tensionRelief: number
-  /** 单条思想文本的字符上限（超过截断，防止把提示词撑爆）。 */
-  noteMaxChars: number
+  // 2026-11-29：这里原来有四段旋钮——「决策」（decisionGain / decisionUrgencyFloor /
+  // decisionTempTilt）、「主动开口」（proactiveTensionFloor / proactiveDeviationFloor /
+  // proactiveCooldownMin）、「思想」（tensionHalfLifeMin / tensionRelief / noteMaxChars）。
+  // 那四块功能整个删掉了（思想层自评当证据、决策与主动开口都只吃它的张力），
+  // 旋钮跟着走：留一个拨了没反应的配置项，比没有更糟——用户会以为自己调出了什么。
 
   // ── 人设（三档速度） ─────────────────────────────────
   /** 说话习惯的漂移上限（周尺度）。 */
@@ -102,13 +81,6 @@ export interface MindTunables {
    * "它昨天跑了一次测试"不能推出"它是个较真的人"。
    */
   characterEvidenceFloor: number
-  /**
-   * 动作日志最多留几条（2026-11-24 新增）。
-   *
-   * 这份日志是**纯追加、不压缩**的（它记的是不可变事实，压缩会把"当时做了什么"抹掉），
-   * 所以必须有个条数上限兜底，超了丢最老的。
-   */
-  actionLogMax: number
   /** 记忆条目的字符上限（**从用户话里摘的原句**用这一档，默认 160）。 */
   memoryMaxChars: number
   /**
@@ -169,24 +141,7 @@ export const DEFAULT_TUNABLES: MindTunables = {
   baselineHalfLifeDays: 30,
   baselineDriftLimit: 0.25,
 
-  decisionGain: 0.6,
-  decisionUrgencyFloor: 0.45,
-
-  proactiveTensionFloor: 0.35,
-  proactiveDeviationFloor: 0.15,
-  proactiveCooldownMin: 45,
-
-  tensionHalfLifeMin: 240,
-  tensionRelief: 0.3,
-  /**
-   * 一条自我陈述最多留多少字。
-   *
-   * 原来是 40——太短了，模型写「判断：……」经常在句子中间被切掉，
-   * 面板上就是一句带省略号的话（用户点名问过"这写的是啥，怎么还省略了"）。
-   * 现在放到 120：够把一句判断说完，又不至于把提示词撑爆
-   * （实况段还有 `SEGMENT_LIMITS.realtime` 那道 900 字的闸兜着）。
-   */
-  noteMaxChars: 120,
+  // 2026-11-29：决策 / 主动开口 / 思想 三段的默认值跟着功能一起删了（见接口声明处那段说明）。
 
   voiceDrift: 0.2,
   kernelDrift: 0.02,
@@ -198,8 +153,6 @@ export const DEFAULT_TUNABLES: MindTunables = {
   recallLimit: 5,
   // 跟 `character.ts` 的 `EVIDENCE_FLOOR` 一致（那里是这条规则的"消费者"）
   characterEvidenceFloor: 3,
-  // 跟 `actions.ts` 的 `ACTIONS_MAX` 默认一致
-  actionLogMax: 200,
   memoryMaxChars: 160,
   memorySelfMaxChars: 400,
   digestMaxChars: 600,

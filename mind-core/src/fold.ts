@@ -21,22 +21,23 @@ import {
   IMPORTANCE_BY_KIND,
   RECALL_TOOL_NAME,
   allEntries,
-  appendSession,
   forgetEntries,
   overlap,
   recall,
   reinforce,
-  rememberAuto,
+  remember as writeMemory,
   sensitiveReason,
   worthRemembering,
   type RecallScope,
 } from './memory.js'
-import { noteInteraction, applyKernelNote, driftVoice, noteRigor } from './persona.js'
-import { applyNote, relieve, tickTension, type InnerNote } from './thought.js'
-import { detectRecovered, detectSpike, detectStuck, isHardAsk, pushEpisode } from './express.js'
-import { makeAction, pushAction } from './actions.js'
+import { LEGACY_SESSION, normalizeDocText } from './state.js'
+import { noteInteraction, applyNote, documentSourceOf, driftVoice, noteRigor, type PersonaNote } from './persona.js'
+// `express`（表达层）整层已删（2026-12-01）：它只记"什么时候卡住过/刚搞定过"，
+// 唯一的读者是渲染层里的 `describeFlavor`（"可以松一口气"那种味道）。
+// 而那个效果依赖提示词里出现情绪描述，正是本轮改掉的无效信息。
+// 写进去、落盘、传给客户端，却没有任何人读——这就是当年删 thought / actions 的同一类死数据。
 import { isVerificationTool, observeRound, claimsDone } from './character.js'
-import type { MemoryEntry, MemoryScope, MindState, Signal, SurfaceOp } from './types.js'
+import type { MemoryEntry, MindState, Signal, SurfaceOp } from './types.js'
 
 /** 写内心记录的工具名（与适配层 `tools.ts` 的 `INNER_NOTE_TOOL` 必须是同一个字符串）。 */
 const INNER_NOTE_TOOL = 'inner_note'
@@ -204,43 +205,27 @@ function toRecord(raw: unknown): Record<string, unknown> | null {
   }
 }
 
-/** 解析 `inner_note` 的参数（字符串或对象都认；`tension` 是唯一的数字键）。 */
-export function parseNote(raw: unknown): InnerNote | null {
+/**
+ * 解析 `inner_note` 的参数里**与人设有关的那部分**（字符串或对象都认）。
+ *
+ * 2026-11-29：思想层删掉之后，这个函数只剩两件事——
+ * 收一段人格文档（`persona`）、收一次内核调整（`kernel`）。
+ * 记忆那半边一直有它自己的 `parseRemember`，两边各挑各的键，谁都不用往对方那里塞类型。
+ *
+ * ## 为什么同时认 `selfPortrait`（2026-12-01）
+ *
+ * 参数名从 `selfPortrait` 改成了 `persona`，但**模型的历史习惯改不过来**——
+ * 它会读到老的工具描述、或者从对话历史里学到旧名字。只认新名字的话，
+ * 那次调用会**静默失效**（参数在，但没人读），这正是这个项目最怕的那一类 bug。
+ * 所以两个名字都认，以新的优先；不认识的名字由调用方如实报出来。
+ */
+export function parseNote(raw: unknown): PersonaNote | null {
   const o = toRecord(raw)
   if (o === null) return null
   const pick = (k: string): string | undefined => (typeof o[k] === 'string' ? (o[k] as string) : undefined)
-  const tension = typeof o['tension'] === 'number' ? o['tension'] : undefined
-  const note: InnerNote = {}
-  const intent = pick('intent')
-  const nextAction = pick('nextAction')
-  const blocker = pick('blocker')
-  const judgment = pick('workingJudgment')
-  const metaCheck = pick('metaCheck')
-  const curiosity = pick('curiosity')
-  const selfPortrait = pick('selfPortrait')
-  if (intent !== undefined) note.intent = intent
-  if (nextAction !== undefined) note.nextAction = nextAction
-  if (blocker !== undefined) note.blocker = blocker
-  if (judgment !== undefined) note.workingJudgment = judgment
-  if (metaCheck !== undefined) note.metaCheck = metaCheck
-  if (curiosity !== undefined) note.curiosity = curiosity
-  if (selfPortrait !== undefined) note.selfPortrait = selfPortrait
-  // 动作日志：对象形状（`{ what, why, verify, impact }`），缺项由 `makeAction` 拦掉
-  const actionRaw = toRecord(o['action'])
-  if (actionRaw !== null) {
-    const field = (k: string): string | undefined => (typeof actionRaw[k] === 'string' ? (actionRaw[k] as string) : undefined)
-    const what = field('what')
-    const why = field('why')
-    const verify = field('verify')
-    const impact = field('impact')
-    note.action = {
-      ...(what !== undefined ? { what } : {}),
-      ...(why !== undefined ? { why } : {}),
-      ...(verify !== undefined ? { verify } : {}),
-      ...(impact !== undefined ? { impact } : {}),
-    }
-  }
-  if (tension !== undefined) note.tension = tension
+  const note: PersonaNote = {}
+  const doc = pick('persona') ?? pick('selfPortrait')
+  if (doc !== undefined) note.persona = doc
   // 内核：对象形状（`{ name, values, why }`）。`boundaries` 不在这里认——
   // 那是安全底线，只有用户能改（`applyKernelNote` 也压根不读它）。
   const kernelRaw = toRecord(o['kernel'])
@@ -290,23 +275,29 @@ export function parseRemember(raw: unknown): { kind: MemoryEntry['kind']; text: 
  * 两条写入路径（它自己写的、从用户原话里摘的）共用这一处判定——
  * 否则同一个"偏好"从哪条路进来会落到不同范围，跨会话读起来就乱了。
  */
+/**
+ * 这一条记忆的家：写到哪个会话里，以及那个会话在哪个工作区。
+ *
+ * 2026-11-26 改型后没有"层"了，所以这里不再有"该去哪一层"的判断——
+ * 条目就写在**调用方告诉我们的那个会话**里。`ws` 是会话属性的冗余副本。
+ *
+ * 关于"偏好"那条分支：早先它被塞成 `ws: ''`（显式的、跨项目的全局记忆）。
+ * 那种东西现在不存在了——一条偏好也是在某一段对话里说出来的，就归那一段。
+ * 工作区为空（`''`）时它自动就是"独立会话的记忆"，不需要再造一个全局档。
+ */
 function locationOf(
   kind: MemoryEntry['kind'],
   workspace: string,
   sessionId?: string,
-): { ws: string | null; sessionId?: string; scope: MemoryScope } {
-  // ⚠️ 归属层在这里定下来（v2.0 起不再让下游靠 `ws` 的四态反推）。
-  //
-  // 2026-11-24：**短期层整个删掉了**（用户裁定"彻底删吧，不记录多余的短期记忆了"）。
-  // 所以"带工作区"的条目现在**直接进跨会话库**，标出处（`ws`）不串味。
-  // `sessionId` 一起带上：收尾拼日记时要能认出"哪一条是这一段写的"。
-  if (kind === 'preference') return { ws: '', scope: 'global', ...(sessionId === undefined ? {} : { sessionId }) }
-  if (workspace !== '') {
-    return { ws: workspace, scope: 'global', ...(sessionId === undefined ? {} : { sessionId }) }
-  }
-  return sessionId !== undefined && sessionId !== ''
-    ? { ws: null, sessionId, scope: 'session' }
-    : { ws: null, scope: 'session' }
+): { ws: string | null; sessionId: string } {
+  // 会话 id 是家，没有它这条记忆无处安放（调用方应该总要给；
+  // 真的给不出时落空串，`normalizeMemory` 会把它收进 legacy 会话）。
+  const me = sessionId ?? ''
+  // 偏好与其余一概同规矩：在哪儿说的，就归哪儿。
+  // `kind` 保留在签名里是为了让调用处不用改，将来若要按种类分档也有个入口。
+  void kind
+  if (workspace !== '') return { ws: workspace, sessionId: me }
+  return { ws: null, sessionId: me }
 }
 
 // ─────────────────────────────────────────────────────────
@@ -321,18 +312,16 @@ function locationOf(
 function withSignals(state: MindState, signals: Signal[], now: number, t: MindTunables): MindState {
   if (signals.length === 0) return state
   const { affect, pulses } = evolveAffect(state.affect, signals, now, t)
-  const thought = tickTension(state.thought, now, t)
   const next: MindState = {
     ...state,
     affect,
-    thought,
     pulses: [...state.pulses, ...pulses].slice(-t.pulseKeep),
     folded: state.folded + 1,
     updatedAt: now,
   }
-  // 情绪刚涨起来也记一条情境：这是"可以说一句"的另一个入口。
-  // 放在这里而不是渲染时算，是因为它要**跨轮比较**（"刚涨起来"≠"一直是高的"）。
-  return detectSpike(next, now)
+  // 情绪刚涨起来这条情境不再记了（2026-12-01，express 层已删）：
+  // 它唯一的用途是让渲染层说一句"这会儿「挫败」正顶着"，而那句话已经不进提示词。
+  return next
 }
 
 /** 只让时间过去（回合结束时用一次）。 */
@@ -340,7 +329,6 @@ function tickOnly(state: MindState, now: number, t: MindTunables): MindState {
   return {
     ...state,
     affect: tickAffect(state.affect, now, t),
-    thought: tickTension(state.thought, now, t),
     folded: state.folded + 1,
     updatedAt: now,
   }
@@ -383,9 +371,9 @@ function onUserMessage(state: MindState, event: SessionEventLike, t: MindTunable
     persona,
     progress: { ...state.progress, notesThisTurn: 0, toolCallsThisTurn: 0, pushbackThisTurn: has('user_pushback') },
   }
-  // 派了个硬活：记一条，好让这一轮能自然应一句"这个有点难度"。
-  const asked = isHardAsk(text, t) ? pushEpisode(next, 'hard', event.time) : next
-  return withSignals(asked, signals, event.time, t)
+  // 「派了个硬活」这条情境也不记了（2026-12-01，express 层已删）——
+  // 它原本让渲染层说一句"这个有点难度，我想想"，那句话已经不进了。
+  return withSignals(next, signals, event.time, t)
 }
 
 function onToolCall(state: MindState, event: SessionEventLike, opts: FoldOptions): MindState {
@@ -413,25 +401,28 @@ function onToolCall(state: MindState, event: SessionEventLike, opts: FoldOptions
   const note = parseNote(o['arguments'])
   if (!note) return { ...state, progress, folded: state.folded + 1, updatedAt: event.time }
 
-  const thought = applyNote(state.thought, note, event.time, t)
-  // 动作日志：四要素齐全才记（缺项由 `makeAction` 返回 null 拦掉）。
-  // **不可变**：只追加，不改旧条目——"当时做了什么"和"现在认为什么"必须分开。
-  const record = note.action === undefined ? null : makeAction(note.action, event.time, state.session)
-  const actions =
-    record === null ? state.actions : pushAction(state.actions, record, t.actionLogMax)
-  // 内核：**它自己显式调**（`inner_note.kernel`），不再从自评里沉淀。
-  // 旧做法（`observeSelfStatement` → `traits` → `settleKernel`）拿"它说过的判断"
-  // 当证据，沉淀出来的是任务判断而不是性格——用户裁定过那是根本性错误。
-  const persona =
-    note.kernel === undefined
-      ? state.persona
-      : applyKernelNote(state.persona, note.kernel, event.time, t)
+  // 人格文档与内核调整：**写在这里**。
+  // 思想层删掉之后 `inner_note` 只剩两件事——重写人格、调内核，两件都是人设的。
+  //
+  // 2026-12-02：这里原来有一道闸门（用户定的人格不许模型改），已经删掉。
+  // 用户的原话是「人格用户初始化，然后后续大模型自己调整」——
+  // 冻住人格不叫保护，那它就只是一份配置文件。
+  //
+  // 但**改人格是大事，要留痕**：它什么时候把自己改成了什么样，
+  // 这条日志是将来唯一能回看的线索（面板只显示"最近一版"）。
+  if (note.persona !== undefined && normalizeDocText(note.persona) !== '') {
+    const was = documentSourceOf(state.persona)
+    const beforeChars = state.persona.document?.text.length ?? 0
+    const afterChars = normalizeDocText(note.persona).length
+    const from =
+      was === 'user' ? '原来那份是用户定的' : was === 'generated' ? '原来那份是生成的' : was === 'self' ? '原来那份是它自己写的' : '原来还没写过'
+    opts.note?.(`[人格] 它重写了自己的人格（${from}，${beforeChars} 字 → ${afterChars} 字）`)
+  }
+  const persona = applyNote(state.persona, note, event.time, t)
 
   return {
     ...state,
-    thought,
     persona,
-    actions,
     progress: { ...progress, notesThisTurn: progress.notesThisTurn + 1 },
     folded: state.folded + 1,
     updatedAt: event.time,
@@ -468,20 +459,10 @@ function onToolResult(state: MindState, event: SessionEventLike, t: MindTunables
         lastToolError: null,
       }
 
-  const thought =
-    !failed && state.progress.consecutiveErrors > 0
-      ? relieve(state.thought, t.tensionRelief, event.time)
-      : state.thought
-
-  // 卡住 / 从卡住里出来：**只在跨过阈值的那一刻**记，不是"现在有几个失败"。
-  // 后者会让卡着的每一轮都记一条，注入里就一直在说"这条走不通"。
-  let next: MindState = { ...state, progress, thought }
-  const errorsBefore = state.progress.consecutiveErrors
-  const stuck = detectStuck(failed, errorsBefore)
-  if (stuck !== null) next = pushEpisode(next, stuck, event.time)
-  const recovered = detectRecovered(failed, errorsBefore)
-  if (recovered !== null) next = pushEpisode(next, recovered, event.time)
-
+  // 「卡住 / 从卡住里出来」这两条情境也不记了（2026-12-01，express 层已删）。
+  // 它们是"可以让它说一句'这条走不通'"的触发点，而那句话已经不进提示词。
+  // 实时判断"现在是不是卡着"用 `progress.consecutiveErrors` 就够，不依赖这份历史。
+  const next: MindState = { ...state, progress }
   return withSignals(next, signals, event.time, t)
 }
 
@@ -595,9 +576,6 @@ function onTurnEnd(state: MindState, event: SessionEventLike, t: MindTunables): 
     signals.push({ kind: 'idle', weight: 0.25, because: '这一回合没有新东西', at: event.time })
   }
 
-  let thought = state.thought
-  if (reason === 'completed') thought = relieve(thought, t.tensionRelief * 0.5, event.time)
-
   let persona = noteInteraction(state.persona, { turn: true }, event.time, t)
 
   // v1.2 自更新闭环最慢的一环：性情基线跟着心境漂（半衰期按天算）。
@@ -618,20 +596,23 @@ function onTurnEnd(state: MindState, event: SessionEventLike, t: MindTunables): 
   const next: MindState = {
     ...state,
     affect,
-    thought,
     persona,
     progress,
   }
   // 性格：**回合收尾时算一次**，证据全部来自这一轮的实际行为（工具名、验证动作、被否）。
   // 算完就把本回合的临时统计清空——它们只服务这一次结算，不该留在档案里。
-  const stuck = state.express.episodes.some((e) => e.kind === 'stuck' && event.time - e.at < 30 * 60 * 1000)
-  const recovered = state.express.episodes.some((e) => e.kind === 'recovered' && event.time - e.at < 30 * 60 * 1000)
+  //
+  // 2026-12-01：`hadError` / `recovered` 原来读 `express.episodes`（表达层已整层删除）。
+  // 改成直接读 `progress`：它本来就记着"现在连着错了几次"和"最后一次错在哪个工具"，
+  // 判"这一轮出过错"用 `consecutiveErrors > 0` 就够，不需要一份额外的事件历史。
+  const hadError = state.progress.consecutiveErrors > 0
+  const recovered = !hadError && state.progress.lastToolError !== null
   next.character = observeRound(next.character, {
     verified: state.progress.verifiedThisTurn,
     claimedDone: state.progress.claimedDoneThisTurn,
     toolNames: state.progress.toolNamesThisTurn,
     newTools: state.progress.newToolsThisTurn,
-    hadError: stuck,
+    hadError,
     recovered,
     pushback: state.progress.pushbackThisTurn,
     // 主动开口的证据在 `proactive` 那条线上（它在回合之间判定），这里拿不到；
@@ -743,10 +724,10 @@ function recallQuery(argsText: unknown): string {
   return typeof query === 'string' ? query.trim() : ''
 }
 
-/** 从 `recall_memory` 的参数里取检索范围（认不出就当默认的 `this`）。 */
+/** 从 `recall_memory` 的参数里取检索范围（认不出就当默认的 `session`）。 */
 function recallScopeFromArgs(argsText: unknown): RecallScope {
   const scope = toolArgs(argsText)['scope']
-  return scope === 'global' || scope === 'all' ? scope : 'this'
+  return scope === 'workspace' || scope === 'all' ? scope : 'session'
 }
 
 /**
@@ -836,8 +817,8 @@ function withMemory(state: MindState, event: SessionEventLike, opts: FoldOptions
           opts.note?.(`[记忆] 它想记的一条没入库：像${sensitive}`)
           return { ...state, progress: settled, updatedAt: event.time }
         }
-        const loc = locationOf(remember.kind, state.workspace, opts.sessionId)
-        const memory = rememberAuto(
+        const loc = locationOf(remember.kind, state.workspace, state.session !== '' ? state.session : opts.sessionId)
+        const memory = writeMemory(
           state.memory,
           {
             kind: remember.kind,
@@ -880,6 +861,11 @@ function withMemory(state: MindState, event: SessionEventLike, opts: FoldOptions
         t,
         state.workspace,
         recallScopeFromArgs(data['arguments']),
+        // 折叠这条路上看不到别的会话（要读盘），所以 `all` 只能是空。
+        [],
+        // 当前会话 id：**必须传**。不传的话默认范围 `session` 会一条都筛不出来，
+        // 于是"它查了自己的记忆却什么也没想起"——而且是静默的。
+        state.session !== '' ? state.session : opts.sessionId,
       )
       if (hits.length === 0) return state
       const memory = reinforce(state.memory, hits.map((hit) => hit.entry.id), event.time)
@@ -974,22 +960,29 @@ export function finalize(state: MindState, now: number, opts: FoldOptions, seq?:
   // 只认它就会把"这一段写的"全判成外人。
   const digested = new Set(memory.digested ?? [])
   const mine = new Set([state.session, opts.sessionId ?? ''].filter((id) => id !== ''))
-  const material = memory.global.filter(
-    (entry) => typeof entry.sessionId === 'string' && mine.has(entry.sessionId) && !digested.has(entry.id),
+  const material = memory.entries.filter(
+    (entry) => mine.has(entry.sessionId) && !digested.has(entry.id),
   )
   if (material.length === 0) {
     // 如实说一声：适配层据此在本会话的 summary.md 里写"这一段没有值得留下的"
     opts.note?.('[记忆] 这一段没有值得留下的，会话日记没有新增')
   } else {
     const lastSeq = seq ?? material.reduce((max, e) => Math.max(max, e.seq ?? 0), 0)
-    const where =
-      opts.sessionId !== undefined && opts.sessionId !== ''
-        ? { ws: null as string | null, sessionId: opts.sessionId, scope: 'session' as const }
-        : { ws: null as string | null, scope: 'session' as const }
+    // 兜底拼出来的那几条也写回**同一个会话**（这一段没有会话 id 时落 legacy 会话）。
+    const where = {
+      ws: null as string | null,
+      // 与 `mine` 同一口径：状态里的会话 id 优先，拿不到才退回调用方给的。
+      sessionId:
+        state.session !== ''
+          ? state.session
+          : opts.sessionId !== undefined && opts.sessionId !== ''
+            ? opts.sessionId
+            : LEGACY_SESSION,
+    }
     for (const item of composeDigest(material)) {
       // 来源如实标 `digest`（v2.2）：这段是**规则拼的**，不是它说的。
       // 早先标成 `self`，面板与日记都把机器拼的句子当成它的口吻——信任就是从这里开始掉的。
-      memory = appendSession(
+      memory = writeMemory(
         memory,
         { ...item, at: now, ...where, origin: 'digest', because: '收尾时按规则拼的', seq: lastSeq },
         t,

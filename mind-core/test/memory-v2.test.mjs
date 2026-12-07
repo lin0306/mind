@@ -1,21 +1,20 @@
 /**
- * 记忆 v2.0 的机制测试（DESIGN §22 / REQUIREMENTS §9）。
+ * 记忆的机制测试（触发点 + 检索范围）。
  *
- * 这一版把"记忆"拆成三种，**更新语义各不相同**，所以分开测：
+ * 2026-11-26 改型之后，"三层各有不同更新语义"这一整块没有了：
+ * 记忆只有一张平表，一条记忆属于一个会话。所以这个文件只测两件还活着的事：
  *
- *   1. 短期 `short`：**全量**——重新算、整份覆盖；
- *   2. 会话 `session`：**增量追加**——只 push，旧条目一个字都不许改；
- *   3. 全局 `global`：**全量整理成一份**——也是整份覆盖。
+ *   1. 三个"该总结了"的触发点（按步到点 / 上下文压缩 / 会话结束兜底）；
+ *   2. `recall` 的三个**范围**（这一段 / 本项目的所有会话 / 调用方给的那些）。
  *
- * 外加三个"该总结了"的触发点（按步到点 / 上下文压缩 / 会话结束）与 `recall` 的三个 scope。
- * 数值好看不在契约里，这里测的是"哪一层被谁改了"。
+ * 数值好看不在契约里；这里测的是"什么时候被叫醒"和"看得见哪些"。
  */
 import test from 'node:test'
 import assert from 'node:assert/strict'
 
 import {
   DEFAULT_TUNABLES as T,
-  appendSession,
+  remember,
   applyEvent,
   consumeSummary,
   emptyMemory,
@@ -23,9 +22,8 @@ import {
   finalize,
   makeEntry,
   normalizeState,
-  organizeGlobal,
   recall,
-  rememberLong,
+  LEGACY_SESSION,
   toPersist,
   withDefaults,
 } from '../lib/index.js'
@@ -40,55 +38,6 @@ const stepEnd = (seq, time) => ({ type: 'step/end', seq, time, data: {} })
 const turnStart = (turn, seq, time) => ({ type: 'turn/start', seq, time, data: { turn } })
 const turnEnd = (turn, seq, time) => ({ type: 'turn/end', seq, time, data: { turn, reason: 'completed' } })
 const said = (text, seq, time) => ({ type: 'user/message', seq, time, data: { text } })
-
-// ── 三种记忆的更新语义 ──────────────────────────────────
-
-test('会话记忆是增量追加：新的一段进去，旧条目一个字都不改', () => {
-  let memory = emptyMemory(0)
-  memory = appendSession(memory, { kind: 'fact', text: '这一段在改记忆三层', importance: 0.5, at: 10 }, T)
-  const first = { ...memory.session[0] }
-  assert.equal(memory.session.length, 1)
-
-  memory = appendSession(memory, { kind: 'agreement', text: '定下了：日记只增不改', importance: 0.8, at: 20 }, T)
-  assert.equal(memory.session.length, 2, '只 push，不合并、不重排')
-  assert.deepEqual(memory.session[0], first, '旧条目必须一字不改（这是"只增不改"的字面意思）')
-
-  // 再来一条差不多的话：当作重复**直接原样返回**，连 hits 都不加固——
-  // 加固也是一种改写，而日记不允许被改写。
-  const again = appendSession(memory, { kind: 'agreement', text: '定下了，日记只增不改', importance: 0.8, at: 30 }, T)
-  assert.equal(again, memory, '近重复连新对象都不该产生')
-  assert.deepEqual(again.session[0], first)
-})
-
-// 2026-11-25：「短期是全量层：整份重算」这条测试删掉了——
-// 短期层（及其 `rewriteShort` 全量语义）已经整个删除。记忆现在只有两层：
-// 日记（只增不改，见下面「写库不会碰会话日记」）与跨会话库（全量整理见下一条）。
-
-test('全局是全量层：organizeGlobal 是"整理成一份"，不是往里塞', () => {
-  let memory = emptyMemory(0)
-  memory = organizeGlobal(
-    memory,
-    [{ kind: 'fact', text: '旧的一条：构建脚本在 scripts 目录', at: 10 }],
-    10,
-    T,
-  )
-  assert.equal(memory.global.length, 1)
-
-  memory = organizeGlobal(memory, [{ kind: 'preference', text: '回复先给结论', importance: 0.7, at: 20 }], 20, T)
-  assert.equal(memory.global.length, 1, '整份覆盖：上一轮整理出来的那份不留着')
-  assert.equal(memory.global[0].text, '回复先给结论')
-})
-
-test('写库不会碰会话日记（日记里的东西不算"记过了"）', () => {
-  let memory = emptyMemory(0)
-  memory = appendSession(memory, { kind: 'fact', text: '构建脚本在 scripts/build.mjs', importance: 0.5, at: 10 }, T)
-  const diary = { ...memory.session[0] }
-
-  memory = rememberLong(memory, { kind: 'fact', text: '构建脚本放在 scripts/build.mjs 里', at: 20 }, T)
-  assert.equal(memory.global.length, 1, '库照常收下')
-  assert.equal(memory.session.length, 1)
-  assert.deepEqual(memory.session[0], diary, '日记不许被库那边的写入改写或加固')
-})
 
 // ── 触发点①：按步到点 ──────────────────────────────────
 
@@ -185,43 +134,52 @@ test('触发点③：会话结束按规则兜底拼一段日记，只用这一�
   const notes = []
   const done = finalize(state, 200, { tunables: T, sessionId: 's-1', note: (m) => notes.push(m) }, 2)
 
-  assert.equal(done.memory.session.length >= 1, true, '有材料就该写出日记')
-  const text = done.memory.session.map((e) => e.text).join('\n')
+  assert.equal(done.memory.entries.length >= 1, true, '有材料就该写出日记')
+  const text = done.memory.entries.map((e) => e.text).join('\n')
   assert.match(text, /定下了什么/, '约定归到"定下了什么"那一桶')
   // v2.2：`[seq N]` 是机器坐标，**不进正文**——出处保留在条目的 seq 字段上
   assert.doesNotMatch(text, /\[seq/, '正文里不许出现机器坐标（那读起来像调试输出，不像日记）')
+  // 2026-11-26：`scope` 删掉了。原来断言的是"写进去的是会话层"，现在同一件事
+  // 只能也只需要由 `sessionId` 说清——家的位置就是会话 id，没有第二个字段。
   assert.ok(
-    done.memory.session.every((e) => e.scope === 'session' && e.sessionId === 's-1'),
-    '写进去的是本会话日记',
+    done.memory.entries.every((e) => e.sessionId === 's-1'),
+    '写进去的是本会话的日记',
   )
-  // v2.2：来源如实——这是规则拼的，不是它自己说的（早先标成 self，用户一眼就看出不对）
+  // v2.2：来源如实——规则拼的那几条要标 digest，不是它自己说的。
+  // 2026-11-26：这里收窄到 `digest` 那几条。早先断言的是**全部**条目都是 digest，
+  // 那时候"它自己写的"还不会直接进这张表（要先过手边那一层）；分层删掉之后
+  // 它自己写的那条当场就在表里了，`origin === 'self'`，再要求它也是 digest 就是断言错了对象。
+  const digests = done.memory.entries.filter((e) => e.origin === 'digest')
+  assert.ok(digests.length >= 1, '兜底要拼出至少一条')
   assert.ok(
-    done.memory.session.every((e) => e.origin === 'digest' && e.because !== ''),
+    digests.every((e) => e.because !== ''),
     '兜底拼的日记来源必须是 digest，并带上人话的来由',
   )
   assert.ok(
-    done.memory.session.every((e) => typeof e.seq === 'number'),
+    done.memory.entries.every((e) => typeof e.seq === 'number'),
     '出处仍然保留在结构化字段上（随时能回到日志）',
   )
   assert.equal(done.progress.summaryDue, true, '这个点也要置"该总结了"')
   assert.equal(done.progress.summaryReason, 'final')
   assert.equal(done.memory.pending, undefined, 'v2.3 起没有 pending 这一档了（用户的原话不入库）')
   assert.ok(
-    done.memory.digested.length >= done.memory.session.length,
+    // `digested` 记的是**被吃掉的材料的 id**（它自己写的那条），
+    // 不是表里的条数：兜底拼出来的新日记自己没有 id 可言，不该混进"消化过什么"的名单。
+    done.memory.digested.length >= 1,
     '拼过的材料 id 要记进 digested（下一次兜底不许拿它再拼一遍）',
   )
 
   // 再说一件事：旧日记一个字都不改，而且只有"新长出来的材料"才配写新日记
-  const before = { ...done.memory.session[0] }
-  const sessionCount = done.memory.session.length
+  const before = { ...done.memory.entries[0] }
+  const sessionCount = done.memory.entries.length
   let more = fold(done, note({ remember: '提交前一定要跑全量测试', rememberKind: 'agreement' }, 3, 300))
   const twice = finalize(more, 400, { tunables: T, sessionId: 's-1' }, 4)
-  assert.ok(twice.memory.session.length > sessionCount, '新长出来的材料才配写新日记')
-  assert.deepEqual(twice.memory.session[0], before, '补总结也得只增不改')
+  assert.ok(twice.memory.entries.length > sessionCount, '新长出来的材料才配写新日记')
+  assert.deepEqual(twice.memory.entries[0], before, '补总结也得只增不改')
 
   // 没有材料就什么都不写，只如实说一声（适配层据此写 summary.md）
   const empty = finalize(fresh(), 500, { tunables: T, sessionId: 's-1', note: (m) => notes.push(m) }, 5)
-  assert.equal(empty.memory.session.length, 0, '一条材料都没有 → 不写空话')
+  assert.equal(empty.memory.entries.length, 0, '一条材料都没有 → 不写空话')
   assert.equal(empty.progress.summaryReason, 'final')
   assert.ok(notes.some((m) => m.includes('没有值得留下的')), '要如实说"这一段没有值得留下的"')
 })
@@ -237,87 +195,9 @@ test('规则兜底复用时，来路不被改写成 final', () => {
   assert.equal(done.progress.summaryDue, true)
 })
 
-// ── recall 的三个 scope ─────────────────────────────────
-
-/** 一个库：本会话日记一条、全局库里两条（一条属于本工作区、一条属于别的工作区）。 */
-function stocked() {
-  let memory = emptyMemory(0)
-  memory = appendSession(
-    memory,
-    // `ws: null` = "当时不知道在哪个工作区"，这正是会话日记那一档（DESIGN §22.8）
-    { kind: 'fact', text: '这次会话里定的：密码策略每周换一次', importance: 0.6, at: 1, ws: null, sessionId: 's-1', seq: 3 },
-    T,
-  )
-  memory = organizeGlobal(
-    memory,
-    [
-      { kind: 'fact', text: '构建脚本放在 scripts/build.mjs', importance: 0.6, at: 1, ws: HERE },
-      { kind: 'fact', text: '隔壁项目用 vite 打包前端', importance: 0.6, at: 1, ws: OTHER },
-    ],
-    1,
-    T,
-  )
-  return memory
-}
-
-test('recall scope=this（默认）：本会话日记 + 全局库，别的工作区只降权不消失', () => {
-  const memory = stocked()
-
-  const diary = recall(memory, '密码策略每周换一次', 1000, T, HERE)
-  assert.equal(diary.length, 1)
-  assert.equal(diary[0].layer, 'session', '命中要能说出"来自哪一层"')
-  assert.equal(diary[0].entry.sessionId, 's-1', '来自哪个会话也要带出来')
-
-  const here = recall(memory, '构建脚本放在哪里', 1000, T, HERE)
-  assert.equal(here.length, 1)
-  assert.equal(here[0].layer, 'global')
-  assert.ok(!here[0].foreign, '本工作区的不算外来')
-
-  const other = recall(memory, '隔壁项目用 vite 打包', 1000, T, HERE)
-  assert.equal(other.length, 1, '别的工作区的也查得到（不静默丢掉）')
-  assert.equal(other[0].foreign, true, '但要标出来源、并且降权')
-
-  // 不知道自己在哪个工作区时（空串），不做归属降权——宁可当全局，也不误伤
-  const nowhere = recall(memory, '隔壁项目用 vite 打包', 1000, T, '')
-  assert.ok(!nowhere[0].foreign)
-})
-
-test('recall scope=global：只在全局库里找，本会话日记不参与', () => {
-  const memory = stocked()
-
-  assert.equal(recall(memory, '密码策略每周换一次', 1000, T, HERE, 'global').length, 0, '日记不是全局库的东西')
-  assert.equal(recall(memory, '构建脚本放在哪里', 1000, T, HERE, 'global').length, 1)
-})
-
-test('recall scope=all：别的会话的日记要主动传进来才看得到，并标成外来', () => {
-  const memory = stocked()
-  const elsewhere = makeEntry({
-    kind: 'fact',
-    text: '另一个会话里定的：周三之前不动线上库',
-    importance: 0.6,
-    at: 1,
-    maxChars: 160,
-    ws: null,
-    sessionId: 's-2',
-    scope: 'session',
-  })
-
-  assert.equal(
-    recall(memory, '周三之前不动线上库', 1000, T, HERE, 'this', [elsewhere]).length,
-    0,
-    '默认 scope=this 不串味：别的会话的日记不该自己冒出来',
-  )
-
-  const all = recall(memory, '周三之前不动线上库', 1000, T, HERE, 'all', [elsewhere])
-  assert.equal(all.length, 1)
-  assert.equal(all[0].layer, 'session')
-  assert.equal(all[0].entry.sessionId, 's-2')
-  assert.equal(all[0].foreign, true, '跨会话命中必须标出来源')
-})
-
 // ── 规范化对老档案的回落 ────────────────────────────────
 
-test('normalizeState：老档案（只有 long）回落到两层，缺的字段不编', () => {
+test('normalizeState：老档案（只有 long / short）都收进一张表，缺的字段不编', () => {
   const old = normalizeState(
     {
       memory: {
@@ -335,23 +215,30 @@ test('normalizeState：老档案（只有 long）回落到两层，缺的字段�
     9,
   )
 
-  // 2026-11-25 改：老档案里的短期条目**必须搬进跨会话库**，不许在这里被静默丢掉。
-  // 用户攒了半年的东西不该因为我删了一层就没了——所以它排在老 long 后面（顺序 = 搬过来的顺序）。
+  // 2026-11-26：老档案里的东西**必须一条不丢**，全收进 `entries`。
+  // 顺序是"新的在前"（`entries` 位最优先，`long` 其次，`short` 最后）——旧格式里
+  // `short` 是手边最近的东西，搬到同一张表上它也该排在前面。
   assert.deepEqual(
-    old.memory.global.map((e) => e.text),
-    ['老条目一', '老条目二', '短期里的一条'],
-    '老 long 顶进 global，老短期条目也随之搬进来（不许丢）',
+    old.memory.entries.map((e) => e.text),
+    ['短期里的一条', '老条目一', '老条目二'],
+    '三种老形状全部收进一张表，一条都不许丢',
   )
-  assert.deepEqual(old.memory.session, [], '老档案没有会话日记')
-  assert.equal(old.memory.global[0].seq, 12, 'seq 要接住（回放日志要用）')
-  assert.equal(old.memory.global[0].scope, 'global', '缺省的老条目不替它编归属')
-  assert.equal(old.memory.global[1].scope, 'global', 'ws:"" 也是全局')
-  // 老短期那一条搬过来之后也是普通库条目（`memory.short` 这个字段已经不存在了）
-  assert.equal(old.memory.global[2].scope, 'global', '搬进库的老短期条目按全局算')
+  // 老条目本身没写会话 id，所以它们都归到 `legacy` 会话——这是"早先的"，不是编造。
+  assert.ok(
+    old.memory.entries.every((e) => e.sessionId === LEGACY_SESSION),
+    '没有会话 id 的老条目一律归到「早先的」',
+  )
+  // `short` 那一条老形状本来没有 seq 字段：规范化不替它编一个（缺省就缺省）。
+  assert.equal(old.memory.entries[0].seq, undefined, '老 short 条目不编 seq')
+  // `ws` 三档逐字保留：`''` = 当年那个会话显式不属于任何项目，缺省 = 当年还没有这个字段。
+  assert.equal(old.memory.entries[1].ws, undefined, '缺省的老条目不许凭空造一个 ws')
+  assert.equal(old.memory.entries[1].scope, undefined, '没有 scope 了')
+  assert.equal(old.memory.entries[2].ws, '', 'ws:"" 原样留着（它是一档语义，不是一个空值）')
+  assert.equal(old.memory.entries[2].scope, undefined, '没有 scope 了')
 
-  // 两层都给时以 global 为准（免得同一条读两遍）
-  const both = normalizeState({ memory: { long: [{ kind: 'fact', text: '旧的', at: 1 }], global: [{ kind: 'fact', text: '新的', at: 1 }] } }, T, 9)
-  assert.deepEqual(both.memory.global.map((e) => e.text), ['新的'])
+  // 两份都给时以 `entries` 为准（新形状最权威，免得同一条读两遍）
+  const both = normalizeState({ memory: { long: [{ kind: 'fact', text: '旧的', at: 1 }], entries: [{ kind: 'fact', text: '新的', at: 1 }] } }, T, 9)
+  assert.deepEqual(both.memory.entries.map((e) => e.text), ['新的'])
 
   // 进度里的步计数：老档案完全没有这几个字段
   const progress = normalizeState({ progress: { turn: 3 } }, T, 9).progress
@@ -363,6 +250,6 @@ test('normalizeState：老档案（只有 long）回落到两层，缺的字段�
   // 落盘：`digested` 是"这一段已经消化过哪些条目"（这一段对话进行到哪了），不进档案
   let live = fresh()
   live = fold(live, said('记住：这个项目用 pnpm', 1, 100))
-  assert.equal(live.memory.global.length, 0, 'v2.3：用户的原话不入库')
+  assert.equal(live.memory.entries.length, 0, 'v2.3：用户的原话不入库')
   assert.deepEqual(toPersist(live, emptyStats(), 0).memory.digested ?? [], [], '档案里不写 digested')
 })

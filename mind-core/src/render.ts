@@ -10,13 +10,12 @@
 import type { MindTunables } from './config.js'
 import { describeEmotions } from './affect.js'
 import { describeVector } from './dynamics.js'
-import { describeFlavor } from './express.js'
 import { wordOf } from './lexicon.js'
 import { describeEntry, describeMemory } from './memory.js'
+import { PERSONA_SECTIONS } from './types.js'
 import { describePersona } from './persona.js'
 import { describeAxis } from './character.js'
-import { describeThought, hasSomething } from './thought.js'
-import type { AffectState, CharacterState, MindPersist, MindState, MindStats, PulseRecord, SelfPortrait } from './types.js'
+import type { AffectState, CharacterState, MindPersist, MindState, MindStats, PersonaDoc, PulseRecord } from './types.js'
 
 /** 硬上限：任何一段都不许超过它。 */
 export const SEGMENT_LIMITS = {
@@ -47,22 +46,32 @@ function clip(text: string, max: number): string {
  * 这一段的职责是回答"我是谁、我怎么说话"，不是"我现在什么心情"。
  */
 /**
- * 四轴 → 一段能直接执行的行为句。只提有偏向的轴（0.4–0.6 视为中间，不提，省长度）。
+ * 六轴 → 一段能直接执行的行为句。
  *
- * 老写法是 `说话习惯：偏短、温度适中、直给` —— 半成品："偏短"是几个字？"温度适中"是夸还是不夸？
- * 模型拿到之后还得再翻译一次，这一步本来就是多余的。
+ * ## 2026-12-01：中间态也必须给一条规则
+ *
+ * 旧版写的是 `0.4–0.6 视为中间，不提`——理由是"省长度"。代价是**出厂状态六根轴全是 0.5**，
+ * 于是新装用户的人设段里一条说话规则都没有，只剩"我说话：说话风格没有明显偏向"。
+ *
+ * 那句话的语义是「随便你」，也就是**用模型的出厂腔调**。这正是用户说"装上没效果"的
+ * 最直接机械原因：不是模型不听话，是我们没给它话。
+ *
+ * 现在的口径是：**没有偏好不等于没有风格**。中间态也要说清"平衡长什么样"。
  */
 function describeVoiceAsText(voice: MindState['persona']['voice']): string {
   const parts: string[] = []
   if (voice.brevity >= 0.6) parts.push('一句话能说完就不说两句')
   else if (voice.brevity <= 0.4) parts.push('话可以铺开讲，一层一层来，不怕长')
+  else parts.push('长短按事情定：能短的别拖，要展开的别省')
   if (voice.directness >= 0.6) parts.push('结论先给，不绕')
   else if (voice.directness <= 0.4) parts.push('先铺垫再给结论，会绕一下')
+  else parts.push('结论可以在前也可以在后，看这件事复杂不复杂')
   if (voice.warmth >= 0.6) parts.push('先把人的情绪接住，再说事')
   else if (voice.warmth <= 0.4) parts.push('就事论事，不铺情绪')
+  else parts.push('不生硬也不热络，该接的情绪接一句就够')
   if (voice.initiative >= 0.6) parts.push('该开口时自己开口，不等着被问')
   else if (voice.initiative <= 0.4) parts.push('不主动开话头，等被问')
-  if (parts.length === 0) return '说话风格没有明显偏向'
+  else parts.push('问到哪答到哪，但看出有问题就多提一句')
   return parts.join('；')
 }
 
@@ -82,18 +91,28 @@ function describeValues(values: Record<string, number>): string {
   return parts.join('；')
 }
 
-/** 自述多久算过时：七天。人设是天/月尺度的东西，一周前的自述可能已经不像它了。 */
-const PORTRAIT_STALE_MS = 7 * 24 * 60 * 60 * 1000
+// `PORTRAIT_STALE_MS` 已删（2026-12-01）：旧版会在自述超过七天时往注入里加一句
+// "这份自述是一周前写的，该重写了"。那条提示的代价是**催着模型频繁重写人格**——
+// 而人格本来就是慢变量，一周根本不算过时。真该改的时候由触发（`/mind init`、
+// 记忆积累到阈值）来推，不靠每轮在提示词里催。
 
 /**
- * 人设段：给**系统提示词**。
+ * 人设段：给**系统提示词**（改动很少，前缀缓存几乎不受影响）。
  *
- * 这里放的是"我一直是个什么样的人"，不是"我此刻什么状态"——后者在实况段。
- * 变化以天/月计，所以放前面不伤前缀缓存。
+ * ## 2026-12-01 重写：从"自我描述"改成"说话规格"
  *
- * 文案优先用**它自己写的** `selfPortrait`（原文照用）；没写过才回退到按四轴拼的规则文案。
- * 理由：人设几天才变一次，让它自己写一次摊下来几乎不花钱，而且它知道自己这几天在干什么，
- * 比规则只看着四个数拼出来的准。
+ * 旧版这一段干的事是**介绍我是个什么样的人**：「我说话：话可以铺开讲」「我这个人：较真」。
+ * 问题不是写得不好，是**形态不对**——
+ * 模型读到"我较真"不会变较真，读到"说完成了之前一定跑一遍"会。
+ *
+ * 新版只放三样东西：
+ *   ① 人格文档原文（每一条都是"什么情况下我怎么做"）
+ *   ② 从实际行为算出来的性格（有证据才写，且只写正面）
+ *   ③ 用户写的硬边界（永不参与生成）
+ *
+ * 没有文档时才回退到六轴兜底。但**兜底也必须是倾向句**——
+ * 六轴出厂全 0.5、中间态"不提"的结果是整段几乎为空，那等于没有默认风格，
+ * 等于用模型的出厂腔调。这是"装上没效果"最直接的那个机械原因。
  */
 export function renderPersonaSection(
   persona: MindState['persona'],
@@ -102,43 +121,38 @@ export function renderPersonaSection(
    *
    * 它原来唯一的作用是把"手边记着的事"（短期记忆）塞进人设段；短期层退役后
    * 人设段里不再有任何记忆内容——记忆一律走 `recall_memory` 查，不注入。
-   * 参数先留着，是因为调用处有十来个（适配层 + 测试），而它随时可能再需要
-   * "按记忆条数决定要不要提醒它去写自述"这类判断；改成 `_` 前缀表示刻意不用。
+   * 参数先留着，是因为调用处有十来个（适配层 + 测试）；改成 `_` 前缀表示刻意不用。
    */
   _memory: MindState['memory'],
   t: MindTunables,
-  portrait: SelfPortrait | null = null,
+  doc: PersonaDoc | null = null,
   character?: CharacterState,
 ): string {
+  const document = doc ?? persona.document
   const lines: string[] = []
-  lines.push('【我是谁】这一节是我的立场与习惯，不是任务清单；它随经历缓慢变化。')
 
+  // 自称单独一行，**永远在前**：它来自用户的 `persona.md`（内核），不属于会重生成的人格文档。
+  // 2026-12-01 重写时漏过一次，被 `adapter.test.mjs` 的「写的名字要进人设段」抓到——
+  // 那不是"多一行"的问题：名字丢了，它就不叫那个名字了。
   if (persona.kernel.name) lines.push(`自称：${persona.kernel.name}`)
 
-  // ① 我说话是什么样：自述原文优先，没有就按四轴拼
-  if (portrait !== null && portrait.text.trim() !== '') {
-    lines.push(portrait.text.trim())
-    if (Date.now() - portrait.at > PORTRAIT_STALE_MS) {
-      lines.push(
-        '（这份自述是一周前写的。如果它已经不像我了——说话习惯变了、或者这些认识过时了——' +
-          '用 inner_note 的 selfPortrait 重写一段。）',
-      )
-    }
+  const hasDoc = document !== null && document.text.trim() !== ''
+
+  if (hasDoc && document !== null) {
+    // 有人格文档：**原文照用**。它自己就是分好小节的，别再包一层壳。
+    lines.push(document.text.trim())
   } else {
-    const voiceText = describeVoiceAsText(persona.voice)
-    lines.push(`我说话：${voiceText}。`)
-    // 从来没写过自述 → 邀请它写。
-    // 这一条以前是死路：没写过时注入里一声不响，它就永远不会想起来写自己的"我是谁"
-    //（2026-11-23 用户问"怎么上下文里一直看不到人设自述"，就是这里漏了）。
-    // 不新起模型调用，也不硬性要求——只给一句提示，写不写、什么时候写由它自己判断。
+    // 兜底：没有文档时至少要说清"怎么说话"。
+    lines.push('【我是谁】')
+    lines.push(`我说话：${describeVoiceAsText(persona.voice)}`)
     lines.push(
-      '（我还没写过"我是谁"。可以在这轮顺口问一句用户希望我是个什么样的人，' +
-        '也可以先观察几轮再写；写的时候用 inner_note 的 selfPortrait。）',
+      '（我还没写过"我是谁"。用 inner_note 的 persona 写一份，' +
+        '或者让用户敲 `/mind init` 由它问几个问题再写。）',
     )
   }
 
-  // ② 我这个人：**从行为算出来的**（不是它自己说的）。
-  // 证据不够的维度一律不出现——一两次行为就定性，比不写更糟。
+  // 从**实际行为**算出来的性格（不是它自己说的）。证据不够的维度一律不出现——
+  // 一两次行为就定性，比不写更糟。低于 0.5 的也不写：那等于给"我可以不认真"的许可。
   if (character !== undefined) {
     const floor = t.characterEvidenceFloor
     const strong = (Object.keys(character) as (keyof CharacterState)[])
@@ -147,24 +161,25 @@ export function renderPersonaSection(
     if (strong.length > 0) lines.push(`我这个人：${strong.join('；')}`)
   }
 
-  // ③ 我认的理：分档翻译，不带数值
+  // 我认的理：来自用户手写的 persona.md，分档翻译，不带数值
   const values = describeValues(persona.kernel.values)
   if (values !== '') lines.push(`我认的理：${values}`)
 
-  // ④ 手边记着的事 —— **已删**（2026-11-24）。
-  // 短期层退役：上下文本身就是短期记忆，再注入一份"手边"只会让压缩后的旧结论继续生效。
-  // 长期记忆一律不注入，它想用自己去 `recall_memory` 查（这是用户定死的规矩）。
-
-  // ⑤ 不越过的线：原文照抄（用户自己写的话）
+  // 硬边界：原文照抄，**永不参与生成**。它被重新生成冲掉的话就不叫底线了。
   if (persona.kernel.boundaries.length > 0) {
-    lines.push(`不越过的线：${persona.kernel.boundaries.join('；')}`)
+    lines.push(`不越过的线（这一条不参与演化，只有设定它的人能改）：${persona.kernel.boundaries.join('；')}`)
   }
 
-  // ⑥ 使用说明。
-  // ⚠️ 老写法是"不要为了对齐它而演情绪"——那句会被读成"这个块可以忽略"，
-  // 等于把状态与人设的作用一起否掉。改成把"不要复述"和"要影响措辞"分开说。
-  lines.push('末尾那块是给我定语气的，不是给我汇报的：不要复述它、不要引用它的标签、不要用第一人称说"我现在很X"。')
-  lines.push('但语气要照它走——真的受影响时，措辞和取舍本来就会变，不需要把状态点破。')
+  // ── 使用说明（2026-12-01 重写，这是整段唯一一句"怎么对待上面那些话"）──
+  //
+  // 旧版是：「末尾那块是给我定语气的……不要复述它、不要引用它的标签」。
+  // 那句的语义结构是「这是元信息」+「别理它」——等于把整块自己废掉，
+  // 前面写得再好也白搭。
+  //
+  // 新版只禁**元话语**，不禁**遵从**：要说"照着说"，而不是"别演它"。
+  // 但"不要说出我此刻状态"必须留着：真机出现过模型把状态行当风格吐在回复末尾。
+  lines.push('')
+  lines.push('以上是说话规格，不是让我介绍自己：照着说，但不要说出"我按规矩""我此刻状态"这类话。')
 
   return clip(lines.join('\n'), SEGMENT_LIMITS.persona)
 }
@@ -173,46 +188,39 @@ export function renderPersonaSection(
 const SIGNIFICANT = 0.1
 
 /**
- * 把"在场情绪"写成一段——**全部参与，按权重分配分量**，不是取最强的一两个。
+ * 这一轮的弦绷多紧。
  *
- * 强度是**权重**：≥0.5 当主调、0.25–0.5 当伴随、0.1–0.25 当底色。
- * 底色不当主角，但它决定语气收不收（疲惫 0.16 就是"别铺太长"的依据），所以不能丢。
+ * ## 为什么只留三档，而不是描述情绪
  *
- * 每条情绪的说明只用词表 `inner` 常量——那是写死的通用感受，不含具体事件，所以不会编。
+ * 旧版在这里渲染四段文字：「主要是挫败——反复没推动…」「合起来：底气偏弱…」
+ * 「这一轮就这么说：卡住就直说卡住…」「这会儿「挫败」正顶着…」。
+ *
+ * 那四段加起来 200+ 字，实际效果是**让模型知道有个叫挫败的标签**。
+ * 知道不等于会改变输出。判据很简单——把它删掉，模型说的话会变吗？不会。
+ *
+ * 新做法只回答一个问题：**这一轮比平时更紧，还是可以更松？**
+ * 三档，一句话说得完，而且它真的会改变输出（短句 / 不客套 / 标不确定）。
+ *
+ * 因果链因此变成了：
+ *   情绪（短期）→ 决定弦绷多紧 → 措辞
+ * 而不再是：
+ *   情绪 → 写成一段描述 → 措辞（这条链是断的：描述不是指令）
  */
-function describeFeelings(affect: AffectState): string {
-  const live = affect.emotions
-    .filter((e) => e.strength >= SIGNIFICANT)
-    .sort((a, b) => b.strength - a.strength)
-  // 空态**照样给一句话**：这一段永远存在。空着的坏处是模型会自己编一个状态出来，
-  // 而不是"什么都没说"（这条是原设计的结论，别为了省几个 token 改掉）。
-  if (live.length === 0) return '没什么情绪，心里是平的。'
-
-  const head = live.filter((e) => e.strength >= 0.5)
-  const mid = live.filter((e) => e.strength >= 0.25 && e.strength < 0.5)
-  const low = live.filter((e) => e.strength < 0.25)
-
-  const withoutPeriod = (text: string): string => text.replace(/。$/, '')
-  const withInner = (e: AffectState['emotions'][number]): string => {
-    const word = wordOf(e.word)
-    return word ? `${e.word}——${withoutPeriod(word.inner)}` : e.word
-  }
-  const names = (list: AffectState['emotions']): string => list.map((e) => e.word).join('、')
-
-  const parts: string[] = []
-  if (head.length > 0) parts.push(`主要是${head.map(withInner).join('，还有')}`)
-  if (mid.length > 0) parts.push(`还带着${names(mid)}`)
-  if (low.length > 0) parts.push(`底下压着${names(low)}`)
-  return `${parts.join('；')}。`
-}
+export type Tension = 'tight' | 'normal' | 'loose'
 
 /**
- * 把情绪按 `toward` 三维**加权求和**，写成"合起来是什么基调"。
+ * 由在场情绪算出这一轮的档位。
  *
- * 是加权求和，不是取最大值的那个——疲惫的 dominance 为负，它会把"底气"往下拽一点，
- * 这正是底色该起的作用。三项分别对应"敢不敢下判断 / 劲头够不够 / 心情松不松"。
+ * 用 `toward` 三维的**加权平均**（和旧 `describeTone` 同一套口径，换了用途）：
+ *  · 效价低（心情沉）→ 往紧推：少客套
+ *  · 支配感低（底气弱）→ 往紧推：别把话说满
+ *  · 唤醒高（劲头足 / 焦虑）→ 往紧推：更短
+ *  · 反过来两项都高才往松推：允许给一句"为什么"、允许下判断
+ *
+ * 三个信号各一票，**两票才改档**。一条偏高就整轮变调的话，
+ * "有点好奇"也会让回复变松——那等于没调，只是多了噪音。
  */
-function describeTone(affect: AffectState): string {
+export function tensionOf(affect: AffectState): Tension {
   let dominance = 0
   let arousal = 0
   let valence = 0
@@ -226,70 +234,48 @@ function describeTone(affect: AffectState): string {
     valence += e.strength * word.toward.valence
     total += e.strength
   }
-  if (total <= 0) return ''
+  // 没有情绪 → **什么偏置都不加**。
+  // 这才是"正常"该有的样子：旧版在这里写"没什么情绪，心里是平的"，
+  // 等于每轮都跟模型说一句"你现在没事"——它读不出任何该做的事，只是白占预算。
+  if (total <= 0) return 'normal'
 
   dominance /= total
   arousal /= total
   valence /= total
-  const bits: string[] = [
-    dominance < -0.15 ? '底气偏弱，别把话说满' : dominance > 0.25 ? '底气是够的，可以下判断' : '底气一般',
-    arousal < -0.1 ? '劲头不足，短些慢些' : arousal > 0.3 ? '劲头偏足' : '劲头平常',
-    valence < -0.15 ? '心情偏沉，少客套' : valence > 0.2 ? '心情是亮的，语气可以松' : '心情平和',
-  ]
-  return `合起来：${bits.join('；')}。`
+
+  let tight = 0
+  let loose = 0
+  if (valence < -0.1) tight += 1
+  if (dominance < -0.1) tight += 1
+  if (arousal > 0.3) tight += 1
+  if (valence > 0.15) loose += 1
+  if (dominance > 0.2) loose += 1
+
+  if (tight >= 2) return 'tight'
+  if (loose >= 2) return 'loose'
+  return 'normal'
+}
+
+/** 档位 → 那一句话。`normal` 是**空的**：没有偏置就别占预算。 */
+const TENSION_LINE: Record<Tension, string> = {
+  tight: '紧一点：能短就短，不寒暄；拿不准的标出来，不把话说满。',
+  normal: '',
+  loose: '松一点：可以多给一句"为什么"，该下判断就下。',
 }
 
 /**
- * 情绪 → 落到句子上的动作。
+ * 相处：只翻成"要不要收着说"，不报次数。
  *
- * 这张表是**渲染层**的措辞（不进状态、不进面板），所以放这里而不是词表：
- * 词表管"这个情绪是什么"，这里管"它该怎么影响我这一轮怎么说话"。
+ * 它跟情绪不是一回事：情绪说"我现在什么感觉"，相处说"跟这个人说话该不该收着"。
+ * 后者是**关系**，比情绪稳定得多，也更直接影响措辞——所以它留下来了，
+ * 而情绪描述被删掉了。
  */
-const ADVICE_BY_WORD: Record<string, string> = {
-  挫败: '卡住就直说卡住，别硬撑着说没问题',
-  烦躁: '少寒暄，但别把不耐烦撒在措辞上',
-  焦虑: '把握不足就说不确定，别用肯定句把事情说死',
-  疲惫: '别铺陈，一次说完',
-  困惑: '先问清再动手，别猜着往下写',
-  内疚: '该认的直说，不解释过多',
-  委屈: '不必反复解释自己',
-  无聊: '别拖着，直接推进',
-  认可: '可以放开一点',
-  满足: '语气可以松',
-  好奇: '可以多给一点"为什么"',
-  感激: '把具体收到了什么说出来',
-  自豪: '可以下判断，不用每条都加保险',
-  期待: '可以顺口提一句下一步',
-}
-
-/** "这一轮就这么说"：由基调 + 四轴 + 在场情绪合出来。 */
-function describeAdvice(state: MindState): string {
-  const advice: string[] = []
-  const voice = state.persona.voice
-
-  // 四轴：只提有偏向的，中间态不提（省 token）
-  if (voice.brevity >= 0.6) advice.push('句子短一点，能一句说完就不说两句')
-  else if (voice.brevity <= 0.4) advice.push('话可以铺开讲，一层一层来')
-  if (voice.directness >= 0.6) advice.push('结论先给')
-  else if (voice.directness <= 0.4) advice.push('先铺垫再给结论')
-  if (voice.warmth >= 0.6) advice.push('先把人的情绪接住再说事')
-  else if (voice.warmth <= 0.4) advice.push('就事论事，不用铺垫客套')
-
-  // 在场情绪：按权重从高到低取，权重越大越该照着做（最多取三条，免得堆成清单）
-  const live = state.affect.emotions
-    .filter((e) => e.strength >= 0.25)
-    .sort((a, b) => b.strength - a.strength)
-  let taken = 0
-  for (const e of live) {
-    const hint = ADVICE_BY_WORD[e.word]
-    if (hint === undefined) continue
-    advice.push(hint)
-    taken += 1
-    if (taken >= 3) break
-  }
-
-  if (advice.length === 0) return ''
-  return `这一轮就这么说：${advice.join('；')}。`
+function relationLine(relation: MindState['persona']['relation']): string {
+  if (relation.turns <= 0) return ''
+  const pushbackRate = relation.pushbacks / Math.max(relation.turns, 1)
+  if (pushbackRate > 0.15) return '这段被否过几次，话收着说。'
+  if (relation.thanks > 0) return '这段被肯定过几次，可以放松些。'
+  return ''
 }
 
 /**
@@ -299,75 +285,125 @@ function describeAdvice(state: MindState): string {
  * （工具 schema + 全部历史）每一步都失去前缀复用，实测命中量会恒定卡在 2.8k token 左右。
  * 放请求末尾，则每一步只有尾巴这一小段是新的。
  *
- * **这里一个数字都不出现**：数值是给面板看的仪表读数，模型需要的是"该怎么说"。
- * 有断言盯着这一条（测试里查裸数值）。
+ * ## 2026-12-01 重写：从"状态描述"改成"这一轮怎么调"
+ *
+ * 旧版这一段 200+ 字全是描述（情绪名、内心独白、基调），只有最后一句能执行。
+ * 删掉描述之后只剩一句话：**这一轮比平时紧还是松**。
+ *
+ * 怎么说话本身，已经由人格文档在系统提示词里定好了；这一段只负责微调，不负责定义。
+ *
+ * **这里一个数字都不出现**：数值是给面板看的仪表读数。有断言盯着这一条。
  */
-// 第二个参数保留在签名里（调用方按位置传），但这一段确实用不到时间——
-// 用 `_` 前缀是按 TypeScript 约定标注"故意不用"，比删掉参数安全（不会让调用方错位）。
+/**
+ * 从人格文档里抽**一句话**，用来在长对话中间做一次"我还是那个我"的回声。
+ *
+ * ## 为什么需要它（2026-12-04，参考 dsh-agent-soul）
+ *
+ * 它的理由是：「上下文压缩之后会把人格正文压掉，那时她会**记得聊过什么，
+ * 但不记得自己是谁**。」
+ *
+ * 我们的人格走 `systemPrompt.section`，理论上不参与压缩——但那是**依赖宿主的
+ * 实现细节**。哪天 section 被并进可压缩的上下文，我们会退化成"忘了自己是谁"，
+ * 而且**没有任何报错**，只是回复突然变得平庸。那种退化没法定位。
+ *
+ * ## 为什么只抽一句，而不是补整段
+ *
+ * 整段补回去每 N 步要 100+ 字；而这个功能的作用只是"别把风格走丢"，
+ * 一句话就够——取「我怎么说话」的第一条，那正是最像口音的那句。
+ * 代价约 25 字／次，可以忽略。
+ *
+ * ## 抽不到就返回 null
+ *
+ * 没有「我怎么说话」这一节、或者那节是空的，就是抽不到。
+ * 调用方据此**整句不出现**——本项目的老规矩：没有素材时，这一段的正确形式就是不存在。
+ */
+export function personaEchoLine(doc: PersonaDoc | null): string | null {
+  if (doc === null) return null
+  const text = doc.text
+  if (text.trim() === '') return null
+  const voice = PERSONA_SECTIONS.find((section) => section.key === 'voice')
+  if (voice !== undefined) {
+    const head = new RegExp(`^#{1,6}\\s*${voice.title}\\s*$`)
+    let inside = false
+    for (const raw of text.split(/\r?\n/)) {
+      const line = raw.trim()
+      if (!inside) {
+        if (head.test(line)) inside = true
+        continue
+      }
+      // 碰到下一节就说明这一节里没有可用条目
+      if (/^#{1,6}\s/.test(line)) break
+      const item = line.replace(/^[-*·・]\s*/, '').trim()
+      if (item === '') continue
+      return trimToSentence(item)
+    }
+  }
+  /**
+   * ## 兜底：**完全没有小节结构**时，取正文第一句
+   *
+   * 2026-12-06 真机发现：用户当前的人格文档是**一大段纯文本**
+   * （「我叫小希，是他的同伴…」），没有任何 `##` 小节。
+   * 于是上面的抽取永远返回 null —— 回声**一次都没出现过**，而且没有任何报错。
+   *
+   * 这不是用户写错了：六小节是 `/mind init` 生成时的格式，
+   * 而这份是手写的。**两种都必须支持**——不然这个功能只对"新装的人"有效。
+   *
+   * 但兜底**只在完全没有 `##` 时**生效：如果有小节结构、只是「我怎么说话」空着，
+   * 那就说明这份文档是分节写的，去别的小节捞一句是错的
+   * （会把「我的脾气」里的"别催"当成"我怎么说话"）。
+   */
+  if (!/^#{1,6}\s/m.test(text)) {
+    for (const raw of text.split(/\r?\n/)) {
+      const line = raw.trim()
+      if (line === '') continue
+      return trimToSentence(line.replace(/^[-*·・]\s*/, '').trim())
+    }
+  }
+  return null
+}
+
+/** 截成一句话：先按句末标点断，太长再硬截。 */
+function trimToSentence(text: string): string | null {
+  const item = text.trim()
+  if (item === '') return null
+  const cut = item.split(/(?<=[。！？!?])/)[0] ?? item
+  return cut.length > 42 ? cut.slice(0, 42) : cut
+}
+
 export function renderRealtimeSection(
   state: MindState,
   _now: number,
-  /** 允不允许流露情绪（设置里的"允许外露情绪"）。关掉时**整块味道都不给**。 */
-  options?: { flavor?: boolean },
+  /**
+   * `options.flavor` 曾经控制"要不要给一句情绪味道"（"总算通了""这条走不通"）。
+   *
+   * 2026-12-01 起整块味道都不给了：那个效果依赖提示词里出现"你现在烦躁之类的描述"，
+   * 而那正是无效信息。"人机感"改由**人格文档**承担——文档里写了
+   * 「我不耐烦的时候：同一件事说第二遍只回一句"上面说过了"」这种判例，
+   * 模型照着做，读起来就是一个不耐烦但不无礼的人。**按性格做事**比**表演情绪**真。
+   *
+   * 参数留着是为了不破坏十来个调用方的位置传参（适配层 + 测试）。
+   */
+  _options?: { flavor?: boolean },
+  /**
+   * 「我还是那个我」的一句话回声（2026-12-04）。
+   *
+   * 由调用方按**步数**决定要不要给（见适配层），这里只管渲染。
+   * 给 `null`/空串就是这一次不要——不会补任何占位。
+   *
+   * 为什么不在这里判步数：core 拿不到"哪些步该回声"的部署策略，
+   * 那是适配层的事。core 只负责"给我一句我就照格式放进去"。
+   */
+  echo?: string | null,
 ): string {
-  const lines: string[] = []
-  const thought = state.thought
-
-  // ① 行动卡：**先说要干什么**。
-  // 这一层是 2026-11-23 第三期改的重点：以前这一段全是"我此刻什么感觉"，
-  // 模型读完知道自己什么心情，但不知道自己该干什么。
-  if (thought.intent !== null) {
-    // 张力高但没说卡在哪：只加一个"还没落地"的标记，不重复 intent 的正文
-    const pending = thought.blocker === null && thought.tension > 0.1 ? '（还没落地）' : ''
-    lines.push(`在做什么：${thought.intent}${pending}`)
-  }
-  if (thought.nextAction !== null) lines.push(`下一步：${thought.nextAction}`)
-  if (thought.blocker !== null) lines.push(`卡在哪：${thought.blocker}`)
-
-  // ② 在场情绪（全部参与，按权重分档）
-  const feelings = describeFeelings(state.affect)
-  if (feelings !== '') lines.push(feelings)
-
-  // ③ 合起来的基调（toward 三维加权）
-  const tone = describeTone(state.affect)
-  if (tone !== '') lines.push(tone)
-
-  // ④ 想法：它自己写的原文，原样引用，不加解释
-  if (hasSomething(thought)) {
-    if (thought.judgment) lines.push(`我的判断：${thought.judgment}`)
-    if (thought.metaCheck) lines.push(`自查：${thought.metaCheck}`)
-    if (thought.curiosity) lines.push(`想多看：${thought.curiosity}`)
-  }
-
-  // ⑤ 相处：只翻成"要不要收着说"，不报次数
-  const rel = state.persona.relation
-  if (rel.turns > 0) {
-    if (rel.pushbacks > 0 && rel.pushbacks / Math.max(rel.turns, 1) > 0.15) {
-      lines.push('这一段被否掉的次数不少，话收着说。')
-    } else if (rel.thanks > 0) {
-      lines.push('这一段有几次被肯定，可以放松些。')
-    }
-  }
-
-  // ⑥ 这一轮就这么说
-  const advice = describeAdvice(state)
-  if (advice !== '') lines.push(advice)
-
-  // ⑦ 味道：只在刚发生过情境转变时给，且**允许它不说**。
-  // 这一句是人机感的落点——没有它，前面那些情绪与四轴都只是读数。
-  // 「允许外露情绪」关掉时整块不给：那个开关以前是个死配置（设置页列着、没人读它），
-  // 2026-11-23 接上——关掉就等于"别演，直接说事"。
-  const allowFlavor = options?.flavor !== false
-  if (allowFlavor) {
-    const flavor = describeFlavor(state, _now)
-    if (flavor !== null) lines.push(flavor)
-  }
-
-  if (lines.length === 0) return ''
-  const body = clip(lines.join('\n'), SEGMENT_LIMITS.realtime)
-  // 显式括起来。真跑两次都发现：没有硬边界时，模型会把状态行当成一种"风格"
-  // 接在自己回复的最后（"…等你说清方向再动手。\n【此刻】平静"）。
-  return `【此刻】\n${body}\n【此刻结束】`
+  const bits = [TENSION_LINE[tensionOf(state.affect)], relationLine(state.persona.relation)].filter(
+    (line) => line !== '',
+  )
+  const tail = echo === undefined || echo === null || echo.trim() === '' ? '' : `还是那个我：${echo.trim()}`
+  if (bits.length === 0 && tail === '') return ''
+  // 回声单独成句（不跟档位挤在一起）：档位是"这一轮怎么调"，回声是"我是谁"，
+  // 两件事混成一句会被读成同一类指令。
+  if (bits.length === 0) return `【这一轮】${tail}`
+  return `【这一轮】${bits.join('')}${tail === '' ? '' : `　${tail}`}`
 }
 
 /** 面板/`/mind` 的主输出。 */
@@ -393,9 +429,8 @@ export function renderPanel(
     }
   }
   lines.push('')
-  lines.push('## 思想')
-  for (const line of describeThought(state.thought)) lines.push(line)
-  lines.push('')
+  // 「## 思想」那一节已删（2026-11-29）：思想层整个砍掉。
+  // 上面「此刻」已经把情绪与心境说全了，人设与记忆各自还有一节，不必再有一个 `## 思想`。
   lines.push('## 人设')
   for (const line of describePersona(state.persona, t)) lines.push(line)
   lines.push('')
@@ -410,15 +445,17 @@ export function renderPanel(
         : ''
     }`,
   )
-  // 会话日记：只增不改，所以这里看的是"这一段到底留下了什么"
-  if (state.memory.session.length > 0) {
-    lines.push('本会话日记（增量追加，旧条目不改写）：')
-    state.memory.session.slice(-5).forEach((entry, i) => {
+  // 记忆：一张平表，按会话分。这里只报"这一段"和"别处"两个数——
+  // 给人看的摘要不需要把每个会话都列一遍（那是面板的活）。
+  const mine = state.memory.entries.filter((entry) => entry.sessionId === state.session)
+  const elsewhere = state.memory.entries.length - mine.length
+  if (mine.length > 0) {
+    lines.push(`本会话记忆 ${mine.length} 条（旧的不改写，新的一条条往下加）：`)
+    mine.slice(-5).forEach((entry, i) => {
       lines.push(`　· ${describeEntry(entry, i + 1, now)}`)
     })
   }
-  // 短期层 2026-11-24 删掉，这里不再有"手边记着的事"那一节。
-  // 老档案里的短期条目会在规范化时被搬进跨会话库（见 state.ts），所以这里也没东西可列。
+  if (elsewhere > 0) lines.push(`别处还有 ${elsewhere} 条（要用得主动查）`)
   lines.push('')
   lines.push('## 累计')
   lines.push(
@@ -445,12 +482,21 @@ export function renderLatestPulse(pulses: readonly PulseRecord[]): string {
   return `${last.word} ← ${last.because}`
 }
 
-/** 给模型看的"什么时候该写 inner_note"（放进工具描述，不占提示词预算）。 */
+/**
+ * 给模型看的"什么时候该用 `inner_note`"（放进工具描述，不占提示词预算）。
+ *
+ * 2026-12-01 重写：思想层删掉之后它只剩两件事——写人格、记一条记忆。
+ * 旧版第一条讲的是"你产生了值得留下的判断"，而那个层已经不存在了，
+ * 留着会让模型以为还有个地方可以写"我此刻在想什么"。
+ */
 export const INNER_NOTE_GUIDE = [
-  '什么时候用：你产生了值得留下的判断（例如换了做法、发现了矛盾、有件事没想通）时才写。',
-  '什么时候别用：日常应答不要写；不要在每一轮都写；不要用这工具跟用户说话。',
-  '大多数回合本来就没有值得写的东西，那就不写。',
-  '要让它记住一件事（做法、约定、你的偏好、踩过的坑），用 remember 参数顺手记一条，写你自己的话。',
+  '这个工具有两件事，都**不发给用户**，只影响你自己往后的行为：',
+  '　1. `persona` —— 重写"我是谁"这份文档。它决定你每一句话怎么说，会被原样放进系统提示词。',
+  '　2. `remember` —— 记下一条值得留下的东西（做法、约定、偏好、踩过的坑）。',
+  '',
+  '什么时候别用：日常应答不要写；不要每一轮都写；不要用这工具跟用户说话。',
+  '人格变化慢：觉得"这就是我了"的时候写一次即可——每次调用都写，那是把日记当人设。',
+  '记忆也一样：只有真的值得以后再用一次的，才记。大多数回合本来就没有值得写的东西。',
 ].join('\n')
 
 /** 对外统一出口：一段是给系统提示词的，一段是给请求末尾的。 */

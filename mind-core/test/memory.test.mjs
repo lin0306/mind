@@ -41,16 +41,16 @@ test('记忆闸门：用户的原话一个字都不落库，只点亮"该总结�
   // v2.3：听来的原句**不落库**。用户的原话是"素材"，不是记忆；记忆必须是它自己消化过的一句话。
   // （早先是先攒进 `pending`、回合收束时兜底落库——那条路摘出来的半句话把库里塞满了，
   //   用户一眼就看出来"这不是它自己总结的"。整条路连同 `pending` 一起删掉了。）
-  assert.equal(state.memory.global.length, 0, '原话不入库')
+  assert.equal(state.memory.entries.length, 0, '原话不入库')
   assert.equal(state.progress.summaryDue, true, '但要点亮信号：这里有值得记的东西')
   assert.equal(state.progress.summaryReason, 'signal', '理由是"刚说的话里有值得记的"')
 
   state = fold(state, { type: 'turn/end', seq: 2, time: 200, data: { turn: 1, reason: 'completed' } })
-  assert.equal(state.memory.global.length, 0, '它这一轮没写 → 就没有记忆（宁可少，也不抄原话）')
-  assert.equal(state.memory.global.length, 0, '更不该固化一条抄来的原话')
+  assert.equal(state.memory.entries.length, 0, '它这一轮没写 → 就没有记忆（宁可少，也不抄原话）')
+  assert.equal(state.memory.entries.length, 0, '更不该固化一条抄来的原话')
 })
 
-test('记忆闸门：它自己整理的一句话进短期；重要度高的一轮结束时固化进全局库', () => {
+test('记忆闸门：它自己整理的一句话直接进记忆（没有中转层，也不需要"固化"）', () => {
   let state = fresh()
   state = fold(state, {
     type: 'tool/call',
@@ -61,16 +61,18 @@ test('记忆闸门：它自己整理的一句话进短期；重要度高的一�
       arguments: JSON.stringify({ remember: '回答与注释一律用中文', rememberKind: 'agreement' }),
     },
   })
-  assert.equal(state.memory.global.length, 1, '它写的这一句进短期')
-  assert.equal(state.memory.global[0].origin, 'self', '来源是"它自己写的"')
+  // 2026-11-26：分层删掉之后没有"先放手边、够格再升格"那条路了。
+  // 它写下的那一刻就进记忆——分层本来就是为了替它筛重要度，而那件事该它自己判断。
+  assert.equal(state.memory.entries.length, 1, '它写的这一句当场就进记忆')
+  assert.equal(state.memory.entries[0].origin, 'self', '来源是"它自己写的"')
 
   state = fold(state, { type: 'turn/end', seq: 2, time: 200, data: { turn: 1, reason: 'completed' } })
-  // v2.0：长期库改名"全局层"（`.long` → `.global`），固化这条路径没变——
-  // 之所以进得了全局层，是因为上面给了工作区；没工作区时它会留在本会话日记那一层。
-  assert.equal(state.memory.global.length, 1, '重要度高的一条，同一轮结束就该固化进全局库')
+  assert.equal(state.memory.entries.length, 1, '回合结束不再"固化"一遍（没有层可搬了）')
 
+  // 换一种问法也要能检索到——这是记忆存在的意义。
+  // 2026-11-26：recall 的默认范围是"这一段"，所以要把它认的那一段 id 传进去。
   const hits = recall(state.memory, '回答用什么语言', 300, T)
-  assert.ok(hits.length >= 1, '换一种问法也要能检索到（否则全局库等于没有）')
+  assert.ok(hits.length >= 1, '换一种问法也要能检索到（否则记忆等于没有）')
 })
 
 test('记忆闸门：同一件事写两遍，只加固、不新增', () => {
@@ -82,10 +84,10 @@ test('记忆闸门：同一件事写两遍，只加固、不新增', () => {
   })
   let state = fresh()
   state = fold(state, note({ remember: '回答一律用中文', rememberKind: 'agreement' }, 1, 100))
-  const hitsBefore = state.memory.global[0].hits
+  const hitsBefore = state.memory.entries[0].hits
   state = fold(state, note({ remember: '回答一律用中文', rememberKind: 'agreement' }, 2, 200))
-  assert.equal(state.memory.global.length, 1, '重复的只是加固')
-  assert.ok(state.memory.global[0].hits > hitsBefore, '加固要看得到')
+  assert.equal(state.memory.entries.length, 1, '重复的只是加固')
+  assert.ok(state.memory.entries[0].hits > hitsBefore, '加固要看得到')
 })
 
 test('记忆闸门：recall_memory 的查询会加固被想起来的条目（纯函数、可回放）', () => {
@@ -100,7 +102,7 @@ test('记忆闸门：recall_memory 的查询会加固被想起来的条目（纯
     },
   })
   state = fold(state, { type: 'turn/end', seq: 2, time: 200, data: { turn: 1, reason: 'completed' } })
-  const before = state.memory.global[0].hits
+  const before = state.memory.entries[0].hits
 
   state = fold(state, {
     type: 'tool/call',
@@ -108,7 +110,7 @@ test('记忆闸门：recall_memory 的查询会加固被想起来的条目（纯
     time: 300,
     data: { name: 'recall_memory', arguments: JSON.stringify({ query: '回答语言' }) },
   })
-  assert.ok(state.memory.global[0].hits > before, '被想起来的事要加固')
+  assert.ok(state.memory.entries[0].hits > before, '被想起来的事要加固')
 
   // 参数坏掉时不能炸（工具参数是模型给的，什么形状都可能）
   const broken = fold(state, {
@@ -150,13 +152,13 @@ test('当前想法是它自己写的：库里存的是它整理过的一句话�
     time: 100,
     data: { text: '顺手把构建脚本挪到 scripts/build.mjs 里了' },
   })
-  assert.equal(state.memory.global.length, 0, '用户的原话不落库')
+  assert.equal(state.memory.entries.length, 0, '用户的原话不落库')
   assert.equal(state.progress.summaryReason, 'signal', '只点信号，提醒它自己写一条')
 
   state = fold(state, note({ workingJudgment: '把结论放最前面。', remember: '构建脚本在 scripts/build.mjs', rememberKind: 'fact' }, 2, 150))
-  assert.equal(state.memory.global.length, 1, '短期里只有它自己写的那条')
-  assert.equal(state.memory.global[0].origin, 'self', '来源要标成"它自己记的"')
-  assert.equal(state.memory.global[0].text, '构建脚本在 scripts/build.mjs', '存的是它的话，不是用户原句')
+  assert.equal(state.memory.entries.length, 1, '短期里只有它自己写的那条')
+  assert.equal(state.memory.entries[0].origin, 'self', '来源要标成"它自己记的"')
+  assert.equal(state.memory.entries[0].text, '构建脚本在 scripts/build.mjs', '存的是它的话，不是用户原句')
 
   // ② 用户明确要求记住的也一样：得它自己说一遍才进库（原话永远不进）
   state = fresh()
@@ -170,7 +172,7 @@ test('当前想法是它自己写的：库里存的是它整理过的一句话�
   state = fold(state, { type: 'turn/end', seq: 3, time: 200, data: { turn: 1, reason: 'completed' } })
   // 2026-11-25：短期层删掉之后只剩两层，"它写的那条"进库、日记里也可能有兜底拼的一段。
   // 这里只断言"进库的那条是它自己写的、不是用户原句"。
-  const kept = state.memory.global
+  const kept = state.memory.entries
   assert.equal(kept.length, 1, '只有它自己写的那一条（原话一个字都不进库）')
   assert.ok(kept.every((e) => e.origin === 'self'), '全部是它自己写的——没有"听来的原话"这一档')
   assert.ok(kept.some((e) => e.kind === 'agreement'), '它把这条约定写下来了')

@@ -19,7 +19,7 @@ import {
   bm25Scores,
   bm25Text,
   emptyMemory,
-  rememberLong,
+  remember,
   sensitiveReason,
 } from '../lib/index.js'
 
@@ -38,12 +38,12 @@ test('敏感内容整条不入库：认得出、返回同一引用、不回显�
   // 入库被整条拦下，而且**返回同一引用**——换了新对象会让适配层的 Object.is 闸门
   // 以为状态变了，白写一次盘（也会白白多出一次投影版本）。
   const memory = emptyMemory(0)
-  assert.equal(rememberLong(memory, { kind: 'fact', text, at: 1000 }, T), memory)
-  assert.equal(rememberLong(memory, { kind: 'fact', text, at: 1000 }, T), memory)
-  assert.equal(memory.global.length, 0)
+  assert.equal(remember(memory, { kind: 'fact', text, at: 1000 }, T), memory)
+  assert.equal(remember(memory, { kind: 'fact', text, at: 1000 }, T), memory)
+  assert.equal(memory.entries.length, 0)
   // v2.0：长期库改名"全局层"（`.long` → `.global`），三层都得是空的
-  assert.equal(memory.global.length, 0)
-  assert.equal(memory.session.length, 0, '敏感内容也不许漏进会话日记')
+  assert.equal(memory.entries.length, 0)
+  assert.equal(memory.entries.length, 0, '敏感内容也不许漏进会话日记')
 })
 
 test('多打无关词不该把命中压下去（旧版按全查询词归一化就会）', () => {

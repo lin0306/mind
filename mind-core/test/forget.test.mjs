@@ -18,11 +18,10 @@ import {
   describeMemory,
   emptyMemory,
   emptyState,
-  appendSession,
+  remember,
   findEntries,
   forgetEntries,
   normalizeMemory,
-  rememberLong,
 } from '../lib/index.js'
 
 const T = DEFAULT_TUNABLES
@@ -46,12 +45,12 @@ test('人话的时间差：从「刚刚」到「年前」', () => {
 })
 
 test('describeEntry 要能回答「凭什么记着它」', () => {
-  const memory = rememberLong(
+  const memory = remember(
     emptyMemory(0),
     { kind: 'agreement', text: '这个项目用 pnpm', importance: 0.85, because: '用户明确要求记住的做法', at: 1000 },
     T,
   )
-  const entry = memory.global[0]
+  const entry = memory.entries[0]
   const line = describeEntry(entry, 1, 1000 + 3_600_000)
   assert.match(line, /^1\. \[约定\] 这个项目用 pnpm/)
   assert.match(line, /重要度 0\.85/)
@@ -63,12 +62,12 @@ test('describeEntry 要能回答「凭什么记着它」', () => {
 
 test('findEntries：不带词列全部，带词按重合度排，对不上就是空', () => {
   let memory = emptyMemory(0)
-  memory = rememberLong(
+  memory = remember(
     memory,
     { kind: 'agreement', text: '这个项目用 pnpm，不要用 npm', importance: 0.85, at: 1000 },
     T,
   )
-  memory = rememberLong(memory, { kind: 'preference', text: '注释一律用中文', importance: 0.7, at: 2000 }, T)
+  memory = remember(memory, { kind: 'preference', text: '注释一律用中文', importance: 0.7, at: 2000 }, T)
 
   const all = findEntries(memory, '', 20)
   assert.equal(all.length, 2, '不带词时把库里有的都列出来（人只是想看看里面有什么）')
@@ -85,45 +84,41 @@ test('findEntries：不带词列全部，带词按重合度排，对不上就是
   assert.equal(findEntries(memory, '今天天气不错', 5).length, 0, '只对一个「不」字不算命中，对不上就该是空')
 })
 
-test('forgetEntries：两层一起删，并留下遗忘名单', () => {
-  // 2026-11-25 改：短期层删掉之后只剩"日记 / 跨会话库"两层，
-  // `solidify`（升格）也没有了——它记下的东西直接进库。
+test('forgetEntries：删掉并留下遗忘名单', () => {
+  // 2026-11-26 改：分层删掉之后只有一张表，所以"两层一起删"这件事不再存在——
+  // 一条记忆只有一个家，删它只有一条路。
   let memory = emptyMemory(0)
-  memory = rememberLong(memory, { kind: 'agreement', text: '这个项目用 pnpm', importance: 0.85, at: 1000 }, T)
-  memory = appendSession(
+  memory = remember(memory, { kind: 'agreement', text: '这个项目用 pnpm', importance: 0.85, at: 1000 }, T)
+  memory = remember(
     memory,
     { kind: 'fact', text: '这一段试过用 npm 装，装不上', at: 1200, ws: null, sessionId: 's-x' },
     T,
   )
-  assert.equal(memory.global.length, 1)
-  assert.equal(memory.session.length, 1)
+  // 两条来自不同的会话（一条没给会话 id，一条是 s-x），所以都该留着。
+  assert.equal(memory.entries.length, 2, '不同会话的条目不是同一件事，都要留')
 
-  const sessionId = memory.session[0].id
-  const globalId = memory.global[0].id
-  const after = forgetEntries(memory, [sessionId, globalId], 2000)
-  assert.equal(after.session.length, 0)
-  assert.equal(after.global.length, 0, '库里那条也要删（按它自己的 id）')
-  assert.deepEqual(after.forgotten, [sessionId, globalId], '名单必须记下来，否则下次落盘它会长回来')
+  const ids = memory.entries.map((entry) => entry.id)
+  const after = forgetEntries(memory, ids, 2000)
+  assert.equal(after.entries.length, 0, '两个家的都删干净')
+  assert.deepEqual(after.forgotten, ids, '名单必须记下来，否则下次落盘它会长回来')
   assert.match(describeMemory(after).join('\n'), /已遗忘：2 条/, '划掉过几条也要如实说')
 
   assert.equal(forgetEntries(memory, [], 3000), memory, '没给 id 就原样返回（引用不变）')
 
   // 已经不在库里的 id：列表不动，但名单仍然记它——这是"别的会话接管档案时不许长回来"的保证
   const ghost = forgetEntries(memory, ['m不存在'], 3000)
-  assert.equal(ghost.session.length, memory.session.length)
-  assert.equal(ghost.global.length, memory.global.length)
+  assert.equal(ghost.entries.length, memory.entries.length, '删一个不存在的 id，表不动')
   assert.deepEqual(ghost.forgotten, ['m不存在'])
 })
 
 test('遗忘名单要能穿过规范化（跨会话落盘再读回来还在）', () => {
-  // 这里喂的是**老档案**形状（只有 `long`、没有 `global`/`session`），顺便测回落
+  // 这里喂的是**老档案**形状（只有 `long`、没有 `entries`），顺便测回落
   const normalized = normalizeMemory({ short: [], long: [], pendingSignals: 0, forgotten: ['m1', 42, null, 'm2'], updatedAt: 5 }, 0)
   assert.deepEqual(normalized.forgotten, ['m1', 'm2'], '非字符串的丢掉，字符串留下')
 
   const old = normalizeMemory({ short: [], long: [], pendingSignals: 0, updatedAt: 0 }, 0)
   assert.deepEqual(old.forgotten, [], '老档案没有这个字段 → 空名单，绝不能是 undefined')
-  assert.deepEqual(old.session, [], 'v2.0 的三层必须在（老档案没有会话日记）')
-  assert.deepEqual(old.global, [])
+  assert.deepEqual(old.entries, [], '一张平表：老档案没有条目时是空数组，不是 undefined')
 })
 
 test('模型调 forget_memory：折叠时删掉，且同一份日志重放得到同一结果', () => {
@@ -131,10 +126,9 @@ test('模型调 forget_memory：折叠时删掉，且同一份日志重放得到
   const events = [toolCall('inner_note', { remember: '这个项目用 pnpm', rememberKind: 'agreement' }, 1000)]
   let state = emptyState(T, 0)
   for (const event of events) state = fold(state, event)
-  // 没有工作区的会话：条目落在**本会话日记**那一层（v2.0 的 resolveScope），
-  // 所以"库里有几条"得把三层都数上，不能只看 short。
-  const count = (m) => m.session.length + m.global.length
-  const entriesOf = (m) => [...m.session, ...m.global]
+  // 2026-11-26：只有一张平表，有几个家就是 `entries.length`。
+  const count = (m) => m.entries.length
+  const entriesOf = (m) => m.entries
   assert.equal(count(state.memory), 1, '它自己写了一条')
 
   const id = entriesOf(state.memory)[0].id
@@ -155,9 +149,9 @@ test('模型调 forget_memory：折叠时删掉，且同一份日志重放得到
 test('forget_memory 指认不明时什么都不删（遗忘不可逆，宁可不动）', () => {
   let state = emptyState(T, 0)
   state = fold(state, toolCall('inner_note', { remember: '这个项目用 pnpm', rememberKind: 'agreement' }, 1000))
-  // v2.0 起了三层，所以"库里有几条"要把三层都数上
-  const count = (m) => m.session.length + m.global.length
-  const entriesOf = (m) => [...m.session, ...m.global]
+  // 2026-11-26：分层删掉之后只剩一张表，"有几条"就是它。
+  const count = (m) => m.entries.length
+  const entriesOf = (m) => m.entries
   const before = count(state.memory)
 
   const noMatch = fold(state, toolCall('forget_memory', { text: '完全不相干的一句话' }, 2000))

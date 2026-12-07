@@ -8,7 +8,9 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 
-import { DEFAULT_TUNABLES as T, applyEvent, normalizeState, withDefaults } from '../lib/index.js'
+import {
+  DEFAULT_TUNABLES as T, applyEvent, normalizeState, withDefaults,
+} from '../lib/index.js'
 
 const HERE = 'E:/code/thought'
 const fold = (state, event, tunables = T) => applyEvent(state, event, { tunables, sessionId: 's-1' })
@@ -75,8 +77,8 @@ test('闩锁的两条清除规则：它写了 remember 就算办完；这一轮�
   let wrote = fold(due(), note({ remember: '定下了：先跑探针再写断言', rememberKind: 'lesson' }, 3, 300), t)
   assert.equal(wrote.progress.summaryDue, false)
   assert.equal(wrote.progress.summaryReason, null)
-  assert.equal(wrote.memory.global.length, 1, '它自己写的那条进了短期')
-  assert.equal(wrote.memory.global[0].origin, 'self')
+  assert.equal(wrote.memory.entries.length, 1, '它自己写的那条进了短期')
+  assert.equal(wrote.memory.entries[0].origin, 'self')
 
   // 只写了思想、没写记忆：不算办完，提醒还在
   let thoughtOnly = fold(

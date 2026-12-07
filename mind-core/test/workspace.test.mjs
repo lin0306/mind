@@ -1,150 +1,127 @@
 /**
- * 记忆归属的测试（**v2.0 起按层分开**）。
+ * 记忆的**家**（2026-11-26 改型之后）。
  *
- * v1.x 只有一个长期库，靠 `ws` 的四态（`''` / 具体工作区 / `null` / 缺省）去**猜**归属，
- * 猜不出第三种就都塞在一起。v2.0 起归属直接写进 `scope` 字段，存储也按层分开：
+ * 早先这个文件叫"归属"，测的是 `scope` 那三档怎么分：手边 / 日记 / 跨会话库。
+ * 那是分层年代的形状。分层删掉之后（「记忆只做一块，每个会话单独记录记忆，
+ * 记忆关联到会话」），这里要守住的东西只剩一件：
  *
- *   - 短期 `short`：手边那几条，**全量重算**（会注入；它不属于任何一层，是"候选池"）
- *   - 会话 `session`：这一次会话的日记，**增量追加、永不改写旧条目**
- *   - 全局 `global`：**全量整理成一份**，不注入，只能主动 `recall`
+ *   **一条记忆的家 = 写下它的那个会话。** 工作区是会话的属性，不是记忆的第二层家。
  *
- * `ws` 仍然留着——它回答的是"这事发生在哪个工作区"，不是"存在哪一层"。两件事分开之后，
- * 上一版那个"null 跟 '' 是不是同一档"的纠结就没有了：看 `scope` 就行。
+ * 具体四条：
+ *   ① 写进来的条目一定带会话 id（调用方没给时也有个诚实的 `legacy` 兜底）；
+ *   ② 同一个会话里说两遍 → 只加固；不同会话里说 → 各留一份（不是同一件事）；
+ *   ③ 计数按**会话**分：这一段 / 同项目别的会话 / 别的项目 / 早先没标会话的；
+ *   ④ 老档案（没有会话 id）进城时不丢，一律归到 `legacy` 会话。
  */
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
   DEFAULT_TUNABLES,
+  LEGACY_SESSION,
   applyEvent,
   memoryCounts,
+  normalizeMemory,
   normalizePersist,
   normalizeState,
-  rememberAuto,
-  rememberLong,
+  remember,
   toPersist,
 } from '../lib/index.js'
 
 const T = DEFAULT_TUNABLES
 const HERE = 'E:/code/thought'
 const OTHER = 'E:/code/others'
+const ME = 'session-aaaa1111-1'
+const NEIGHBOR = 'session-bbbb2222-2'
 
 const fresh = () => normalizeState({}, T, 0)
 const fold = (state, event) => applyEvent(state, event, { tunables: T })
-const said = (text, seq = 1, time = 100) => ({ type: 'user/message', seq, time, data: { text } })
-// 记忆在**回合收束**时才落库（听来的原句要让位给它自己写的那条），所以测试里要补上收束事件。
-const turnEnd = (seq, time) => ({ type: 'turn/end', seq, time, data: { turn: 1, reason: 'completed' } })
-
-test('分级写库：偏好不带工作区，约定/事实带当前工作区', () => {
-  // v2.3：记忆只能由它自己写下来（用户的原话一概不入库），所以这里直接喂 inner_note。
-  const note = (args, seq, time) => ({
-    type: 'tool/call',
-    seq,
-    time,
-    data: { name: 'inner_note', arguments: JSON.stringify(args) },
-  })
-
-  let state = { ...fresh(), workspace: HERE }
-  state = fold(state, note({ remember: '回复先给结论，不要长篇铺垫', rememberKind: 'preference' }, 2, 150))
-
-  const pref = state.memory.global.find((e) => e.kind === 'preference')
-  assert.ok(pref, '偏好要被认出来并进库')
-  assert.equal(pref.ws, '', '关于"人"的偏好显式标成全局（空串），不是缺省——两者面板上是两档')
-  assert.equal(pref.scope, 'global', 'v2.0：归属写进 scope，不再靠 ws 猜')
-
-  state = fold(state, note({ remember: '这个项目用 pnpm，不要用 npm', rememberKind: 'agreement' }, 3, 200))
-  const rule = state.memory.global.find((e) => e.kind === 'agreement')
-  assert.ok(rule, '明确的规矩要被认出来')
-  assert.equal(rule.ws, HERE, '关于"项目"的记忆带写入时的工作区键')
-  // 2026-11-25 改：短期层删掉之后，带工作区的条目**直接进跨会话库**（`scope: 'global'`），
-  // 靠 `ws` 标出处来区分"这个项目的"和"关于人的"。以前那一档叫 `workspace`，是手边层。
-  assert.equal(rule.scope, 'global', '进跨会话库；"这个项目的"由 ws 标出来，不是另一档 scope')
+const note = (args, seq, time) => ({
+  type: 'tool/call',
+  seq,
+  time,
+  data: { name: 'inner_note', arguments: JSON.stringify(args) },
 })
 
-/** 造三条不同归属的记忆：会话日记 / 显式全局 / 某个工作区。 */
-function layered() {
-  let memory = fresh().memory
-  // 用 `rememberAuto`（按 scope 分流的正路），不是 `rememberLong`——
-  // 后者会把"该进日记的"也硬塞进库，那样测出来的路由是假的。
-  memory = rememberAuto(
+// ── ① 家的位置 ───────────────────────────────────────────
+
+test('它写下的那条，家在**写下它的那个会话**里', () => {
+  let state = { ...fresh(), workspace: HERE, session: ME }
+  state = fold(state, note({ remember: '这个项目用 pnpm，不要用 npm', rememberKind: 'agreement' }, 1, 100))
+
+  assert.equal(state.memory.entries.length, 1, '它写了一条')
+  const entry = state.memory.entries[0]
+  assert.equal(entry.sessionId, ME, '家就是写下它的那个会话')
+  assert.equal(entry.ws, HERE, '工作区只是那个会话的属性，顺手冗余在条目上')
+  // 2026-11-26：`scope` 这个字段整个没了。层没了之后"这条属于哪一层"不再是问题，
+  // 留着它只会让人以为还有第二处能决定一条记忆住哪儿。
+  assert.equal(entry.scope, undefined, '没有 scope 了——层的概念不存在')
+})
+
+test('关于"人"的偏好不再被搬进某个全局档：在哪儿说的就归哪儿', () => {
+  // 早先偏好会被塞成 `ws: ''`（显式全局），意思是"跨项目成立"。
+  // 现在没有那种抽屉了：偏好也是在某一段对话里说的，那它就归那一段。
+  // 别的会话要看，走跨会话检索——不是靠它被搬到公共档案里。
+  let state = { ...fresh(), workspace: '', session: ME }
+  state = fold(state, note({ remember: '回复先给结论，不要长篇铺垫', rememberKind: 'preference' }, 1, 100))
+
+  assert.equal(state.memory.entries.length, 1)
+  assert.equal(state.memory.entries[0].sessionId, ME, '偏好也有家，而且就是这一段')
+})
+
+// ── ② 同一个家才算"同一件事" ───────────────────────────────
+
+test('同一个会话里说两遍 → 只加固；不同会话里说 → 各留一份', () => {
+  const memory = fresh().memory
+  const once = remember(
     memory,
-    { kind: 'agreement', text: '这个会话里先用 pnpm 试试依赖', importance: 0.8, ws: null, sessionId: 's-1', seq: 7, at: 0 },
+    { kind: 'agreement', text: '这个项目用 pnpm，不要用 npm', importance: 0.85, at: 100, sessionId: ME, ws: HERE },
     T,
   )
-  memory = rememberAuto(memory, { kind: 'preference', text: '我讨厌长篇铺垫，回复要先给结论', importance: 0.9, ws: '', at: 0 }, T)
-  memory = rememberAuto(memory, { kind: 'fact', text: '本项目的构建脚本放在 scripts 目录', importance: 0.7, ws: HERE, at: 0 }, T)
-  return memory
-}
-
-test('按层路由：会话归属进日记，别的进全局库', () => {
-  const memory = layered()
-
-  assert.equal(memory.session.length, 1, 'ws=null（当时不知道在哪）的会话归属 → 日记那一层')
-  assert.equal(memory.session[0].scope, 'session')
-  assert.equal(memory.session[0].ws, null, 'null 是"当时不知道在哪"，要原样留着，不能被读成全局')
-  assert.equal(memory.session[0].sessionId, 's-1', '日记要知道自己是谁的')
-
-  assert.equal(memory.global.length, 2, '显式全局 / 某个工作区，都进全局库（一个库，两种归属）')
-  assert.equal(memory.global.find((e) => e.kind === 'preference').scope, 'global')
-  const fact = memory.global.find((e) => e.kind === 'fact')
-  // 2026-11-25：带工作区的条目住在**库**里（短期层删了），但 `scope` 仍然是 `workspace`——
-  // 那个字段管的是**可见性**（只在这个项目里算"本处"），不是"住在哪一层"。
-  assert.equal(fact.scope, 'workspace')
-  assert.equal(fact.ws, HERE, '空串与具体工作区在存储层是同一条路，靠 ws 区分')
-})
-
-test('计数按层分：日记不算"别处"，只有别的工作区才叫 other', () => {
-  const memory = layered()
-
-  // 在 HERE 里看：HERE 的 fact 算 here，偏好（关于人）算 global；日记不参与这里的计数。
-  assert.deepEqual(memoryCounts(memory, HERE), { here: 1, global: 1, other: 0, unknown: 0 })
-  // 在别处看（这里借 OTHER 的位置……用 '' 表达"没有工作区的会话"）：fact 成了 other。
-  assert.deepEqual(memoryCounts(memory, ''), { here: 0, global: 1, other: 1, unknown: 0 })
-  assert.deepEqual(memoryCounts(memory, OTHER), { here: 0, global: 1, other: 1, unknown: 0 })
-})
-
-test('落盘往返：归属（scope / ws / sessionId）与 seq 都要原样回来', () => {
-  const memory = layered()
-  const persist = toPersist({ ...fresh(), memory }, 0)
-  const back = normalizePersist(persist, 0, T)
-
-  assert.equal(back.memory.session.length, 1, '日记要落盘——它就是这个会话的记忆')
-  assert.equal(back.memory.session[0].scope, 'session')
-  assert.equal(back.memory.session[0].ws, null, '往返之后仍然是"不知道在哪个工作区"')
-  assert.equal(back.memory.session[0].sessionId, 's-1')
-  assert.equal(back.memory.session[0].seq, 7, 'seq 记的是"写在第几个事件上"，回放日志要用')
-  assert.equal(back.memory.global.length, 2)
-  // 归属要原样往返。注意 `scope` 对"带工作区的条目"存的是 `workspace`——
-  // 那是**可见性**标记（只在这个项目里算"本处"），不是"住在哪一层"（它住在库里）。
-  const backFact = back.memory.global.find((e) => e.kind === 'fact')
-  assert.equal(backFact.ws, HERE, '工作区键要原样回来')
-  assert.equal(backFact.scope, 'workspace', '可见性标记不能被规范化吃掉')
-})
-
-test('老档案没有归属信息：按 ws 的老语义推导，不替历史编归属', () => {
-  // v1.x 的档案里没有 scope / session，只有 `long` 与 `ws` 四态
-  const old = normalizeState(
-    {
-      workspace: HERE,
-      memory: {
-        short: [],
-        long: [
-          { kind: 'preference', text: '回复先给结论', importance: 0.7, hits: 0, createdAt: 1, lastAt: 1, ws: '' },
-          { kind: 'fact', text: '构建脚本在 scripts 目录', importance: 0.6, hits: 0, createdAt: 1, lastAt: 1, ws: HERE },
-          { kind: 'fact', text: '那次会话里说的事', importance: 0.6, hits: 0, createdAt: 1, lastAt: 1, ws: null, sessionId: 's-9' },
-          { kind: 'lesson', text: '什么都没写的条目', importance: 0.5, hits: 0, createdAt: 1, lastAt: 1 },
-        ],
-      },
-    },
+  // 同一个会话 + 同一个工作区，几乎一样的话：这是它自己重复了，只加固。
+  const twice = remember(
+    once,
+    { kind: 'agreement', text: '这个项目用 pnpm，不要用 npm', importance: 0.85, at: 200, sessionId: ME, ws: HERE },
     T,
-    0,
   )
+  assert.equal(twice.entries.length, 1, '同一个家里说两遍，还是那一条')
+  assert.ok(twice.entries[0].hits > once.entries[0].hits, '加固要看得到')
 
-  assert.equal(old.memory.session.length, 1, 'ws:null + sessionId 的老条目 → 会话日记那一层')
-  assert.equal(old.memory.session[0].text, '那次会话里说的事')
-  assert.equal(old.memory.global.length, 3, '其余进全局库')
-  const byText = (text) => old.memory.global.find((e) => e.text === text)
-  assert.equal(byText('回复先给结论').scope, 'global', '明确全局（ws:""）→ global')
-  assert.equal(byText('构建脚本在 scripts 目录').scope, 'workspace', '带具体工作区 → workspace')
-  assert.equal(byText('什么都没写的条目').scope, 'global', '缺省的老条目不替它编归属，回落到全局')
-  assert.equal(byText('什么都没写的条目').ws, undefined, '也不要凭空给它造一个 ws')
+  // 同一个项目，**另一个会话**里说了差不多的话：那是另一个家。
+  // 早先这两条会被判成重复而合并——合并之后其中一个会话就"没说过"这句话了，
+  // 它自己的日记里缺一条，而这是用户明确不许的（每个会话单独记录）。
+  const other = remember(
+    twice,
+    { kind: 'agreement', text: '这个项目用 pnpm，不要用 npm', importance: 0.85, at: 300, sessionId: NEIGHBOR, ws: HERE },
+    T,
+  )
+  assert.equal(other.entries.length, 2, '不同会话里说的，各留一份')
+  assert.deepEqual(
+    other.entries.map((entry) => entry.sessionId).sort(),
+    [ME, NEIGHBOR].sort(),
+  )
+})
+
+// ── ③ 计数按会话分 ─────────────────────────────────────────
+
+test('计数按会话分：这一段 / 同项目别的会话 / 别的项目 / 早先没标会话的', () => {
+  let memory = fresh().memory
+  const add = (text, kind, sessionIdRouter) => {
+    memory = remember(memory, { kind, text, importance: 0.7, at: 100, ...sessionIdRouter }, T)
+  }
+  // 这四条要**互不相似**：去重是按"同一个会话 + 同一个工作区 + 二元组重合 ≥0.6"判的，
+  // 主题相同的两句话会被正确地判成一条（那是它自己重复了），这里就数不出 5 了。
+  add('依赖管理用 pnpm，别用 npm', 'fact', { sessionId: ME, ws: HERE })
+  add('提交前跑一遍全量测试', 'lesson', { sessionId: ME, ws: HERE })
+  add('注释一律写中文', 'agreement', { sessionId: NEIGHBOR, ws: HERE })
+  add('部署走 GitHub Actions 的 release 流水线', 'fact', { sessionId: 'session-cccc3333-3', ws: OTHER })
+  // 没有工作区的会话：`ws` 传 null（"当时确实不在任何项目里"），不是缺省。
+  add('回复要先给结论再展开', 'preference', { sessionId: 'session-dddd4444-4', ws: null })
+
+  assert.deepEqual(memoryCounts(memory, HERE, ME), {
+    here: 2,
+    sameWs: 1,
+    other: 1,
+    unknown: 1,
+    total: 5,
+  })
 })

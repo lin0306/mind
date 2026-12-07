@@ -139,7 +139,7 @@ export function weakAxes(character: CharacterState, floor = EVIDENCE_FLOOR): (ke
   )
 }
 
-/** 维度的人话名字（面板与注入共用，措辞只有一处真相）。 */
+/** 维度的人话名字（面板用；注入不用它——注入要的是行为句，见下）。 */
 export const AXIS_LABEL: Record<keyof CharacterState, string> = {
   conscientiousness: '较真',
   stability: '稳',
@@ -149,9 +149,37 @@ export const AXIS_LABEL: Record<keyof CharacterState, string> = {
 }
 
 /**
- * 一个维度翻成人话。**只给有证据的那些**。
+ * 维度 → **一句能执行的行为**（注入用）。
  *
- * 高分与低分都只是一句话，不带数字——注入里不许出现读数（已有断言盯着）。
+ * ## 2026-12-02 重写：从"特征标签"改成"行为句"
+ *
+ * 旧版返回 `较真（多次见到）`。那是**描述**，不是规格——按同一条判据
+ * （把人设段里的描述删掉，模型说的话会变吗？），它不会让模型变较真一分。
+ *
+ * 现在每条都写成"我会怎么做"，因为证据本来就来自行为（验没验 / 会不会换做法），
+ * 把它翻回行为只是**把话说到能用的程度**。
+ */
+const AXIS_BEHAVIOR: Record<keyof CharacterState, string> = {
+  conscientiousness: '说完成了之前一定验一遍',
+  stability: '出错了会自己捞回来，不把摊子留在那儿',
+  openness: '一条路走不通就换，不在一棵树上吊死',
+  extraversion: '看到问题会主动说，不等被问',
+  agreeableness: '被驳了会先想对不对，不硬顶',
+}
+
+/**
+ * 一个维度翻成**行为句**。**只给有证据、且偏高的那些**。
+ *
+ * ## 为什么低分一律不写（2026-12-02 定的）
+ *
+ * 旧版在 `<= 0.4` 时返回 `X 这件事上还不太稳定（多次见到）`——那等于在注入里写
+ * "我在这方面不太行"。**给模型一句"我不稳定"，最好的结果是它照着做，最坏的结果是它拿它当借口。**
+ *
+ * 而且它跟"人格该有取舍"是反的：人格的负面应该由 `## 我这儿有点矛盾` 那一节承担，
+ * 那一节是**有意写的**（"嘴上说随便，但会默默做到位"——这是个具体的人）；
+ * 而这里冒一句"我不太稳"，只是个没有内容的标签。
+ *
+ * 不写的代价是"性格看起来全是优点"。可以接受：那一节矛盾就是用来抵消它的。
  */
 export function describeAxis(
   key: keyof CharacterState,
@@ -160,8 +188,6 @@ export function describeAxis(
   floor = EVIDENCE_FLOOR,
 ): string | null {
   if (axis.evidence < floor) return null
-  const label = AXIS_LABEL[key]
-  if (axis.value >= 0.6) return `${label}（多次见到）`
-  if (axis.value <= 0.4) return `${label}这件事上还不太稳定（多次见到）`
-  return null
+  if (axis.value < 0.6) return null
+  return AXIS_BEHAVIOR[key]
 }
