@@ -38,6 +38,12 @@ interface ReactLike {
   createElement: (...args: unknown[]) => unknown
   useState: <T>(initial: T | (() => T)) => [T, (next: T) => void]
   useEffect: (effect: () => void | (() => void), deps?: unknown[]) => void
+  /**
+   * 2026-12-04 加：自动保存要记住"上一次的 save / 是否正在存 / 待存的草稿"，
+   * 而那些值**不能进 state**——写 state 会触发重渲染，而它们的变化不该影响画面。
+   * 这正是 ref 的用途（`useState` 会多画一次，还会因为闭包拿到旧值）。
+   */
+  useRef: <T>(initial: T) => { current: T }
 }
 
 const react = require('react') as ReactLike
@@ -62,13 +68,18 @@ interface MindView {
     lastAt?: number
   }[]
   emotionWords?: string[]
-  tension: number
+  // 2026-11-29：`tension` / `thoughtAt` / `nextAction` / `intent` / `blocker` / `actions`
+  // 都不再下发了——思想层与动作日志整个删掉。这里跟着删，面板不许再画它们。
   folded: number
-  /** 它**最近一次**写下内心记录的时间（后加；旧宿主不送，那时小标题就只说"它写下的"）。0 = 从没写过。 */
-  thoughtAt?: number
   // 下面这几个是**后加的**：旧版宿主不会送它们（会话没重启时拿到的就是旧视图）。
   // 所以是可选的——缺了就说缺了，绝不编一个看着正常的数字（编数字比空白更难查）。
   mood?: { valence: number; arousal: number; dominance: number }
+  /**
+   * 这一轮的弦绷多紧（2026-12-02 新增；旧宿主不送就是 undefined）。
+   *
+   * 它是**注入里那句话的来源**——面板显示的和真发出去的必然是同一个判断。
+   */
+  tension?: 'tight' | 'normal' | 'loose'
   /** 说话习惯四轴 + 漂移半径；`initiative` 是后加的一根（旧宿主不送，面板按 0.5 显示）。 */
   voice?: {
     brevity: number
@@ -83,20 +94,21 @@ interface MindView {
   }
   /** 候选中的自我认知（旧宿主不送就是空）。 */
   voiceTraits?: { label: string; hits: number; spanDays: number }[]
-  /** 它自己写的人设自述（后加；旧宿主不送就是 undefined）。null = 还没写过。 */
-  selfPortrait?: { text: string; at: number } | null
-  /** 下一步要做什么（行动卡，后加）。 */
-  nextAction?: string | null
-  /** 在做什么（行动卡，后加）。 */
-  intent?: string | null
-  /** 卡在哪（行动卡，后加）。 */
-  blocker?: string | null
+  /**
+   * 人格文档（2026-12-01 由 `selfPortrait` 换过来）。null = 还没写过。
+   *
+   * `source` 决定面板怎么说：`user` 意味着模型改不动它（设置里改过的），
+   * 面板要标明这一点——否则用户改完发现又变回去了，会以为设置没生效。
+   */
+  document?: {
+    text: string
+    at: number
+    source: 'self' | 'generated' | 'user'
+    evidence: string[]
+  } | null
   /** 性格五维（后加）：数值 + 证据条数。 */
   character?: { key: string; label: string; value: number; evidence: number }[]
-  /** 最近的情境转变（后加）：表达层用它决定"这一轮能不能说句人话"。 */
-  expressEpisodes?: { kind: string; at: number; word?: string }[]
-  /** 动作日志（后加）：做过什么，不可变。 */
-  actions?: { id: string; what: string; why: string; verify: string; impact: string; at: number }[]
+  // `expressEpisodes` 已删（2026-12-01）：表达层整层不做，这一页从来没渲染过它。
   // `shortMemory` / `shortGroups` 已删（2026-11-24 短期层删掉，面板没有那两张卡了）
   longGroups: MemoryGroupView[]
   memoryKinds: { kind: string; label: string; count: number }[]
@@ -113,7 +125,7 @@ interface MemoryRowView {
   at: number
   because: string
   /** 本项目 / 未标注（老档案） / 未分组会话 / 全局 / 其他项目（旧宿主不给 → 当作"本项目的"）。 */
-  scope?: 'here' | 'unknown' | 'ungrouped' | 'global' | 'other'
+  scope?: 'here' | 'elsewhere'
   /**
    * 谁写的：`self` = 它自己写下的，`digest` = 收尾时按规则拼的，`heard` = 从用户原话里摘的兜底。
    * 旧宿主不给这个字段，按 `heard` 画——老实标"听来的原话"，
@@ -122,20 +134,13 @@ interface MemoryRowView {
   origin?: 'self' | 'heard' | 'digest'
 }
 
-/** 记忆的一组：一个工作区一组。 */
+/** 记忆的一组：**一个会话一组**（宿主按会话分；树只有这一级）。 */
 interface MemoryGroupView {
-  scope: 'here' | 'unknown' | 'ungrouped' | 'global' | 'other'
+  scope: 'here' | 'elsewhere'
   key: string
   label: string
   count: number
   entries: MemoryRowView[]
-  /**
-   * 未分组会话的组：这是哪个会话写的。
-   *
-   * 只在这一档有值（宿主从 v4 视图开始送）。有它才能去会话列表里查那个会话的名字，
-   * 用作组标题；会话已经删了就查不到，那时组标题退回「会话 xxxxxx」。
-   */
-  sessionId?: string
 }
 
 /** 客户端插件上下文（只声明我用到的部分）。 */
@@ -330,9 +335,6 @@ function resolveSession(ctx: ClientCtx, injected?: string): { sessionId: string;
   return undefined
 }
 
-/** 饼图配色：固定一组、循环取用。颜色不跟语义绑定（情绪词多，绑不过来）。 */
-const PIE_COLORS = ['#8ab4ff', '#63e6be', '#b39ddb', '#ffb74d', '#ef6c6c', '#4dd0e1', '#a5d6a7', '#f48fb1']
-
 /**
  * 每个情绪一个**专属固定色**：14 个词、14 种颜色，不随机、也不按下标轮换。
  *
@@ -389,17 +391,37 @@ function ringSector(cx: number, cy: number, rIn: number, rOut: number, a0: numbe
 }
 
 /**
- * 情绪玫瑰图（南丁格尔式）：**每个词一个固定槽位**，半径＝强度，一个词一种固定颜色。
+ * 情绪环形图（donut）：**整圈连续铺满，每块按占比分角度**。
  *
- * 三条纪律，都是为了"两次刷新能对比"：
- * - 槽位按词表全序**固定等分**，不按"当前有几个情绪"重排（否则每次形状都变，等于不能比）；
- * - 14 个扇区**全画**：没点亮的那个就是贴着内孔的一小段，槽位留着、不抢眼；
- * - 半径从内孔起算到外缘，`0` 落在内孔、`1` 落在最外——**不按当前最大值归一化**，
- *   否则"全都在衰减"这件事会被归一化吃掉（那正是饼图的老毛病）。
+ * ## 2026-12-03 第三次才算对，把三次的错都记下来
  *
- * 标签只给强度 ≥0.08 的扇区：14 个标签全标会绕成一圈糊。
+ * **第一版**（`RoseChart`，角度按数值归一化）：它其实是饼图，只是挖了内孔。
+ * 问题：0.42 被画成"占全部情绪的 40%"，而这几个强度加起来从来不是一个整体。
+ *
+ * **第二版**（固定槽位、弧长＝强度、空格留淡灰轨道）：我被"百分比是假的"这件事带跑了，
+ * 改成"每格等分、弧长按绝对强度"。真机一看不是环形图——环上有 9 段断开的灰条，
+ * 像坏掉的进度条。
+ *
+ * **用户要的是他给的那张图**：一整圈连续、按比例切开、图例在顶部。
+ * 那才是环形图该有的样子。
+ *
+ * ## 那"百分比是假的"这个顾虑怎么处理
+ *
+ * **它不重要，因为在场的都是真情绪。** 这一版只画强度 ≥0.02 的词，
+ * 分母是"在场这些的和"——不把 14 个词里的 9 个零算进去。
+ * 于是每块的占比在"此刻真有的这些情绪之间"是成立的，这正是读者想知道的。
+ *
+ * 全都衰减时也**不会**显得爆棚：强度整体变小到 0.02 以下就没有块了，
+ * 卡片会显示"此刻没有情绪在"。这是第二版想解决的问题，用另一种方式解决了。
+ *
+ * ## 视觉细节（照着用户给的那张图）
+ *
+ * - 环宽约为半径的 1/3.4（图上内孔直径/外径 ≈ 0.57）
+ * - **块与块之间不留缝**，只靠颜色区分；留缝会变成断条
+ * - 图例在**圆的上方**，一个色点 + 名称，横排，自动换行
+ * - 圆心空着，不放字
  */
-function RoseChart(props: {
+function RingChart(props: {
   words: string[]
   points: {
     word: string
@@ -410,45 +432,38 @@ function RoseChart(props: {
     lastAt?: number
   }[]
 }): unknown {
-  // 圆要**顶到画布高度**：半径按高度算（rMax ≈ hgt/2 − 标签边距 28），
-  // 宽度只是留给左右两侧的引线和标签。上一次错在"画布加宽了、圆没加"，
-  // 半径 112 在 560 宽的画布里只占 20%，看着就是缩在中间一小团。
-  // 比例按"卡片内宽 ≈ 500、图区高 ≈ 380"来定：圆直径顶到高度的八成，
-  // 左右各留 100 给引线和标签。宽高比要贴近卡片，否则 SVG 等比缩放又会留边。
-  // 尺寸比第一版小了一大截（2026-11-24 用户："图表的样式，太大了"）。
-  // 500×380 的圆在卡片里占掉大半屏，读者要滚才能看到下面的数——而这张图只是"此刻有什么情绪"，
-  // 不值这么多地方。现在 320×240：一眼能看完，卡片里剩下的空间留给行动卡与数值条。
+  // 画布贴着圆取：外径 224，上下各留 8 的呼吸 → 240。留太多会让环看着缩在空白里。
   const w = 320
   const hgt = 240
   const cx = w / 2
   const cy = hgt / 2
-  const r0 = 22
-  const rMax = 88
-  const words = props.words.length > 0 ? props.words : props.points.map((point) => point.word)
-  const gap = 0.02
-  const start = -Math.PI / 2
+  // 尺寸：外径占满画布宽度，内孔 78（外径的 0.70），环带宽度 34 ≈ 0.30R。
+  //
+  // 2026-12-03 调细过一次：原内孔 62（环带 50，占半径 45%），真机看太厚，
+  // 像一块实心饼被挖了个小洞，而不是环。0.70 是常见 donut 的比例——
+  // 再细下去（>0.8）小占比的块会薄成一条线，认不出颜色。
+  const rMax = 112
+  const r0 = 78
   const byWord = new Map(props.points.map((point) => [point.word, point]))
   const clamp01 = (value: number): number => Math.max(0, Math.min(1, Number.isFinite(value) ? value : 0))
-  /**
-   * **角度按数值分配**：谁大谁占得多，合起来正好一整圈，所以环永远是满的。
-   *
-   * 之前我做的是"角度等分、只让半径变长"——那是另一种图，看着就是每块一样宽、
-   * 剩下的槽位空着（用户两次点出这件事："色块没有铺满整个圆环"）。
-   * 代价：角度会随数值变化重排，不再有"同一情绪永远在同一格"的可比性，
-   * 换来的是他要的观感。
-   */
-  const total = words.reduce((sum, word) => sum + clamp01(byWord.get(word)?.strength ?? 0), 0)
+  const strengthOf = (word: string): number => clamp01(byWord.get(word)?.strength ?? 0)
+  const words = props.words.length > 0 ? props.words : props.points.map((point) => point.word)
+  // 只有真在场的才占角度。零强度的词不画——它们不是"零宽的一块"，是"没有这一块"。
+  const present = words.filter((word) => strengthOf(word) >= 0.02)
 
   /**
-   * 一个词的说明文字。扇区与它的标签**共用同一份**——
-   * 用户明确说过"悬浮在文字上没有任何显示"，所以标签也必须挂同一组说明。
+   * 一个词的说明文字。扇区与图例**共用同一份**——
+   * 用户明确说过"悬浮在文字上没有任何显示"，所以两处都要挂同一组说明。
    */
   const linesOf = (word: string): string[] => {
     const point = byWord.get(word)
-    const strength = clamp01(point?.strength ?? 0)
+    const strength = strengthOf(word)
+    const total = present.reduce((sum, item) => sum + strengthOf(item), 0)
+    const share = total <= 0 ? 0 : Math.round((strength / total) * 100)
     return [
       `${word}　强度 ${strength.toFixed(2)}`,
       point?.inner === undefined || point.inner === '' ? '' : point.inner,
+      `在现在的情绪里占 ${share}%。`,
       strength >= 0.02
         ? point?.because === undefined || point.because === ''
           ? '为什么这么高：这一条是升级前点起来的，当时没记下缘由。'
@@ -461,130 +476,60 @@ function RoseChart(props: {
   }
 
   const parts: unknown[] = []
-  // 第一遍：画扇区，同时把"要标标签的"收集起来——标签位置得整体避让，不能边算边放
-  const labels: {
-    index: number
-    word: string
-    strength: number
-    side: -1 | 1
-    x: number
-    y: number
-    from: [number, number]
-  }[] = []
+  const total = present.reduce((sum, word) => sum + strengthOf(word), 0)
+  const start = -Math.PI / 2
+
+  // 整圈连续：每块的角度 = 占比 × 2π，块与块首尾相接，**不留缝**（留缝就成了断条）。
   let cursor = start
-  words.forEach((word, index) => {
-    const strength = clamp01(byWord.get(word)?.strength ?? 0)
-    const span = total <= 0 ? 0 : (strength / total) * Math.PI * 2
-    // 没数值的情绪不占角度（它没有强度，占一格就等于替它编了一个份额）
-    if (span <= 0.0005) return
-    const a0 = cursor + gap / 2
-    const a1 = cursor + span - gap / 2
-    cursor += span
-    const end = Math.max(a1, a0 + 0.002) // 极窄的扇区也要留一丝可见的边
-    const mid = (a0 + end) / 2
+  present.forEach((word, index) => {
+    const share = total <= 0 ? 0 : strengthOf(word) / total
+    const a0 = cursor
+    const a1 = cursor + share * Math.PI * 2
+    cursor = a1
+    // 最后一块直接收到起点上：浮点累积会让它和第一块之间留一道几十分之一度的缝，
+    // 缩放之后就是一条可见的白线。
+    const end = index === present.length - 1 ? start + Math.PI * 2 : a1
+    if (end - a0 <= 0.0005) return
     parts.push(
       h('path', {
-        key: `s${index}`,
+        key: `arc${index}`,
         d: ringSector(cx, cy, r0, rMax, a0, end),
         fill: emotionColor(word),
         ...hoverTip(linesOf(word)),
       }),
     )
-    // **每个有数值的都标**：之前砍到"最强 6 个 + 强度 ≥0.12"，于是有几块没标签（用户点出来了）
-    const side: -1 | 1 = Math.cos(mid) >= 0 ? 1 : -1
-    labels.push({
-      index,
-      word,
-      strength,
-      side,
-      x: cx + side * (rMax + 30),
-      y: cy + Math.sin(mid) * (rMax + 10),
-      from: [cx + Math.cos(mid) * (rMax + 3), cy + Math.sin(mid) * (rMax + 3)],
-    })
   })
 
-  // 第二遍：同侧标签按 y 排序后强制最小间距（角度接近的几根不推开会叠成一坨），再画引线
-  for (const side of [-1, 1] as const) {
-    const group = labels.filter((label) => label.side === side).sort((a, b) => a.y - b.y)
-    const MIN_GAP = 23
-    for (let i = 1; i < group.length; i += 1) {
-      const prev = group[i - 1] as (typeof group)[number]
-      const cur = group[i] as (typeof group)[number]
-      if (cur.y - prev.y < MIN_GAP) cur.y = prev.y + MIN_GAP
-    }
-    for (const label of group) {
-      const y = Math.max(16, Math.min(hgt - 8, label.y))
-      const elbowX = cx + label.side * (rMax + 12)
-      // 引线：扇区外缘 → 拐点 → 标签前的一小段横线。没有它，读者不知道这个标签属于哪块
-      parts.push(
-        h('path', {
-          key: `g${label.index}`,
-          d:
-            `M ${label.from[0].toFixed(1)} ${label.from[1].toFixed(1)} ` +
-            `L ${elbowX.toFixed(1)} ${y.toFixed(1)} ` +
-            `L ${(label.x - label.side * 5).toFixed(1)} ${y.toFixed(1)}`,
-          fill: 'none',
-          stroke: 'rgba(150,150,160,0.4)',
-          strokeWidth: 1,
-        }),
-      )
-      parts.push(
-        h(
-          'text',
-          {
-            key: `t${label.index}`,
-            x: label.x,
-            y: y + 3,
-            // 字号按 viewBox 单位给：图会被缩放到卡片宽，所以要比"屏幕目标字号"大一号。
-            // 12 号 + 深灰（#6b7280）：图缩到 320 宽之后，15 号会把标签挤到圆外。
-            fontSize: 12,
-            fill: '#6b7280',
-            textAnchor: label.side > 0 ? 'start' : 'end',
-            ...hoverTip(linesOf(label.word)),
-          },
-          `${label.word} ${label.strength.toFixed(2)}`,
-        ),
-      )
-    }
-  }
-
-  const top = props.points.reduce<{ word: string; strength: number } | null>(
-    (best, point) => (best === null || point.strength > best.strength ? point : best),
-    null,
-  )
-  // 内孔直径就 44px：只写"词名 + 数值"两行刚好填满；写"最强 焦虑 0.94"会横着顶出孔外
-  parts.push(
+  // 图例：在圆**上方**（用户那张图就是这样），色点 + 名称，横排自动换行。
+  // 不带数值——数值在悬浮说明里，图例只负责"这块颜色是哪个词"。
+  const legend = present.map((word) =>
     h(
-      'text',
-      { key: 'c1', x: cx, y: cy - 3, fontSize: 19, fill: '#4b5563', textAnchor: 'middle' },
-      top === null ? '平静' : top.word,
+      'span',
+      { key: `lg${word}`, style: S.legendItem, ...hoverTip(linesOf(word)) },
+      h('span', { key: 'd', style: { ...S.legendDot, background: emotionColor(word) } }),
+      h('span', { key: 'n', style: S.legendName }, word),
     ),
   )
-  // 中心只写词名：数值在它自己的标签上已经有一次了，同一个数写两遍只是噪音
-  if (top !== null) {
-    parts.push(
-      h(
-        'text',
-        { key: 'c2', x: cx, y: cy + 18, fontSize: 11, fill: '#9ca3af', textAnchor: 'middle' },
-        '最强',
-      ),
-    )
-  }
 
   // 外面套一层 `aspect-ratio` 容器：它的高度由宽度和这个比例算出来，
   // 里面的 SVG 用 width/height 100% 填满。之前直接给 svg 设 `height: auto`，
   // 宿主里没按 viewBox 换算，结果图只渲染出 430×260、四周全是空白。
   return h(
     'div',
-    { key: 'rose', style: { width: '100%', aspectRatio: `${w} / ${hgt}`, margin: '4px 0 6px' } },
+    { key: 'ring' },
+    legend.length === 0 ? null : h('div', { key: 'legend', style: S.legend }, ...legend),
     h(
-      'svg',
-      {
-        viewBox: `0 0 ${w} ${hgt}`,
-        preserveAspectRatio: 'xMidYMid meet',
-        style: { display: 'block', width: '100%', height: '100%' },
-      },
-      ...parts,
+      'div',
+      { key: 'canvas', style: { width: '100%', aspectRatio: `${w} / ${hgt}`, margin: '2px 0 4px' } },
+      h(
+        'svg',
+        {
+          viewBox: `0 0 ${w} ${hgt}`,
+          preserveAspectRatio: 'xMidYMid meet',
+          style: { display: 'block', width: '100%', height: '100%' },
+        },
+        ...parts,
+      ),
     ),
   )
 }
@@ -821,69 +766,6 @@ function dayOf(at: number): string {
   return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`
 }
 
-/** 时间戳 → `11-06 13:23`（要的是"它这条是不是刚写的"，精确到分钟就够）。 */
-function clockOf(at: number): string {
-  if (!Number.isFinite(at) || at <= 0) return ''
-  const date = new Date(at)
-  const pad = (value: number): string => (value < 10 ? `0${value}` : String(value))
-  return `${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`
-}
-
-/**
- * 「当前想法」卡里内心记录那一段的小标题。
- *
- * 说「最近一次」而不是「这一轮」：`state.thought` 存的是它**最近**写下的那一条，
- * 可能已经是几天前的了（原来的小标题写"它这一轮的"，等于在骗读者）。
- * 拿不到时间就只说"它写下的"——不知道就说不知道，不编。
- */
-function thoughtTitle(view: MindView): string {
-  const stamp = clockOf(typeof view.thoughtAt === 'number' ? view.thoughtAt : 0)
-  return stamp === '' ? '它写下的内心记录' : `它最近一次写下的内心记录（${stamp}）`
-}
-
-/**
- * 环形图。
- *
- * 用 `stroke-dasharray` 拼弧：每个扇区画成一个圆，只让其中一段显形。
- * 比手算 `path` 的弧线坐标短得多，也不会在 100% 和 0% 这两个极端上画歪。
- */
-function Donut(props: {
-  slices: { label: string; value: number; color: string }[]
-  center?: string
-  size?: number
-}): unknown {
-  const size = typeof props.size === 'number' ? props.size : 132
-  const stroke = 13
-  const radius = (size - stroke) / 2
-  const circumference = 2 * Math.PI * radius
-  const total = props.slices.reduce((sum, slice) => sum + Math.max(0, slice.value), 0)
-
-  let carried = 0
-  const arcs = props.slices.map((slice, index) => {
-    const length = total > 0 ? (Math.max(0, slice.value) / total) * circumference : 0
-    const arc = h('circle', {
-      key: `arc${index}`,
-      cx: size / 2,
-      cy: size / 2,
-      r: radius,
-      fill: 'none',
-      stroke: slice.color,
-      strokeWidth: stroke,
-      strokeDasharray: `${length} ${Math.max(0, circumference - length)}`,
-      strokeDashoffset: -carried,
-    })
-    carried += length
-    return arc
-  })
-
-  return h(
-    'div',
-    { style: { ...S.donutWrap, width: size, height: size } },
-    h('svg', { key: 'svg', width: size, height: size, viewBox: `0 0 ${size} ${size}`, style: { transform: 'rotate(-90deg)' } }, ...arcs),
-    h('div', { key: 'center', style: S.donutCenter }, props.center ?? ''),
-  )
-}
-
 /**
  * 一根横条：`value` 落在 `[min, max]` 上的位置。
  *
@@ -1024,41 +906,29 @@ function MemoryRow(props: { entry: MemoryRowView }): unknown {
 }
 
 /** 折叠组下面那句说明：同一档含义只在这里说一次。 */
-// 这些是给人看的说明，不是字段解释：一律用"项目/会话/关于你"这些日常说法，
+// 这些是给人看的说明，不是字段解释：一律用"会话/这一段"这些日常说法，
 // 不出现"工作区""老档案""scope"这种内部词。
 const FOLD_NOTE: Record<MemoryGroupView['scope'], string> = {
-  here: '只在这个项目里成立，换个项目就不带过去。',
-  unknown: '很早以前记的，那时候还不分项目，所以哪儿都看得见——但别当成"关于你"的。',
-  ungrouped: '来自一个没有选项目的会话，跟别的会话里说过的不是一回事，所以单独列。',
-  global: '跟项目无关的事（关于"你"的偏好），在哪个项目里都成立。',
-  other: '别的项目里说过的话，看得见，但不带过来。',
+  here: '这一段对话里记下的（只增不改）。',
+  elsewhere: '别的会话里记下的，看得见，但不是这一段说过的话。',
 }
 
 /**
  * 一组记忆的组头该写什么。
  *
- * 用户两次点过同一件事：光看标题不知道这些记忆是哪个工作区的。所以这里的规矩是
- * **每一组都要自己说清出处**：
- *  · 绑了工作区的组，标题就是那个项目路径；别的项目再加一个「其他项目」徽标。
- *  · 未分组会话的组，标题是**那个会话的名字**（拿 `sessionId` 去会话列表里查），
- *    再挂「会话未分组」徽标说明它凭什么单独成组。查不到标题就写 `会话 xxxxxx`，不编。
- *  · 老档案与全局各有自己的徽标，含义见 `FOLD_NOTE`。
- *
- * 标题与徽标都在这里算，调用处只负责传 `ctx`：两处折叠（当前想法 / 记忆）必须一致。
+ * 2026-11-26：记忆只有一棵树（工作区 1:N 会话，会话 1:N 记忆），所以分组就是会话。
+ * 组标题 = 把那个会话的名字查出来（`sessionTitle`），查不到就用短 id，**不编**。
+ * 「早先的」那一组是迁移时归位的旧条目（它们没有会话可归属），如实标出来。
  */
 function groupHeadOf(
   ctx: ClientCtx | undefined,
   group: MemoryGroupView,
 ): { title: string; badge?: string } {
-  if (group.scope === 'ungrouped') {
-    const id = group.sessionId
-    const title = id === undefined ? group.label : (sessionTitle(ctx, id) ?? `会话 ${id.slice(0, 8)}`)
-    return { title, badge: '会话未分组' }
-  }
-  if (group.scope === 'unknown') return { title: group.label, badge: '早于工作区绑定' }
-  if (group.scope === 'other') return { title: group.label, badge: '其他项目' }
-  if (group.scope === 'global') return { title: group.label, badge: '跨项目' }
-  return { title: group.label }
+  if (group.scope === 'here') return { title: '这一段', badge: '当前会话' }
+  // 迁移时归到 `legacy` 会话的那批：标题由宿主给成「早先的」，这里只补徽标。
+  if (group.key === 'legacy') return { title: group.label, badge: '早先的' }
+  const title = sessionTitle(ctx, group.key) ?? `会话 ${group.label}`
+  return { title, badge: '别的会话' }
 }
 
 /**
@@ -1346,30 +1216,10 @@ function MindPage(props: { sessionId?: string; ctx?: ClientCtx }): unknown {
               `最强 ${strongest.word} ${strongest.strength.toFixed(2)}`,
             ),
       ),
-      // ── 行动卡（2026-11-23 第三期）：先给人看"它打算干什么" ──
-      // 这一段原来只有情绪与心境——读者知道它什么心情，但不知道它在做什么。
-      view.nextAction === undefined && view.blocker === undefined && view.intent === undefined
-        ? null
-        : h(
-            'div',
-            { key: 'action-card', style: S.actionCard },
-            h('span', { key: 'l', style: S.actionLabel }, '它在做什么'),
-            h(
-              'div',
-              { key: 'b', style: S.actionBody },
-              view.intent === undefined || view.intent === null
-                ? null
-                : h('div', { key: 'i' }, view.intent),
-              view.nextAction === undefined || view.nextAction === null
-                ? h('span', { key: 'none', style: S.sub }, '还没写下下一步。')
-                : h('div', { key: 'n' }, `下一步：${view.nextAction}`),
-              view.blocker === undefined || view.blocker === null
-                ? null
-                : h('div', { key: 'bk', style: S.actionBlocker }, `卡在哪：${view.blocker}`),
-            ),
-          ),
+      // 2026-11-29：「行动卡」（它在做什么 / 下一步 / 卡在哪）删了——
+      // 那三行来自思想层，而思想层整个砍掉（用户裁定：只留人设与记忆两块）。
       points.length > 0
-        ? h(RoseChart, { key: 'rose', words: view.emotionWords ?? [], points: view.emotions })
+        ? h(RingChart, { key: 'ring', words: view.emotionWords ?? [], points: view.emotions })
         : h('p', { key: 'calm', style: S.sub }, '此刻没有情绪在。'),
       view.mood === undefined
         ? h('p', { key: 'stale', style: S.hint }, STALE_HOST)
@@ -1408,16 +1258,19 @@ function MindPage(props: { sessionId?: string; ctx?: ClientCtx }): unknown {
                 '能不能推动局面：连着失败、被驳回会压低它；自己把问题修好、事情推进会抬高它。',
               ],
             }),
-            h(Bar, {
-              key: 't',
-              name: '张力',
-              value: view.tension,
-              tip: [
-                `张力（0～1）：心里搁着没解决的事。现在是 ${view.tension.toFixed(2)}。`,
-                '有事悬着它就高；回合正常收束时会自己降一点。它和情绪是两条线——',
-                '情绪是"感觉"，张力是"还没落地的事"。',
-              ],
-            }),
+            // 2026-11-29：「张力」那条删了——它读的是思想层的 `tension`，那一层整个砍掉。
+            // 2026-12-02：换成**这一轮的档位**。它不是思想层的张力，而是注入里那句话的来源
+            // （`tensionOf` 算出来的紧/松），所以它才是"它现在会怎么跟我说话"的答案。
+            h(
+              'div',
+              { key: 'tension', style: S.tensionRow },
+              h('span', { key: 'l', style: S.tensionLabel }, '这一轮'),
+              h(
+                'span',
+                { key: 'v', style: Object.assign({}, S.tensionValue, { opacity: view.tension === 'normal' ? 0.55 : 1 }) },
+                tensionTextOf(view.tension),
+              ),
+            ),
           ),
     )
 
@@ -1428,10 +1281,10 @@ function MindPage(props: { sessionId?: string; ctx?: ClientCtx }): unknown {
     // 出厂基线不进档案（见 types.ts：「出厂基线不在档案里」），所以画的是 0.5 这条出厂线
     // 加允许漂移带，**不编一个"档案基线"**。
     const voice = view.voice
-    // 它自己写的人设自述（`inner_note` 的 selfPortrait）。没写过就是 null——
-    // 那时注入侧走规则兜底，这里如实说"还没写过"，不编一段出来。
-    const portrait = view.selfPortrait ?? null
-    const portraitDays = portrait === null ? 0 : Math.floor((Date.now() - portrait.at) / 86_400_000)
+    // 人格文档（2026-12-01 由 `selfPortrait` 换过来）。没写过就是 null——
+    // 那时注入侧走六轴兜底，这里如实说"还没写过"，不编一段出来。
+    const doc = view.document ?? null
+    const docDays = doc === null ? 0 : Math.floor((Date.now() - doc.at) / 86_400_000)
     const personaCard = h(
       'section',
       { key: 'persona', style: { ...S.card, marginTop: 0 } },
@@ -1588,28 +1441,31 @@ function MindPage(props: { sessionId?: string; ctx?: ClientCtx }): unknown {
           'p',
         ),
       ),
-    )
-
-    /** 「它怎么看自己」那块（文字），给「记忆」页用。 */
-    const portraitCard =
-      portrait === null
+      // ── 「我是谁」：人格文档全文（2026-12-01 由一段自述换成一份文档）──
+      //
+      // 它一直是**人设**的东西（变化以天/月计），跟上面那六条轴同一个家。
+      // 现在它是分小节的 Markdown，所以必须 `pre-wrap`——HTML 默认把换行折成空格，
+      // 那份文档一旦被折成一行，面板上就没法读了（这也正是内核那边不再压平换行的原因）。
+      h('h3', { key: 'ph', style: S.groupTitle }, '我是谁'),
+      doc === null
         ? h(
             'p',
-            { key: 'portrait-empty', style: S.sub },
-            '它还没写过"我是谁"。注入里用的是按六条轴拼出来的规则文案。',
+            { key: 'doc-empty', style: S.sub },
+            '它还没写过"我是谁"。注入里用的是按六条轴拼出来的兜底文案——敲 `/mind init` 可以让它问几个问题再写一份。',
           )
+        : h('pre', { key: 'pt', style: S.doc }, doc.text),
+      doc === null
+        ? null
         : h(
-            'div',
-            { key: 'portrait' },
-            h('h3', { key: 'ph', style: S.groupTitle }, '它怎么看自己'),
-            h('p', { key: 'pt', style: S.body }, portrait.text),
-            h(
-              'p',
-              { key: 'pn', style: S.sub },
-              portraitDays <= 0 ? '今天写的' : `${portraitDays} 天前写的`,
-              portraitDays > 7 ? '——已经一周了，要是它变了就该重写一段' : '',
-            ),
-          )
+            'p',
+            { key: 'pn', style: S.sub },
+            // 来源必须写出来：`user` 意味着模型改不动它，这是用户看得见的一处实际差别
+            doc.source === 'user' ? '你定的' : doc.source === 'generated' ? '生成的' : '它自己写的',
+            '｜',
+            docDays <= 0 ? '今天' : `${docDays} 天前`,
+            doc.evidence.length > 0 ? `｜依据 ${doc.evidence.length} 条记忆` : '',
+          ),
+    )
 
     // ⚠️ 这里原来有一块「候选自我认知」（`voiceTraits`）。
     // 2026-11-23 删掉：那批东西是**从它自己说的话里提炼**的（`observeSelfStatement`），
@@ -1624,85 +1480,15 @@ function MindPage(props: { sessionId?: string; ctx?: ClientCtx }): unknown {
     // 现在用 `auto-fit` 网格：宽屏一行两个，窄屏自己折成一列。
     tabData.push(h('div', { key: 'grid', style: S.chartGrid }, nowCard, personaCard))
 
-    // ── ③ 内心记录：**文字**，归「记忆」页 ──
-    //
-    // 「想法」这个 tab 2026-11-24 就删掉了。2026-11-25 按用户的话再分一次类：
-    // 「数据」页只放数值与图表，「记忆」页放所有**文字**——内心记录、自述、动作日志、
-    // 长期记忆、日记。
-    tabMemory.push(
-      h(
-        'section',
-        { key: 'mind', style: S.card },
-        h('h2', { key: 'h', style: S.cardTitle }, '内心记录'),
-        h(
-          'p',
-          { key: 'sub', style: S.sub },
-          '都是它自己写下来的，不会抄你的原话。每次说话都会带上。',
-        ),
-        h('h3', { key: 'th', style: S.groupTitle }, thoughtTitle(view)),
-        // 行动卡：把它写下的"下一步 / 卡在哪"摆出来。
-        // 这两条是 2026-11-23 新加的，`linesOf('思想')` 里还没有它们（那是 core 的措辞），
-        // 而它们在注入里是**最有用**的两行，面板上不该看不见。
-        view.nextAction === undefined || view.nextAction === null
-          ? null
-          : h('p', { key: 'na', style: S.actionLine }, `下一步：${view.nextAction}`),
-        view.blocker === undefined || view.blocker === null
-          ? null
-          : h('p', { key: 'bk', style: { ...S.actionLine, ...S.actionBlocker } }, `卡在哪：${view.blocker}`),
-        h('ul', { key: 'u', style: S.list }, ...asLines(linesOf('思想'), 't')),
-      ),
-    )
 
-    // 「它怎么看自己」紧跟在内心记录后面：都是**它自己写的字**，放在一起读才连贯
-    if (portraitCard !== null) tabMemory.push(h('section', { key: 'portrait-card', style: S.card }, portraitCard))
+    // 2026-11-29：「内心记录」与「做过什么（动作日志）」两块删了——
+    // 它们画的是思想层（intent / nextAction / blocker / metaNote）与动作日志，
+    // 而这两层整个砍掉（用户裁定：只做人设与记忆两块）。
+    // 「它怎么看自己」不属于这里，它搬去了「人设」页（自述本来就是人设的东西）。
 
-    // ── ③b 本会话日记：进「记忆」tab 最后一块（它就是"这一段做过什么"）──
-    const diary = view.sessionMemory ?? []
-
-    // ── ④ 记忆页的三块，顺序按"问什么"排（2026-11-24 重排）──
-    //
-    //  1. 做过什么（动作日志）——"它到底动过哪些手"，最该先看到，且**不可变**
-    //  2. 长期记忆（跨会话库）  ——"它记得哪些规矩与事实"，不注入、只能查
-    //  3. 本会话日记            ——"这一段发生过什么"，最流水账，收在最下面
-    //
-    // 以前日记夹在中间、动作日志在最后：读者先看到一堆流水账，最该看的"做过什么"要滚到底。
-    const actions = view.actions ?? []
-    tabMemory.push(
-      h(Fold, {
-        key: 'actions',
-        id: 'actions',
-        title: '做过什么（动作日志）',
-        count: actions.length,
-        note:
-          '不可变：写进去就不改。要推翻它是另记一条，而不是把这条改掉——'
-          + '这样"当时做了什么"和"现在认为什么"才分得开。它不注入上下文，只能靠查。',
-        // 少的时候直接摊开（就那几条，折叠起来等于藏起来）；多了才收
-        defaultOpen: actions.length > 0 && actions.length <= 3,
-        children:
-          actions.length > 0
-            ? actions
-                .slice(-12)
-                .reverse()
-                .map((item, index) =>
-                  h(
-                    'div',
-                    { key: `a${index}`, style: S.actionItem },
-                    h('div', { key: 'w', style: S.actionWhat }, item.what),
-                    h('div', { key: 'y', style: S.sub }, `为什么：${item.why}`),
-                    h('div', { key: 'v', style: S.sub }, `怎么验的：${item.verify}`),
-                    h('div', { key: 'i', style: S.sub }, `影响面：${item.impact}`),
-                  ),
-                )
-            : [h('p', { key: 'none', style: S.sub }, '还没记过。它在真干了活之后会用 inner_note 记一条（四要素齐全才记）。')],
-      }),
-    )
-
-    const kindSlices = view.memoryKinds.map((item, index) => ({
-      label: item.label,
-      value: item.count,
-      color: PIE_COLORS[index % PIE_COLORS.length],
-    }))
-    const kindTotal = kindSlices.reduce((sum, slice) => sum + slice.value, 0)
+    // 总数就算一下（不再为画饼准备颜色）。`memoryKinds` 仍然是中枢给的权威分类，
+    // 面板只是这一版不再用它画图——哪天要在「数据」页画种类分布，直接拿它画就行。
+    const kindTotal = view.memoryKinds.reduce((sum, item) => sum + item.count, 0)
 
     tabMemory.push(
       h(
@@ -1712,31 +1498,31 @@ function MindPage(props: { sessionId?: string; ctx?: ClientCtx }): unknown {
         h(
           'p',
           { key: 'sub', style: S.sub },
-          '这些不会自动带上，它想用会自己去翻。「当前想法」里够重要的会搬到这里——同一条只在一处。',
+          '一条记忆只属于写下它的那一段对话。这些不会自动带上，它想用会自己去翻。',
         ),
-        kindSlices.length > 0
+        // 记忆种类**不画成饼**（2026-11-28）。
+        //
+        // 原来这里是个环图：每类记忆占多少度。但它回答的问题是"各类各占多少"，
+        // 而人看这一页问的是"它记得什么"——种类根本不是这一页的重点，
+        // 而且"记忆"这一页按约定只放文字（图表都在「数据」页），
+        // 一个饼摆在这里既占地方又破了规矩。
+        //
+        // 现在只留一句真话：一共几条、分在几段对话里。要数量就看 `/mind` 那些行，
+        // 要内容就看下面——中间不再隔一张图。
+        view.longGroups.length > 0
           ? h(
-              'div',
-              { key: 'pie', style: S.pieRow },
-              h(Donut, { key: 'd', slices: kindSlices, center: `${kindTotal} 条`, size: 116 }),
-              h(
-                'ul',
-                { key: 'lg', style: S.pieLegend },
-                ...kindSlices.map((slice, index) =>
-                  h(
-                    'li',
-                    { key: `k${index}`, style: S.pieLegendItem },
-                    h('span', { key: 'dot', style: { ...S.dot, background: slice.color } }),
-                    h('span', { key: 'name' }, slice.label),
-                    h('span', { key: 'val', style: S.pieValue }, String(slice.value)),
-                  ),
-                ),
-              ),
+              'p',
+              { key: 'stat', style: S.hint },
+              `共 ${kindTotal} 条，分在 ${view.longGroups.length} 段对话里。`,
             )
-          : h('p', { key: 'none', style: S.sub }, '还没有记下任何事。'),
-        // 每组一个折叠（默认只展开第一组）：库里的分组一多，全铺开就是一屏流水账
+          : h('p', { key: 'none', style: S.sub }, '它还没记下什么。'),
+        // 每组一个折叠：
+        //   · 这一段**全展开**——它是"这一段说过什么"，用户十有八九就是来看它；
+        //   · 别处**只展开条数最多的那一个**，其余收起。全收起来会让人以为"别处没有"，
+        //     全铺开又是一屏流水账。
         ...view.longGroups.map((group, index) => {
           const groupHead = groupHeadOf(ctx, group)
+          const firstOther = view.longGroups.findIndex((item) => item.scope === 'elsewhere')
           return h(Fold, {
             key: `g${index}`,
             id: `lg${index}`,
@@ -1744,7 +1530,7 @@ function MindPage(props: { sessionId?: string; ctx?: ClientCtx }): unknown {
             count: group.count,
             ...(groupHead.badge === undefined ? {} : { badge: groupHead.badge }),
             note: FOLD_NOTE[group.scope],
-            defaultOpen: index === 0,
+            defaultOpen: group.scope === 'here' || index === firstOther,
             children: [
               ...(group.count > group.entries.length
                 ? [h('p', { key: 'more', style: S.foldNote }, `下面只列了前 ${group.entries.length} 条`)]
@@ -1759,43 +1545,21 @@ function MindPage(props: { sessionId?: string; ctx?: ClientCtx }): unknown {
         }),
       ),
     )
-
-    // 第三块：本会话日记（最流水账，收在最下面，默认收起）
-    //
-    // 为什么单独一张：它的更新方式和别的层不一样——只往后加、永不改写旧条目，
-    // 所以"这条为什么改不了"必须写在它自己身上，混进别的卡就解释不清。
-    tabMemory.push(
-      h(Fold, {
-        key: 'diary',
-        id: 'diary',
-        title: '本会话日记',
-        count: diary.length,
-        note:
-          '这段对话的流水账：只往后加、不改旧条目。换个会话就看不到；'
-          + '别的会话的日记它也能翻，但要它主动去查。',
-        defaultOpen: false,
-        children:
-          diary.length > 0
-            ? [
-                h(
-                  'ul',
-                  { key: 'u', style: S.memList },
-                  ...diary.map((entry, index) => h(MemoryRow, { key: `e${index}`, entry })),
-                ),
-              ]
-            : [h('p', { key: 'none', style: S.sub }, '它还没写日记。攒够一段、或者这段对话结束时才会写。')],
-      }),
-    )
   }
 
   // 刻度说明改成标题右侧那个小问号了（常驻一张"数值怎么读"卡太长，也没人愿意每次往下翻）。
   // 浮层必须是**页面根部的最后一个孩子**：留在卡片里会被卡片的层叠上下文压住，
   // 于是"显示在饼状图下方"（真机上就是这样）。见 `tipLayer` 上面的说明。
   const TAB_LIST = [
-    // 两页（2026-11-25 用户定的分法）：
-    //   「数据」= 数值与图表（情绪环形图、心境三条、性格五维、六轴雷达）
-    //   「记忆」= 所有文字（内心记录、它怎么看自己、做过什么、长期库、日记）
-    { id: 'data', label: '数据', items: tabData },
+    // 两页（2026-12-02 重定）：插件只有两块——人设与记忆，所以页面就按这两块分。
+    //
+    // 旧的「数据」页是"数值与图表"，那是按**格式**分页（数字一页、文字一页）；
+    // 但用户打开面板问的是"它是谁""它记得什么"，那是按**内容**分页。格式分法会让
+    // 「我是谁」这种纯文字的人设卡落在"数据"页里，读起来莫名其妙。
+    //
+    //   「人设」= 它现在什么样 + 它是谁 + 它是个什么样的人 + 它怎么说话
+    //   「记忆」= 它记得什么
+    { id: 'persona', label: '人设', items: tabData },
     { id: 'memory', label: '记忆', items: tabMemory },
   ]
   const current = TAB_LIST.find((item) => item.id === tab) ?? (TAB_LIST[0] as (typeof TAB_LIST)[number])
@@ -1921,6 +1685,23 @@ const S: Record<string, Record<string, unknown>> = {
   head: { margin: '0 0 14px' },
   title: { margin: '0 0 4px', fontSize: '18px', fontWeight: 600 },
   sub: { margin: 0, opacity: 0.6, fontSize: '12px' },
+  /**
+   * 人格文档正文。
+   *
+   * 用 `<pre>` + `whiteSpace: pre-wrap`：那份文本是分小节写的，换行本身就是信息。
+   * 用 `font: inherit` 是故意的——它不该被读成"代码"，只是需要保留换行。
+   */
+  doc: {
+    margin: '6px 0 0',
+    padding: 0,
+    whiteSpace: 'pre-wrap',
+    fontFamily: 'inherit',
+    fontSize: '13px',
+    lineHeight: 1.65,
+    color: 'inherit',
+    background: 'transparent',
+    border: 'none',
+  },
   card: {
     marginTop: '12px',
     padding: '14px 16px',
@@ -1963,26 +1744,24 @@ const S: Record<string, Record<string, unknown>> = {
     overflow: 'hidden',
   },
 
-  // ── 图表：饼 + 条 ──────────────────────────────────────────────
-  pieRow: { display: 'flex', alignItems: 'center', gap: '16px', flexWrap: 'wrap', margin: '4px 0 2px' },
-  donutWrap: { position: 'relative', flex: '0 0 auto' },
-  donutCenter: {
-    position: 'absolute',
-    inset: 0,
-    display: 'flex',
-    alignItems: 'center',
-    justifyContent: 'center',
-    textAlign: 'center',
-    padding: '0 16px',
-    fontSize: '12px',
-    fontWeight: 600,
-    opacity: 0.85,
-  },
-  pieLegend: { listStyle: 'none', margin: 0, padding: 0, display: 'grid', gap: '4px', flex: '1 1 150px', fontSize: '12px' },
-  pieLegendItem: { display: 'flex', alignItems: 'center', gap: '7px', opacity: 0.9 },
-  pieValue: { marginLeft: 'auto', opacity: 0.6, fontVariantNumeric: 'tabular-nums' },
-  dot: { width: '9px', height: '9px', borderRadius: '50%', display: 'inline-block', flex: '0 0 auto' },
+  // ── 图表：条 ──────────────────────────────────────────────
+  // 饼图那套样式（pieRow / donutWrap / donutCenter / pieLegend / pieLegendItem /
+  // pieValue / dot）2026-11-28 一起删了：`Donut` 与唯一那处饼图（记忆种类）都撤掉，
+  // 剩下的调用点为零。留着它们是"看不出门道的死代码"，下次谁改布局还得猜它们起不起作用。
   bars: { display: 'grid', gap: '9px', marginTop: '12px' },
+  // 图例（圆上方）：色点 + 名称，横排自动换行，窄了就折行。
+  // 不用网格：网格会强行对齐成列，而这里只是几个短词，横排一行放得下更自然。
+  legend: {
+    display: 'flex',
+    flexWrap: 'wrap',
+    justifyContent: 'center',
+    alignItems: 'center',
+    gap: '4px 14px',
+    marginBottom: '2px',
+  },
+  legendItem: { display: 'inline-flex', alignItems: 'center', gap: '5px', minWidth: 0 },
+  legendDot: { flex: '0 0 auto', width: '10px', height: '10px', borderRadius: '2px' },
+  legendName: { fontSize: '11.5px', opacity: 0.72, whiteSpace: 'nowrap' },
   // 行动卡：这是「此刻」最上面那块，读者先看"它在干什么"再看"它心情如何"
   actionCard: {
     display: 'grid',
@@ -2158,6 +1937,15 @@ const S: Record<string, Record<string, unknown>> = {
     border: '1px solid var(--dsw-alias-border-l1, rgba(0,0,0,0.10))',
   },
   setBar: { display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap', marginTop: '14px' },
+  // 按钮条靠右：主动作（保存）在最右，破坏性的在它左边。设置面板的通用习惯。
+  setBarRight: { display: 'flex', alignItems: 'center', justifyContent: 'flex-end', gap: '10px', flexWrap: 'wrap', marginTop: '14px' },
+  // 危险按钮（重置 / 清空）：红字描边，不实心——实心红块在设置页里太重，
+  // 而这两个按下去不可逆，用"描边"提示它和保存不是一类动作就够了。
+  setBtnDanger: {
+    background: 'transparent',
+    color: 'var(--dsw-alias-state-error-primary, #c0392b)',
+    border: '1px solid var(--dsw-alias-state-error-primary, rgba(192, 57, 43, 0.5))',
+  },
   setBtn: {
     padding: '6px 14px',
     borderRadius: '8px',
@@ -2183,6 +1971,44 @@ const S: Record<string, Record<string, unknown>> = {
   // 分组不套卡片：卡片套卡片是"自己设计一套版式"，而用户要的是**和通用设置一样**——
   // 组标题 + 一行说明 + 若干行字段，行间一条细线就够了。
   setGroup: { marginTop: '22px' },
+  // 总控制那一组没有标题：它只有一个开关，「总控制」三个字就是那一行自己的标签。
+  // 所以间距比其它组紧一点——它该看起来像"这一页的门"，不像"一个分组"。
+  setGroupBare: { marginTop: '4px' },
+  // 底部重置区：不需要子标题（用户明确说过），所以这里只有一条分隔线 + 右对齐的按钮。
+  // 分隔线是「走到这一页尽头了」的唯一信号——一个孤零零的红按钮本身就能读懂。
+  setDangerZone: {
+    marginTop: '34px',
+    paddingTop: '18px',
+    borderTop: '1px solid var(--dsw-alias-border-l2, rgba(0,0,0,0.14))',
+  },
+  // 组内动作行（例如记忆组末尾的「清空全部记忆」）：右对齐，跟字段行拉开一点。
+  setRowActions: { display: 'flex', justifyContent: 'flex-end', marginTop: '12px' },
+  // 字段的第 2 行（说明下面那一块）。
+  setExtra: { marginTop: '6px' },
+  // 日志路径 + 打开按钮：路径用等宽字、可选中、长了就省略（`title` 里有全文）。
+  // 日志路径那一行：路径占满左侧（长了省略），按钮**贴右**。
+  //
+  // 2026-12-04 用户："这个打开文件夹按钮没有右对齐"。原来用了 `flexWrap: 'wrap'`，
+  // 窗口一窄按钮就掉到第二行、左对齐——看着像没排版。
+  // 现在不换行，路径靠省略号收，按钮永远在最右。
+  setLogDirRow: { display: 'flex', alignItems: 'center', gap: '8px', minWidth: 0 },
+  setLogDirPath: {
+    flex: '1 1 auto',
+    minWidth: 0,
+    maxWidth: '100%',
+    fontSize: '11.5px',
+    lineHeight: 1.6,
+    fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace',
+    opacity: 0.62,
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
+    // 路径要能选中复制：用户可能想自己去 grep，而不是每次点按钮
+    userSelect: 'text',
+  },
+  // 「打开文件夹」按钮已删（2026-12-04）：嵌入 Electron 后能不能拉起资源管理器
+  // 取决于部署形态，实测 spawn 会静默什么都不做。路径本身可选中复制，用户自己粘贴，
+  // 那条路在哪都不会坏。
   setGroupTitle: {
     fontSize: '13px',
     fontWeight: 600,
@@ -2198,6 +2024,9 @@ const S: Record<string, Record<string, unknown>> = {
     borderTop: '1px solid var(--dsw-alias-border-l1, rgba(0,0,0,0.08))',
   },
   setInfo: { flex: '1 1 auto', minWidth: 0 },
+  // 禁用（还没做）的行：字淡一档。不加删除线、不标红——它不是错误，是"边界在这儿"。
+  setRowLocked: { opacity: 0.55 },
+  setLocked: { fontSize: '11px', opacity: 0.8, whiteSpace: 'nowrap' },
   setLabel: { fontSize: '12.5px', fontWeight: 600, lineHeight: 1.5 },
   setDesc: { marginTop: '2px', fontSize: '11.5px', lineHeight: 1.65, opacity: 0.62 },
   setCtrl: { flex: '0 0 auto', display: 'flex', alignItems: 'center', gap: '7px', paddingTop: '1px' },
@@ -2216,7 +2045,12 @@ const S: Record<string, Record<string, unknown>> = {
   setInputBad: { border: '1px solid var(--dsw-alias-state-error-primary, rgba(220,60,60,0.6))' },
   setInputText: { width: '100%', minWidth: '300px', height: '30px' },
   setRange: { fontSize: '11px', opacity: 0.5, whiteSpace: 'nowrap' },
-  setDirty: { fontSize: '11px', color: 'var(--dsw-alias-brand-primary, inherit)', whiteSpace: 'nowrap' },
+  // 写盘中的转圈由 `Spinner` 组件画（内联 `<svg>` + `<animateTransform>`）。
+  //
+  // 为什么不用 CSS 动画：`@keyframes` 必须写在样式表里，而这个客户端插件的产物
+  // 是 `window.__ModuleLoader__.load({...})` 的一个工厂函数——没有 CSS 入口，
+  // 硬插 `document.head` 会在 HMR 时重复注入且清理不干净。
+  // 一个纯装饰的小转圈不值得为此动全局 DOM。
   // 开关自己画：原生 `input[type=checkbox]` 是浏览器那个大方框，和设置面板里其它几页的 pill 开关
   // 放在一起像两个人做的界面。尺寸按通用设置的观感取（38×22，圆点 16）。
   setToggle: {
@@ -2252,6 +2086,33 @@ const S: Record<string, Record<string, unknown>> = {
   },
   setToggleKnobOn: { left: '20px' },
   setFoot: { marginTop: '16px', fontSize: '11px', lineHeight: 1.7, opacity: 0.5 },
+  // 人格文档的文本框：它是多行 Markdown，所以要能长、能滚、等宽不至于（用正文字体更好读）。
+  // 「这一轮」那一行：它是「它现在会怎么说话」的直接答案，所以比读数更显眼一点。
+  tensionRow: {
+    marginTop: '12px',
+    paddingTop: '10px',
+    borderTop: '1px solid var(--dsw-alias-border-l1, rgba(0,0,0,0.08))',
+    display: 'flex',
+    alignItems: 'baseline',
+    gap: '10px',
+  },
+  tensionLabel: { fontSize: '11.5px', opacity: 0.6, whiteSpace: 'nowrap' },
+  tensionValue: { fontSize: '12.5px', lineHeight: 1.6 },
+  setTextarea: {
+    width: '100%',
+    minHeight: '220px',
+    marginTop: '10px',
+    padding: '11px 13px',
+    borderRadius: '10px',
+    fontSize: '12.5px',
+    lineHeight: 1.7,
+    fontFamily: 'inherit',
+    color: 'inherit',
+    boxSizing: 'border-box',
+    resize: 'vertical',
+    background: 'var(--dsw-alias-bg-layer-2, rgba(127,127,127,0.10))',
+    border: '1px solid var(--dsw-alias-border-l2, rgba(0,0,0,0.14))',
+  },
 }
 
 /* ───────────────────────── 设置页（settings.section） ───────────────────────── */
@@ -2282,6 +2143,8 @@ interface SettingsField {
   group: string
   min?: number
   max?: number
+  /** 摆出来但不许改（灰着、拨不动）。说明里要写清为什么。 */
+  disabled?: boolean
 }
 
 /** 目录里的一组字段。 */
@@ -2292,7 +2155,7 @@ interface SettingsGroup {
   keys: string[]
 }
 
-/** `settings.get` / `settings.update` 的返回快照。 */
+/** `settings.get` / `settings.update` / `persona.*` 的返回快照。 */
 interface SettingsSnapshot {
   available: boolean
   /** 认出来的命名空间。它只是实现细节，**不展示给用户**（认错了印出来只会更糟）。 */
@@ -2304,6 +2167,32 @@ interface SettingsSnapshot {
   reason?: string
   fields: SettingsField[]
   groups: SettingsGroup[]
+  /**
+   * 人格文档（2026-12-02 新增）。
+   *
+   * 它**不在** `value` 里，因为人格存在档案里、不是 profile 的 Config。
+   * 宿主把两块一起送过来，是为了避免"配置是新的、人格是旧的"那种中间态。
+   */
+  persona?: PersonaPayload
+  /**
+   * 日志文件夹的绝对路径（2026-12-04）。
+   *
+   * 空串表示宿主没给（旧宿主 / 取不到）。**空的时候不画那一行**——
+   * 画一个空白路径比不画更让人困惑。
+   */
+  logDir?: string
+}
+
+/** 人格文档的数据部分。 */
+interface PersonaPayload {
+  /** 还没写过。 */
+  empty: boolean
+  text: string
+  at: number
+  /** 谁最后写的：`user`（你改的）/ `generated`（初始化生成的）/ `self`（它自己改的）。 */
+  source: 'self' | 'generated' | 'user' | null
+  /** 生成时依据的记忆条数（"凭什么这样"）。 */
+  evidence: string[]
 }
 
 /** 一次调用失败。`code` 原样来自宿主，用来分辨"没保存上"是哪种没保存上。 */
@@ -2399,19 +2288,21 @@ function inputTextOf(event: unknown): string {
 }
 
 /** 某个字段当前显示什么值：**草稿优先**（用户刚敲的不能被一次刷新盖掉）。 */
-function shownValue(snapshot: SettingsSnapshot | null, draft: Record<string, unknown>, field: SettingsField): unknown {
-  if (Object.prototype.hasOwnProperty.call(draft, field.key)) return draft[field.key]
+/**
+ * 这个字段现在应当显示什么值。
+ *
+ * **只读宿主给的值**（2026-12-04 起没有草稿了）。
+ *
+ * 这正是用户要的顺序：界面显示的是"配置现在是什么"，不是"我刚才点成了什么"。
+ * 保存失败时界面一动不动，因为它本来就没被改过。
+ */
+function shownValue(snapshot: SettingsSnapshot | null, field: SettingsField): unknown {
   const value = snapshot?.value
   if (value !== null && typeof value === 'object') {
     const record = value as Record<string, unknown>
     if (Object.prototype.hasOwnProperty.call(record, field.key)) return record[field.key]
   }
   return field.fallback
-}
-
-/** 草稿里这个字段改过没有。 */
-function isDirty(draft: Record<string, unknown>, field: SettingsField): boolean {
-  return Object.prototype.hasOwnProperty.call(draft, field.key)
 }
 
 /**
@@ -2434,27 +2325,24 @@ function issueOf(field: SettingsField, raw: unknown): string | undefined {
   return typeof raw === 'string' ? undefined : '要填一段文字'
 }
 
-/** 把草稿里**改过的**字段拼成 patch（数字转成数字）。没改的字段不出现——省得把整份配置来回写一遍。 */
-function patchOf(fields: readonly SettingsField[], draft: Record<string, unknown>): Record<string, unknown> {
-  const patch: Record<string, unknown> = {}
-  for (const field of fields) {
-    if (!isDirty(draft, field)) continue
-    const raw = draft[field.key]
-    patch[field.key] = field.kind === 'number' && typeof raw !== 'number' ? Number(String(raw).trim()) : raw
-  }
-  return patch
-}
-
 /** 一行控件。 */
 function SettingsRow(props: {
   field: SettingsField
   shown: unknown
-  dirty: boolean
+  /** 这一项正在写盘：控件禁用 + 一个小转圈（用户要的"最多加个加载动画并禁用"）。 */
+  pending: boolean
   issue: string | undefined
   disabled: boolean
   onEdit: (key: string, value: unknown) => void
+  /**
+   * 第 2 行（说明的下面）。只给"这一行需要附带一块操作"的字段用——
+   * 目前只有调试日志（显示日志路径 + 打开文件夹）。
+   */
+  extra?: unknown
 }): unknown {
-  const { field, shown, dirty, issue, disabled } = props
+  const { field, shown, pending, issue, disabled } = props
+  // 写盘期间禁用：用户点第二下没有意义（而且会撞 revision 乐观锁）
+  const locked = disabled || pending
   const control = ((): unknown => {
     if (field.kind === 'boolean') {
       const on = shown === true
@@ -2466,8 +2354,8 @@ function SettingsRow(props: {
           role: 'switch',
           'aria-checked': on,
           title: on ? '已开启' : '已关闭',
-          style: Object.assign({}, S.setToggle, on ? S.setToggleOn : {}),
-          disabled,
+          style: Object.assign({}, S.setToggle, on ? S.setToggleOn : {}, pending ? { opacity: 0.55 } : {}),
+          disabled: locked,
           onClick: () => props.onEdit(field.key, !on),
         },
         h('span', { key: 'k', style: Object.assign({}, S.setToggleKnob, on ? S.setToggleKnobOn : {}) }),
@@ -2477,32 +2365,33 @@ function SettingsRow(props: {
       return h('input', {
         key: 'c',
         type: 'number',
-        style: Object.assign({}, S.setInput, issue === undefined ? {} : S.setInputBad),
+        style: Object.assign({}, S.setInput, issue === undefined ? {} : S.setInputBad, pending ? { opacity: 0.55 } : {}),
         value: shown === undefined || shown === null ? '' : String(shown),
         min: field.min,
         max: field.max,
-        disabled,
+        disabled: locked,
         onChange: (event: unknown) => props.onEdit(field.key, inputTextOf(event)),
       })
     }
     return h('input', {
       key: 'c',
       type: 'text',
-      style: Object.assign({}, S.setInput, S.setInputText),
+      style: Object.assign({}, S.setInput, S.setInputText, pending ? { opacity: 0.55 } : {}),
       value: shown === undefined || shown === null ? '' : String(shown),
-      disabled,
+      disabled: locked,
       onChange: (event: unknown) => props.onEdit(field.key, inputTextOf(event)),
     })
   })()
 
   const hint =
-    field.kind === 'number' && !disabled && field.min !== undefined && field.max !== undefined
+    field.kind === 'number' && !locked && field.min !== undefined && field.max !== undefined
       ? h('span', { key: 'h', style: S.setRange }, `${field.min} – ${field.max}`)
       : null
 
   return h(
     'div',
-    { key: field.key, style: S.setRow },
+    // 灰着的行整体降一点对比度：让人一眼看出"这一行不是我现在能拨的东西"。
+    { key: field.key, style: Object.assign({}, S.setRow, field.disabled === true ? S.setRowLocked : {}) },
     h(
       'div',
       { key: 'info', style: S.setInfo },
@@ -2510,13 +2399,234 @@ function SettingsRow(props: {
         'div',
         { key: 'label', style: S.setLabel },
         field.label,
-        dirty ? h('span', { key: 'd', style: S.setDirty }, ' · 待保存') : null,
+        field.disabled === true ? h('span', { key: 'l', style: S.setLocked }, ' · 暂时不支持') : null,
       ),
       h('div', { key: 'desc', style: S.setDesc }, field.description),
       issue === undefined ? null : h('div', { key: 'issue', style: Object.assign({}, S.setDesc, S.setNoteBad) }, issue),
+      props.extra === undefined ? null : h('div', { key: 'extra', style: S.setExtra }, props.extra),
     ),
-    h('div', { key: 'ctrl', style: S.setCtrl }, hint, control),
+    // 写盘时控件右边一个小转圈。**不显示"待保存/已保存"**——用户明确要去掉：
+    // 界面显示的永远是宿主上的真值，所以没有"待"这个中间态可言。
+    h('div', { key: 'ctrl', style: S.setCtrl }, hint, pending ? h(Spinner, { key: 'spin' }) : null, control),
   )
+}
+
+/**
+ * 一个转圈。
+ *
+ * ## 为什么用内联 `style` 里的 `animation` 而不是 `<style>` 块
+ *
+ * CSS `@keyframes` 必须写在样式表里，而这个客户端插件的产物是
+ * `window.__ModuleLoader__.load({...})` 的一个工厂函数——没有 CSS 入口，
+ * 也没有地方注入 `<style>`（硬插 `document.head` 会在 HMR 时重复注入、
+ * 而且清理不干净）。
+ *
+ * 所以用 `animation` 的**简写加上一个不存在的 keyframes 名**是不行的。
+ * 这里换个办法：`@keyframes` 的定义也走内联 `<svg>` 的 `<animateTransform>`——
+ * SMIL 动画不依赖 CSS，`<animateTransform type="rotate">` 在 Chromium 里是原生的。
+ *
+ * 代价：SMIL 是较老的规范；但这条用它**正好**——一个纯装饰的小转圈，
+ * 不值得为它去动 `document.head`。
+ */
+function Spinner(): unknown {
+  return h(
+    'svg',
+    { width: 12, height: 12, viewBox: '0 0 12 12', style: { flex: '0 0 auto', display: 'block' } },
+    h('circle', {
+      cx: 6,
+      cy: 6,
+      r: 4.5,
+      fill: 'none',
+      stroke: 'var(--dsw-alias-border-l2, rgba(0,0,0,0.18))',
+      strokeWidth: 1.5,
+    }),
+    h(
+      'circle',
+      {
+        cx: 6,
+        cy: 6,
+        r: 4.5,
+        fill: 'none',
+        stroke: 'var(--dsw-alias-brand-primary, rgba(90,120,255,0.9))',
+        strokeWidth: 1.5,
+        strokeLinecap: 'round',
+        strokeDasharray: '7 22',
+      },
+      h('animateTransform', {
+        attributeName: 'transform',
+        type: 'rotate',
+        from: '0 6 6',
+        to: '360 6 6',
+        dur: '0.7s',
+        repeatCount: 'indefinite',
+      }),
+    ),
+  )
+}
+
+/**
+ * 设置页最上面那块：**人格文档本身**。
+ *
+ * ## 为什么它不是普通的一行配置
+ *
+ * 人格存在档案里（`$DSH_HOME/dsh-mind/global/persona.jsonl.zst`），不在 profile 的 Config 里。
+ * 两者生命周期完全不同：配置改了就定死，人格会随经历演化。所以它有自己的读写路由
+ * （`persona.get` / `persona.update`），不走 `settings.update`。
+ *
+ * ## 三条行为约定
+ *
+ * 1. **保存前不动任何东西**——草稿只活在这个组件里，点保存才写档案。
+ * 2. **写盘失败要说出来**：`ok:false` 就红字报，绝不写个"已保存"糊过去。
+ * 3. **空着不给存**：人格不能是空的。真要清掉它有个明确的入口（`/mind reset-archive`），
+ *    不该是"把文本框删空然后保存"——那太容易误操作了。
+ */
+function PersonaBlock(props: { snapshot: SettingsSnapshot | null }): unknown {
+  const [text, setText] = react.useState<string>('')
+  const [loaded, setLoaded] = react.useState<boolean>(false)
+  const [note, setNote] = react.useState<SettingsNote | null>(null)
+  const [busy, setBusy] = react.useState<boolean>(false)
+
+  const payload = props.snapshot?.persona
+  const serverText = payload?.text ?? ''
+
+  // 首次拿到数据时灌一次草稿。之后**不跟着服务端刷新**——否则用户正在打字时被覆盖。
+  react.useEffect(() => {
+    if (loaded || payload === undefined) return
+    setText(serverText)
+    setLoaded(true)
+  }, [payload, serverText, loaded])
+
+  const dirty = loaded && text !== serverText
+  const sourceLabel =
+    payload === undefined || payload.source === null
+      ? '还没有'
+      : payload.source === 'user'
+        ? '你定的'
+        : payload.source === 'generated'
+          ? '初始化生成的'
+          : '它自己写的'
+
+  const save = (): void => {
+    if (busy || !dirty) return
+    if (text.trim() === '') {
+      setNote({ kind: 'bad', text: '人格不能是空的。真要把它整个清掉，用 `/mind reset-archive`。' })
+      return
+    }
+    setBusy(true)
+    setNote(null)
+    void callSettings('persona.update', { text })
+      .then((next) => {
+        setText(next.persona?.text ?? text)
+        setNote({ kind: 'ok', text: '已写进档案，下一个事件起生效（不用换会话）。' })
+      })
+      .catch((error: unknown) => {
+        setNote({ kind: 'bad', text: `没存上：${describeSettingsError(error)}` })
+      })
+      .finally(() => setBusy(false))
+  }
+
+  return h(
+    'section',
+    { key: 'persona', style: S.setGroup },
+    h(
+      'div',
+      { key: 't', style: S.setGroupTitle },
+      '自我介绍',
+      h(
+        'span',
+        { key: 'src', style: Object.assign({}, S.setDesc, { marginLeft: '8px' }) },
+        `${sourceLabel}${payload === undefined || payload.at === 0 ? '' : `｜${agoTextOf(payload.at)}`}` +
+          (payload !== undefined && payload.evidence.length > 0 ? `｜依据 ${payload.evidence.length} 条记忆` : ''),
+      ),
+    ),
+    h(
+      'div',
+      { key: 'n', style: S.setGroupNote },
+      '这段话会被原样放进系统提示词，决定它每一句话怎么说。按小节写（## 我怎么说话 之类），' +
+        '每一条都要是"什么情况下怎么做"，不要写"我认真负责"这种形容词。' +
+        '你改了之后它仍然可以自己调整——这本就是它自己的，你只是给个更好的起点。',
+    ),
+    h(
+      'textarea',
+      {
+        key: 'box',
+        style: S.setTextarea,
+        value: text,
+        spellcheck: false,
+        placeholder:
+          '## 我怎么想事\n- ...\n\n## 我怎么说话\n- 开口直接进事。"行"、"这个不行"都是我的开头。\n\n## 我不用这些词\n总之、希望对你有帮助',
+        onInput: (event: unknown) => setText(inputTextOf(event)),
+        onChange: (event: unknown) => setText(inputTextOf(event)),
+      },
+    ),
+    // 按钮靠右：**主动作在最右**（保存），破坏性的在它左边。这是设置面板的通用习惯，
+    // 也让人不会手滑——左右两侧的顺序和"读→改→存"的视线方向一致。
+    h(
+      'div',
+      { key: 'bar', style: S.setBarRight },
+      note === null
+        ? null
+        : h(
+            'span',
+            {
+              key: 'note',
+              style: Object.assign(
+                {},
+                S.setNote,
+                note.kind === 'ok' ? S.setNoteOk : note.kind === 'warn' ? S.setNoteWarn : S.setNoteBad,
+              ),
+            },
+            note.text,
+          ),
+      h(
+        'button',
+        {
+          key: 'reload',
+          type: 'button',
+          style: Object.assign({}, S.setBtn, S.setBtnGhost),
+          disabled: busy || !dirty,
+          onClick: () => {
+            setText(serverText)
+            setNote({ kind: 'warn', text: '已丢弃还没保存的改动。' })
+          },
+        },
+        '丢弃改动',
+      ),
+      h(
+        'button',
+        {
+          key: 'save',
+          type: 'button',
+          style: Object.assign({}, S.setBtn, busy || !dirty ? { opacity: 0.55 } : {}),
+          disabled: busy || !dirty,
+          onClick: () => save(),
+        },
+        busy ? '保存中……' : dirty ? '保存' : '保存',
+      ),
+    ),
+    h(
+      'div',
+      { key: 'hint', style: S.setFoot },
+      '想让它自己写一份（会弹几个问题）：在会话里敲 `/mind init`；想让它按这些天的经历重写：`/mind init reset`。',
+    ),
+  )
+}
+
+/** 档位 → 一句人话。`normal` 也要说，因为"什么都没加"本身就是一种状态。 */
+function tensionTextOf(t: 'tight' | 'normal' | 'loose' | undefined): string {
+  if (t === 'tight') return '紧一点：短句、不寒暄、拿不准的标出来'
+  if (t === 'loose') return '松一点：可以多给一句为什么，该下判断就下'
+  return '正常：照人格文档说，没有额外加减'
+}
+
+/** 一个时间戳 → "3 天前"这种。0 表示没有。 */
+function agoTextOf(at: number): string {
+  if (!Number.isFinite(at) || at <= 0) return ''
+  const days = Math.floor((Date.now() - at) / 86_400_000)
+  if (days <= 0) return '今天'
+  if (days === 1) return '昨天'
+  if (days < 30) return `${days} 天前`
+  return `${Math.floor(days / 30)} 个月前`
 }
 
 /**
@@ -2532,10 +2642,27 @@ function SettingsRow(props: {
  */
 function SettingsSection(): unknown {
   const [snapshot, setSnapshot] = react.useState<SettingsSnapshot | null>(null)
-  const [draft, setDraft] = react.useState<Record<string, unknown>>({})
   const [loadError, setLoadError] = react.useState<string | null>(null)
   const [note, setNote] = react.useState<SettingsNote | null>(null)
   const [busy, setBusy] = react.useState<boolean>(false)
+  /**
+   * 正在写盘的那一项（键名）。`null` = 没在写。
+   *
+   * 为什么按字段记而不是一个全局 busy：全局 busy 会让**所有**控件一起灰掉，
+   * 而实际只在写一项。用户该看到的是"我改的这一项在存"，不是"整页在存"。
+   */
+  const [pendingKey, setPendingKey] = react.useState<string | null>(null)
+  /** 「打开日志文件夹」正在执行。只用来把按钮换成转圈并防连点（用户要求不要文字反馈）。 */
+  /**
+   * 两个不可逆动作的"待确认"状态（2026-12-04）。
+   *
+   * 为什么不用 `window.confirm`：客户端 `require` 只有 `react`，
+   * 而桌面壳里 `confirm` 是否可用不该赌——按钮原地变成"确定要……？"最稳，
+   * 而且用户一眼看得出"我刚才点的是哪个"。
+   */
+  const [resetArmed, setResetArmed] = react.useState<boolean>(false)
+  const [clearArmed, setClearArmed] = react.useState<boolean>(false)
+  const [dangerNote, setDangerNote] = react.useState<SettingsNote | null>(null)
 
   // 挂载时读一次。
   //
@@ -2558,79 +2685,180 @@ function SettingsSection(): unknown {
     }
   }, [])
 
+  /**
+   * 改一项：**立刻写，成功之后界面才变**。
+   *
+   * ## 2026-12-04 重做：从"乐观更新"改成"写完才算"
+   *
+   * 用户的原话点破了一件事：
+   *
+   * > 「所有的操作，顺序是改文件，改程序配置，最后再更新界面，
+   * >  所以前面失败了，界面是不会有变化的，你最多就是在对应的地方加一个加载动画并禁用」
+   *
+   * 之前那套是**乐观更新**：先在本地草稿里改成新值、界面立刻显示新值，
+   * 然后发请求。失败了再退回旧值——
+   *
+   * 问题是"退回"这一步在真机上根本没发生（`settings.update` 被拒时只弹了红字，
+   * 控件上还是用户改后的样子）。于是用户看到的是**一个存进去了的假象**，
+   * 而实际配置没动。这比"点了没反应"糟得多。
+   *
+   * 现在的顺序：
+   *   ① 发请求（宿主去写 `cordis.patch.yml` + 改 live 配置）
+   *   ② 成功 → 用**宿主返回的新值**刷新界面
+   *   ③ 失败 → 界面**一动不动**（它显示的一直是宿主上的值），只弹红字说为什么
+   *
+   * 所以这一页**没有草稿**了：`shownValue` 直接读 `snapshot`。
+   * "待保存"这个状态也就不存在了——没有草稿，哪来的待保存。
+   */
+  const savingRef = react.useRef<boolean>(false)
+  const pendingRef = react.useRef<Record<string, unknown> | null>(null)
+  /**
+   * `save` 的引用：`edit` 定义在它前面，而数字框的防抖回调要调它。
+   * 一个 ref 桥接比把半个组件重排安全。
+   */
+  const saveRef = react.useRef<(next?: Record<string, unknown>) => void>(() => {})
+  /** 数字框的防抖计时器（只有它需要，见 `edit` 的说明）。 */
+  const pendingTimer = react.useRef<ReturnType<typeof setTimeout> | null>(null)
+
   const edit = (key: string, value: unknown): void => {
-    const next: Record<string, unknown> = {}
-    for (const existing of Object.keys(draft)) next[existing] = draft[existing]
-    next[key] = value
-    setDraft(next)
-  }
-
-  const reset = (): void => {
-    setDraft({})
-    setNote({ kind: 'warn', text: '已丢弃还没保存的改动。' })
-  }
-
-  const reload = (): void => {
-    setBusy(true)
-    void callSettings('settings.get', {})
-      .then((next) => {
-        setSnapshot(next)
-        setLoadError(null)
-        setNote({ kind: 'ok', text: '已重新读取宿主上的值。' })
-      })
-      .catch((error: unknown) => {
-        setLoadError(describeSettingsError(error))
-      })
-      .finally(() => setBusy(false))
+    // 只有数字框需要防抖：打字中途的 `1` → `12` → `120` 会被当成三次改动。
+    // 开关点一下就定了、文本框（路径）敲字也是逐字的，但它们都不是"中间值会错"的场景。
+    const field = fields.find((candidate) => candidate.key === key)
+    const one: Record<string, unknown> = { [key]: value }
+    if (field?.kind !== 'number') {
+      saveRef.current(one)
+      return
+    }
+    pendingRef.current = pendingRef.current === null ? one : { ...pendingRef.current, ...one }
+    if (pendingTimer.current !== null) clearTimeout(pendingTimer.current)
+    pendingTimer.current = setTimeout(() => {
+      pendingTimer.current = null
+      const next = pendingRef.current
+      pendingRef.current = null
+      if (next !== null) saveRef.current(next)
+    }, 500)
   }
 
   const fields: SettingsField[] = snapshot?.fields ?? []
-  const changed = fields.filter((field) => isDirty(draft, field))
   const available = snapshot?.available === true
   // 能写 = 有设置服务。**不**因为「暂时认不出自己那一条记录」就把整页禁掉：
   // 用户点了没反应，比明说"存不进去"更糟（这是真机上踩出来的）。
-  // 真认不出时，保存会把宿主的原话带回来，横幅也如实写着。
   const writable = available
 
-  const save = (): void => {
-    if (busy || snapshot === null || !writable) return
-    if (changed.length === 0) {
-      setNote({ kind: 'warn', text: '还没有改动。' })
-      return
-    }
-    const broken = changed.filter((field) => issueOf(field, draft[field.key]) !== undefined)
+  /**
+   * 保存一版改动。
+   *
+   * ## 2026-12-04：从"乐观更新"改成"写完才算"
+   *
+   * 用户的原话点破了顺序：
+   *
+   * > 「所有的操作，顺序是改文件，改程序配置，最后再更新界面，
+   * >  所以前面失败了，界面是不会有变化的，你最多就是在对应的地方加一个加载动画并禁用」
+   *
+   * 之前是先改本地草稿、界面立刻显示新值，再发请求——失败了"退回"这一步
+   * 在真机上根本没发生，于是用户看到一个**存进去了的假象**。
+   *
+   * 现在：发请求 → 成功才用宿主回的新值刷新界面 → 失败界面一动不动。
+   *
+   * 两个仍然要处理的坑：
+   *  1. 数字框打字中途（`1` → `12` → `120`）：`edit` 里做了防抖。
+   *  2. 并发写撞 revision 乐观锁：`savingRef` 保证同一时刻只有一次在飞，
+   *     途中来的改动排队等它完成。
+   */
+  const save = (changes?: Record<string, unknown>): void => {
+    if (snapshot === null || !writable || changes === undefined) return
+    const keys = fields.filter((field) => Object.prototype.hasOwnProperty.call(changes, field.key))
+    if (keys.length === 0) return
+    const broken = keys.filter((field) => issueOf(field, changes[field.key]) !== undefined)
     if (broken.length > 0) {
       const first = broken[0]
-      setNote({ kind: 'bad', text: `有 ${broken.length} 项填得不对，先改一下：${first.label}（${issueOf(first, draft[first.key])}）` })
+      setNote({ kind: 'bad', text: `${first.label}：${issueOf(first, changes[first.key])}` })
       return
     }
-    const patch = patchOf(fields, draft)
+    // 同一时刻只允许一次写：宿主的 `update` 带 revision 乐观锁，
+    // 第二次并发请求会拿着过期 revision 被拒（那是"我明明改了却没生效"的来源）。
+    if (savingRef.current) {
+      pendingRef.current = changes
+      return
+    }
+    savingRef.current = true
     setBusy(true)
+    setPendingKey(keys.length === 1 ? (keys[0] as SettingsField).key : null)
     setNote(null)
+    const patch: Record<string, unknown> = {}
+    for (const field of keys) {
+      const raw = changes[field.key]
+      patch[field.key] = field.kind === 'number' && typeof raw !== 'number' ? Number(String(raw).trim()) : raw
+    }
     void callSettings('settings.update', { patch, expectedRevision: snapshot.revision })
       .then((next) => {
+        // **只有到这里界面才变**：用的是宿主回给我们的新快照，不是我们猜的值。
         setSnapshot(next)
-        setDraft({})
-        setNote({
-          kind: 'ok',
-          text: `已保存 ${Object.keys(patch).length} 项，现在是第 ${String(next.revision ?? '?')} 版。`,
-        })
+        setNote(null)
+        setPendingKey(null)
+        const queued = pendingRef.current
+        if (queued !== null) {
+          pendingRef.current = null
+          savingRef.current = false
+          setBusy(false)
+          saveRef.current(queued)
+        }
       })
       .catch((error: unknown) => {
         const code = (error as { code?: unknown } | null)?.code
         if (code === 'settings-conflict') {
-          // 冲突 = 我们手上的 revision 过期了。**不丢用户的改动**：草稿留着，
-          // 只把底下的值刷成最新的，用户再点一次保存就能写进去（新 revision 会带过去）。
-          setNote({
-            kind: 'warn',
-            text: '这些值刚在别处被改过，这次没写进去。下面的值已经刷成最新的，你的改动还留着——确认后再点一次保存。',
-          })
+          // 冲突 = 手上的 revision 过期。界面显示的本来就是宿主上的值，
+          // 所以这里只重读一次让它回到真相，**不需要退回任何东西**。
           void callSettings('settings.get', {})
             .then((fresh) => setSnapshot(fresh))
             .catch(() => undefined)
+          setNote({ kind: 'bad', text: '这些值刚在别处被改过，这次没写进去。界面已刷成最新值，再改一次即可。' })
         } else {
-          setNote({ kind: 'bad', text: `保存失败：${describeSettingsError(error)}` })
+          // 失败 → 界面**一动不动**（它一直显示宿主上的值）。只把原因说出来。
+          setNote({ kind: 'bad', text: describeSettingsError(error) })
         }
+        setPendingKey(null)
+        pendingRef.current = null
+      })
+      .finally(() => {
+        savingRef.current = false
+        setBusy(false)
+        setPendingKey(null)
+      })
+  }
+
+  // 让防抖回调拿到最新的 `save`（它闭包着 snapshot 这些会变的值）。
+  saveRef.current = save
+
+  /** 重置全部配置：**只动配置项**，记忆与自我介绍保留。 */
+  const doResetConfig = (): void => {
+    setBusy(true)
+    setDangerNote({ kind: 'warn', text: '正在重置配置……' })
+    void callSettings('settings.reset', { expectedRevision: snapshot?.revision })
+      .then((next) => {
+        setSnapshot(next)
+        setNote(null)
+        setNote(null)
+        setDangerNote({ kind: 'ok', text: '所有配置已恢复默认值。**记忆与自我介绍没动。**' })
+      })
+      .catch((error: unknown) => {
+        setDangerNote({ kind: 'bad', text: `重置失败：${describeSettingsError(error)}` })
+      })
+      .finally(() => setBusy(false))
+  }
+
+  /** 清空全部记忆：**只动记忆**，配置与自我介绍保留。 */
+  const doClearMemory = (): void => {
+    setBusy(true)
+    setDangerNote({ kind: 'warn', text: '正在清空记忆……' })
+    void callSettings('memory.clear', {})
+      .then((next) => {
+        setSnapshot(next)
+        const detail = typeof (next as { cleared?: unknown }).cleared === 'string' ? String((next as { cleared?: unknown }).cleared) : ''
+        setDangerNote({ kind: 'ok', text: detail === '' ? '记忆已清空。' : detail })
+      })
+      .catch((error: unknown) => {
+        setDangerNote({ kind: 'bad', text: `清空失败：${describeSettingsError(error)}` })
       })
       .finally(() => setBusy(false))
   }
@@ -2653,10 +2881,18 @@ function SettingsSection(): unknown {
     h(
       'div',
       { key: 'sub', style: S.setFoot },
-      '决定它开不开、脾气多大、记性多好、以及忘得多快。改完点「保存」就生效，不用重启。',
+      '决定它开不开、脾气多大、记性多好、以及忘得多快。改完自动保存，不用重启。',
     ),
   )
 
+  /**
+   * 顶部提示：**只在真出错时出现**（2026-12-04 用户："前面的回复那行提示不对，去掉"）。
+   *
+   * 去掉的是「设置里还没有「心念」这一条记录」那一条。它说的是实现细节
+   * （宿主按挂载方式给命名空间），用户拿它没办法，而它又常年挂在那儿当作"坏了"。
+   *
+   * 保留的是"读不到设置"这种**真错误**：那时控件确实不能用，非说不可。
+   */
   const banners: unknown[] = []
   if (loadError !== null) {
     banners.push(
@@ -2664,8 +2900,8 @@ function SettingsSection(): unknown {
     )
   } else if (snapshot === null) {
     banners.push(h('div', { key: 'loading', style: S.setBanner }, '正在读宿主上的配置……'))
-  } else if (!available) {
-    // 这里用的就是宿主给的那句话（拿不到设置服务时是"这台宿主没有提供设置服务，只能用配置文件改。"）
+  } else if (snapshot.available !== true) {
+    // 拿不到设置服务时用的就是宿主给的那句话，外加一句"那怎么办"。
     banners.push(
       h(
         'div',
@@ -2674,89 +2910,199 @@ function SettingsSection(): unknown {
         h('div', { key: 'x', style: S.setFoot }, '下面的字段与说明仍然列出来，但控件不可编辑。'),
       ),
     )
-  } else if (snapshot.reason !== undefined && snapshot.reason !== '') {
-    // 认不出"我们这一条"时给一句话，但**不用警告色**：它不是错误，是"还没落进这个 profile"，
-    // 拿橙色横幅喊它只会让人以为坏了（用户上一版就是这么被误导的）。
-    banners.push(h('div', { key: 'norec', style: Object.assign({}, S.setBanner, S.setBannerQuiet) }, snapshot.reason))
   }
 
-  const bar = h(
-    'div',
-    { key: 'bar', style: S.setBar },
-    h(
-      'button',
-      {
-        key: 'save',
-        type: 'button',
-        style: Object.assign({}, S.setBtn, busy || !writable || changed.length === 0 ? { opacity: 0.55 } : {}),
-        disabled: busy || !writable || changed.length === 0,
-        onClick: () => save(),
-      },
-      busy ? '保存中……' : changed.length === 0 ? '保存' : `保存 ${changed.length} 项`,
-    ),
-    h(
-      'button',
-      {
-        key: 'reset',
-        type: 'button',
-        style: Object.assign({}, S.setBtn, S.setBtnGhost),
-        disabled: busy || changed.length === 0,
-        onClick: () => reset(),
-      },
-      '丢弃改动',
-    ),
-    h(
-      'button',
-      { key: 'reload', type: 'button', style: Object.assign({}, S.setBtn, S.setBtnGhost), disabled: busy, onClick: () => reload() },
-      '重新读取',
-    ),
+  /* 顶部那排按钮（保存/丢弃/重新读取）在 2026-12-04 全删了，改成"改完自动保存"。
+     这里只留一行状态：保存中 / 刚存好 / 出错了。看得见反馈，但不占位置。 */
+  const saveBar =
     note === null
       ? null
       : h(
-          'span',
+          'div',
           {
             key: 'note',
             style: Object.assign(
-              {},
-              S.setNote,
+              { fontSize: '12px', lineHeight: 1.6, marginTop: '8px' },
               note.kind === 'ok' ? S.setNoteOk : note.kind === 'warn' ? S.setNoteWarn : S.setNoteBad,
             ),
           },
           note.text,
-        ),
-  )
+        )
+
+  /**
+   * 调试日志那一行的第 2 行：**只显示日志路径**（2026-12-04）。
+   *
+   * ## 为什么必须有它
+   *
+   * 打开「调试日志」之后，日志写进 `~/.dsh/dsh-mind/log/mind.log`——
+   * 而这个路径用户**根本猜不到**。开关开了、日志写了，但人找不到，
+   * 那这个开关等于没有。
+   *
+   * ## 为什么没有「打开文件夹」按钮了（2026-12-04 用户决定）
+   *
+   * 原话：「打开文件夹不做了，这个嵌入到 electron 后，逻辑上可能有些问题」。
+   *
+   * 判断是对的：插件跑在宿主 Node 进程里，用 `spawn` 去拉起资源管理器，
+   * 中间隔着 Electron 的进程模型与沙箱。实测 `spawn('explorer', [dir])`
+   * 会**静默什么都不做**（单实例程序把请求转给已有实例，而 detached 切断了那条通道），
+   * 换成 `cmd /c start` 也依赖桌面会话能不能被这个进程碰到。
+   * 一条"能不能打开窗口"取决于部署形态的功能，不值得留在插件里。
+   *
+   * 路径照旧显示，**可选中复制**——用户自己粘贴到资源管理器地址栏，一步的事，
+   * 而且这条路在哪都不会坏。
+   */
+  const logDirExtra = (): unknown => {
+    const dir = snapshot?.logDir ?? ''
+    if (dir === '') return null
+    return h(
+      'div',
+      { key: 'logdir', style: S.setLogDirRow },
+      h('span', { key: 'p', style: S.setLogDirPath, title: dir }, dir),
+    )
+  }
 
   const groups = (snapshot?.groups ?? []).map((group) => {
     const rows: unknown[] = []
     for (const key of group.keys) {
       const field = fields.find((candidate) => candidate.key === key)
       if (field === undefined) continue
-      const shown = shownValue(snapshot, draft, field)
+      const shown = shownValue(snapshot, field)
       rows.push(
         SettingsRow({
           field,
           shown,
-          dirty: isDirty(draft, field),
-          issue: isDirty(draft, field) ? issueOf(field, draft[field.key]) : undefined,
-          disabled: !writable,
+          // 只有正在写的那一项转圈：其它项保持正常，因为它们显示的是真值、也没在动
+          pending: busy && pendingKey === field.key,
+          issue: undefined,
+          disabled: !writable || field.disabled === true,
           onEdit: edit,
+          extra: field.key === 'debugLog' ? logDirExtra() : undefined,
         }),
       )
     }
+    // 总控制那一组没有标题（它只有一个开关，标题就是它自己的名字）
+    //
+    // 2026-12-04：**「清空全部记忆」按钮挂在记忆组末尾**（用户要求）。
+    // 它属于这一组——"记不记"和"把记下的清掉"是同一件事的两头，
+    // 放到页脚反而要人先跑去别处找。
+    const actions =
+      group.id !== 'memory'
+        ? null
+        : h(
+            'div',
+            { key: 'mem-actions', style: S.setRowActions },
+            h(
+              'button',
+              {
+                key: 'clearMem',
+                type: 'button',
+                style: Object.assign({}, S.setBtn, S.setBtnDanger),
+                disabled: busy,
+                onClick: () => {
+                  if (clearArmed) {
+                    setClearArmed(false)
+                    doClearMemory()
+                    return
+                  }
+                  setClearArmed(true)
+                  setDangerNote({ kind: 'warn', text: '再点一次「清空全部记忆」就会把记得的所有事删掉（配置与自我介绍不动）。' })
+                },
+              },
+              clearArmed ? '确定要清空记忆？' : '清空全部记忆',
+            ),
+          )
     return h(
       'section',
-      { key: group.id, style: S.setGroup },
-      h('div', { key: 't', style: S.setGroupTitle }, group.title),
-      h('div', { key: 'n', style: S.setGroupNote }, group.note),
+      { key: group.id, style: group.title === '' ? S.setGroupBare : S.setGroup },
+      group.title === '' ? null : h('div', { key: 't', style: S.setGroupTitle }, group.title),
+      group.note === '' ? null : h('div', { key: 'n', style: S.setGroupNote }, group.note),
       rows,
+      actions,
     )
   })
 
-  const foot = h(
+  /**
+   * 总控制关掉时，**下面全部收起**（2026-12-04 用户要求）。
+   *
+   * 关键是"不渲染"而不是"渲染成灰的"：灰着的几十行还在占版面，
+   * 而"关掉总控制"的意思本来就是这个插件此刻不做事。
+   * 只留一句说明 + 那个开关本身，用户随时能再打开。
+   */
+  const masterOn =
+    snapshot === null
+      ? true
+      : shownValue(snapshot, { key: 'enabled', kind: 'boolean', fallback: true } as SettingsField) === true
+
+  const collapsed = masterOn
+    ? null
+    : h(
+        'div',
+        { key: 'off', style: S.setFoot },
+        '总控制关着，下面全部收起了。它现在不说话、不记、不查——打开上面那个开关就都回来。',
+      )
+
+  /**
+   * 页面最底部：**只剩一个「重置」**（2026-12-04 用户要求）。
+   *
+   * ## 为什么它在最底部、为什么是红描边
+   *
+   * 它把所有配置抹回出厂值，**没法撤销**。放在页面尽头，
+   * 就是让人必须"走到最后才按得到"，而不是一进来就摆在手边。
+   *
+   * ## 两次确认是怎么做的
+   *
+   * 第一次点 → 按钮变成"确定要重置？"，再点一次才真做。
+   * 为什么不用 `confirm()`：客户端的 `require` 只有 `react`，
+   * 而 `window.confirm` 在桌面壳里是否可用不该赌——按钮原地变字最稳。
+   *
+   * ## 不带小标题
+   *
+   * 用户明确说"不需要加子标题"。一个孤零零的按钮本身就是意思，
+   * 上面再加「重置」两个字等于同一句话说两遍。
+   */
+  const footer = h(
     'div',
-    { key: 'foot', style: S.setFoot },
-    '改完点「保存」写入宿主，立即生效。这一页不另存一份配置。',
+    { key: 'danger', style: S.setDangerZone },
+    dangerNote === null
+      ? null
+      : h(
+          'div',
+          {
+            key: 'note',
+            style: Object.assign(
+              { fontSize: '12px', lineHeight: 1.6, marginBottom: '8px' },
+              dangerNote.kind === 'ok' ? S.setNoteOk : dangerNote.kind === 'warn' ? S.setNoteWarn : S.setNoteBad,
+            ),
+          },
+          dangerNote.text,
+        ),
+    h(
+      'div',
+      { key: 'bar', style: S.setBarRight },
+      h(
+        'button',
+        {
+          key: 'resetCfg',
+          type: 'button',
+          style: Object.assign({}, S.setBtn, S.setBtnDanger),
+          disabled: busy,
+          onClick: () => {
+            if (resetArmed) {
+              setResetArmed(false)
+              doResetConfig()
+              return
+            }
+            setResetArmed(true)
+            setDangerNote({
+              kind: 'warn',
+              text: '再点一次「重置」就会把所有配置恢复默认。**记忆与自我介绍不动。**',
+            })
+          },
+        },
+        resetArmed ? '确定要重置？' : '重置',
+      ),
+    ),
   )
 
-  return h('div', { style: S.setPage }, header, banners, bar, groups, foot)
+  return h('div', { style: S.setPage }, header, banners, saveBar, h(PersonaBlock, { snapshot }), ...(masterOn ? groups : []), collapsed, footer)
 }
