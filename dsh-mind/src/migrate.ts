@@ -36,18 +36,20 @@ import {
   legacyMigrationFile,
   migrationFile,
   readJson,
+  readZstdLines,
   rootDir,
   sessionSummaryFile,
   writeTextAtomic,
 } from './layout.js'
 import {
+  parseSnapshotLine,
   parseStoredEntry,
   parseStoredFile,
   renderSessionSummary,
   type StoredEntry,
-  type StoredScope,
 } from './entries.js'
-import { saveGlobal, savePersonaState, saveSession, saveShort } from './store.js'
+import { savePersonaState, saveSession } from './store.js'
+import { LEGACY_SESSION } from 'dsh-mind-core'
 
 /** 老档案里我们真正要读的部分（其余字段忽略，不做校验——读不懂的条目会被丢掉并报数）。 */
 interface LegacyArchive {
@@ -73,14 +75,15 @@ interface LegacyMind {
 }
 
 export interface MigrationCounts {
-  /** 落进 `global/memory.jsonl.zst` 的条数。 */
-  global: number
-  /** 其中属于某个工作区（带 `where`）的条数。 */
-  workspace: number
-  /** 落进各会话 `memory.jsonl.zst` 的条数。 */
+  /**
+   * 落进各会话 `memory.jsonl.zst` 的条数（**全部**）。
+   *
+   * 2026-11-26 改型之后没有"全局层 / 短期层"了，所以早先那三个数
+   * （`global` / `workspace` / `short`）合成了一个：所有记忆都在会话里。
+   */
   session: number
-  /** 落进 `short/` 的条数。 */
-  short: number
+  /** 其中归到 `legacy` 会话的条数（老档案里没有会话归属的那批）。 */
+  legacy: number
   /** 建了记忆的会话 id。 */
   sessions: string[]
   /** 读不懂、被丢掉的条数（要报出来，不能悄悄少）。 */
@@ -97,7 +100,7 @@ export interface MigrationResult {
   from: 'v1' | 'v2' | 'none'
 }
 
-const EMPTY: MigrationCounts = { global: 0, workspace: 0, session: 0, short: 0, sessions: [], dropped: 0, files: 0 }
+const EMPTY: MigrationCounts = { session: 0, legacy: 0, sessions: [], dropped: 0, files: 0 }
 
 /** v2 落地文件的路径（v3 的 layout 已经不再产出它们，所以在这里就地算出来）。 */
 function legacyPaths(dir: string): {
@@ -128,6 +131,21 @@ function jsonNames(dir: string): string[] {
   }
 }
 
+/**
+ * 列出某个目录下的 `.jsonl.zst` 文件名（目录不在就空数组）。
+ *
+ * 为什么还要这一条：`jsonNames` 只认 v2 states.json 时代的散落 `.json`，
+ * 而 v3 已经把短期层写成了 zstd 快照（`short/<工作区键>.jsonl.zst`）。
+ * 只看 `.json` 的话，**从 v3 升级上来的用户那批文件一个都读不到**。
+ */
+function zstdNames(dir: string): string[] {
+  try {
+    return readdirSync(dir).filter((name) => name.endsWith('.jsonl.zst'))
+  } catch {
+    return []
+  }
+}
+
 /** v2 的档案（`state.json`）是不是已经带上了 v2 的字段名。 */
 function isV2Archive(mind: LegacyMind | undefined): boolean {
   return mind !== undefined && (Array.isArray(mind.memory?.global) || Array.isArray(mind.memory?.session))
@@ -152,9 +170,16 @@ export function migrateToV3(args: { stateDir: string; archiveFile: string; now: 
   }
 
   const shortNames = jsonNames(legacy.short)
+  // v3 留下的 zstd 快照也算"有旧档案要搬"——不算的话，一份只有 `short/*.jsonl.zst`
+  // 的档案会在下面被判成"没有可读的旧档案"直接返回，那批条目就永远读不上来了。
+  const zstdShortNames = zstdNames(legacy.short)
   const sessionNames = readdirSyncCatch(legacy.sessions)
   const v2Files =
-    (fileExists(legacy.globalMemory) ? 1 : 0) + (fileExists(legacy.globalPersona) ? 1 : 0) + shortNames.length + sessionNames.length
+    (fileExists(legacy.globalMemory) ? 1 : 0) +
+    (fileExists(legacy.globalPersona) ? 1 : 0) +
+    shortNames.length +
+    zstdShortNames.length +
+    sessionNames.length
 
   const archive = readJson<LegacyArchive>(oldArchive)
   const mind: LegacyMind | undefined =
@@ -174,8 +199,12 @@ export function migrateToV3(args: { stateDir: string; archiveFile: string; now: 
     else failed += 1
   }
 
-  // ---------------------------------------------------------------- 全局层
-  const globalEntries: StoredEntry[] = []
+  // ---------------------------------------------------------------- 归位：一条一条找到它的家
+  //
+  // 2026-11-26 改型：记忆只有一棵树（工作区 1:N 会话，会话 1:N 记忆）。
+  // 所以这里只做一件事：把老数据里的每一条，**按它原本的会话归属**放进 `perSession`。
+  // 找不到会话归属的一律进 `LEGACY_SESSION`——那是诚实的标注（"早先的"），
+  // 不是编造，而且用户看得见、查得到、删得掉。
   const perSession = new Map<string, Map<string, StoredEntry>>()
   const addSession = (sessionId: string, entry: StoredEntry): void => {
     const bucket = perSession.get(sessionId) ?? new Map<string, StoredEntry>()
@@ -183,10 +212,19 @@ export function migrateToV3(args: { stateDir: string; archiveFile: string; now: 
     if (!bucket.has(entry.id)) bucket.set(entry.id, entry)
     perSession.set(sessionId, bucket)
   }
+  /** 把一个条目归位：它自己说了算，说不出来就进 legacy。 */
+  const place = (item: unknown, fallbackSession?: string): void => {
+    const entry = parseStoredEntry(item, fallbackSession)
+    if (entry === null) {
+      counts.dropped += 1
+      return
+    }
+    addSession(entry.sessionId, entry)
+  }
 
   if (mind !== undefined) {
     // 旧档案是 v1 形状（`long`），但这份文件也可能已经是 v2 形状（`global`）——
-    // 两种都读：一份「升级到一半」的档案不能在这一步丢掉全局层（本机就真发生过）。
+    // 两种都读：一份「升级到一半」的档案不能在这一步丢掉记忆（本机就真发生过）。
     const longItems = [
       ...(Array.isArray(memory.long) ? memory.long : []),
       ...(Array.isArray(memory.global) ? memory.global : []),
@@ -194,98 +232,95 @@ export function migrateToV3(args: { stateDir: string; archiveFile: string; now: 
     for (const item of longItems) {
       const o = (item ?? {}) as Record<string, unknown>
       const ws = o['ws']
-      const sessionId = typeof o['sessionId'] === 'string' && o['sessionId'] !== '' ? o['sessionId'] : undefined
-
-      if (ws === null && sessionId !== undefined) {
-        // 未分组会话写下的：只有它自己看得见，所以落在它自己的会话记忆里
-        const entry = parseStoredEntry(item, 'session', sessionId)
-        if (entry === null) {
-          counts.dropped += 1
-          continue
-        }
-        addSession(sessionId, entry)
-        continue
-      }
-
-      const entry = parseStoredEntry(item, 'global')
+      const own = typeof o['sessionId'] === 'string' ? o['sessionId'].trim() : ''
+      // 这条是"某个会话写的"就归那个会话；否则归 legacy。
+      // `ws` 只当工作区标记留着（它本身就是"那个会话绑在哪个项目"的冗余），不再决定归属。
+      const entry = parseStoredEntry(item, own !== '' ? own : undefined)
       if (entry === null) {
         counts.dropped += 1
         continue
       }
-      if (typeof ws === 'string' && ws !== '') {
-        // 某个工作区里说过的话：留在全局文件里，但明写出处
-        entry.scope = 'workspace' as StoredScope
-        entry.ws = ws
-        entry.where = ws
-      } else if (ws === undefined || ws === null) {
-        // 老档案：当年没有 ws 这个概念，或未分组且不知道是哪个会话。如实标注，不替历史编
-        entry.legacy = true
-      }
-      globalEntries.push(entry)
+      if (typeof ws === 'string' && ws !== '') entry.ws = ws
+      // 老档案里 `ws` 缺省的那些：当年没有这个概念，如实标注，不替历史编
+      if (ws === undefined) entry.legacy = true
+      addSession(entry.sessionId, entry)
     }
 
-    // v2 聚合档案里的本会话日记（v1 没有这一层）。不知道属于哪个会话的那条不能编，
-    // 只能丢掉并报数——放错会话比丢掉更糟。
+    // v2 聚合档案里的本会话日记（v1 没有这一层）。
     for (const item of Array.isArray(memory.session) ? memory.session : []) {
       const o = (item ?? {}) as Record<string, unknown>
-      const sessionId = typeof o['sessionId'] === 'string' && o['sessionId'] !== '' ? o['sessionId'] : undefined
-      const entry = sessionId === undefined ? null : parseStoredEntry(item, 'session', sessionId)
-      if (entry === null || sessionId === undefined) {
-        counts.dropped += 1
-        continue
-      }
-      addSession(sessionId, entry)
+      const own = typeof o['sessionId'] === 'string' && o['sessionId'].trim() !== '' ? o['sessionId'].trim() : ''
+      place(item, own !== '' ? own : undefined)
     }
   } else {
     // 聚合档案读不出来：退回 v2 的落地文件（那时它们是唯一的副本）
-    const parsed = parseStoredFile(readJson<unknown>(legacy.globalMemory), 'global')
-    globalEntries.push(...parsed.entries)
+    const parsed = parseStoredFile(readJson<unknown>(legacy.globalMemory))
+    for (const entry of parsed.entries) addSession(entry.sessionId, entry)
     counts.dropped += parsed.dropped
   }
 
   // v2 的会话日记文件：不管聚合档案在不在都读——它按会话分文件，聚合档案只装着最后那一段。
   for (const name of sessionNames) {
     const sessionId = name
-    const parsed = parseStoredFile(readJson<unknown>(path.join(legacy.sessions, name, 'memory.json')), 'session', sessionId)
+    const parsed = parseStoredFile(readJson<unknown>(path.join(legacy.sessions, name, 'memory.json')), sessionId)
     counts.dropped += parsed.dropped
     for (const entry of parsed.entries) addSession(sessionId, entry)
   }
 
-  counts.global = globalEntries.length
-  counts.workspace = globalEntries.filter((entry) => entry.scope === 'workspace').length
-
-  // ---------------------------------------------------------------- 短期层
-  const shorts = new Map<string, StoredEntry[]>()
+  // ---------------------------------------------------------------- 老短期层里的东西
+  //
+  // 那一层是按工作区分文件的，**条目本身不知道自己是哪个会话写的**。
+  // 所以它们全部归到 `legacy` 会话：比塞进某个猜出来的会话诚实得多。
+  // 工作区标记留着（`ws`），检索时仍然能按"这个项目"降权排序。
+  const shortFallback: StoredEntry[] = []
   if (mind !== undefined) {
     for (const item of Array.isArray(memory.short) ? memory.short : []) {
       const o = (item ?? {}) as Record<string, unknown>
       const ws = typeof o['ws'] === 'string' ? o['ws'] : ''
-      // 短期层本身就是"按工作区一份"，所以条目 scope 一律 workspace：
-      // 空工作区那一份（`_global` 桶）只是"还没选工作区"，不是跨项目的规矩。
-      const entry = parseStoredEntry(item, 'workspace', ws === '' ? undefined : ws)
+      const entry = parseStoredEntry(item, LEGACY_SESSION)
       if (entry === null) {
         counts.dropped += 1
         continue
       }
       if (ws !== '') entry.ws = ws
-      const list = shorts.get(ws) ?? []
-      list.push(entry)
-      shorts.set(ws, list)
+      shortFallback.push(entry)
     }
   } else {
     for (const name of shortNames) {
       const raw = readJson<Record<string, unknown>>(path.join(legacy.short, name))
-      const owner = raw !== null && typeof raw === 'object' && typeof raw['owner'] === 'string' ? raw['owner'] : ''
-      const parsed = parseStoredFile(raw, 'workspace', owner === '' ? undefined : owner)
+      const parsed = parseStoredFile(raw, LEGACY_SESSION)
       counts.dropped += parsed.dropped
       if (parsed.entries.length === 0) continue
-      const list = shorts.get(owner) ?? []
-      list.push(...parsed.entries)
-      shorts.set(owner, list)
+      shortFallback.push(...parsed.entries)
     }
   }
-  for (const list of shorts.values()) counts.short += list.length
 
+  // v3 布局遗留的 `short/<工作区键>.jsonl.zst`：**上面那段一个都读不到**——
+  // 它只找 v2 时代散落的 `*.json`，而 v3 把短期层写成了 zstd 快照。
+  // 于是"从 0.1.x / 0.2.0 升级上来"的用户（正是绝大多数）那批老条目会一直躺在盘上没人读。
+  // 2026-11-26 实测：升级之后 `/mind show` 里空空如也，文件却好端端在那儿。
+  //
+  // 这里按 zstd 快照再扫一遍，同样归到 `legacy` 会话——它们记的是"某个工作区手边的事"，
+  // 没有会话归属，不能冒充是某一段对话说的。文件读不动就当没有（升级不因坏文件卡住）。
+  for (const name of zstdShortNames) {
+    const read = readZstdLines(path.join(legacy.short, name))
+    if (read.error !== undefined) {
+      counts.dropped += 1
+      continue
+    }
+    // 每个文件是一串快照行，只认最后一行（跟运行时读盘同一条规矩）。
+    const last = read.lines.at(-1)
+    if (last === undefined) continue
+    const parsed = parseSnapshotLine(last, LEGACY_SESSION)
+    if (parsed.snapshot === null) {
+      counts.dropped += 1
+      continue
+    }
+    counts.dropped += parsed.dropped
+    shortFallback.push(...parsed.snapshot.entries)
+  }
+
+  for (const entry of shortFallback) addSession(entry.sessionId, entry)
   // 人设 / 基线 / 统计 / 遗忘名单：聚合档案优先，其次是 v2 的落地副本
   const landedPersona = readJson<Record<string, unknown>>(legacy.globalPersona)
   const personaSource =
@@ -317,7 +352,6 @@ export function migrateToV3(args: { stateDir: string; archiveFile: string; now: 
   // ---------------------------------------------------------------- 落盘
   // 写失败以前是静默的（`writeTextAtomic` 只返回 boolean，没人看），
   // 结果就是「迁移报告成功、一个文件都没落地」。这里把失败数记下来，写进 note 与标记文件。
-  ok(saveGlobal(stateDir, globalEntries, now, { reason: 'migrate' }))
   ok(
     savePersonaState(
       stateDir,
@@ -327,18 +361,20 @@ export function migrateToV3(args: { stateDir: string; archiveFile: string; now: 
       { migratedAt: now },
     ),
   )
+  // 所有记忆都在会话里：一个会话一份文件，没有第二处落脚点。
   for (const [sessionId, bucket] of perSession) {
     const entries = [...bucket.values()]
     counts.session += entries.length
+    if (sessionId === LEGACY_SESSION) counts.legacy += entries.length
     ok(saveSession(stateDir, sessionId, entries, now, { reason: 'migrate' }))
     if (!writeTextAtomic(sessionSummaryFile(stateDir, sessionId), renderSessionSummary(entries, now, sessionId))) failed += 1
     counts.sessions.push(sessionId)
   }
   counts.sessions.sort()
 
-  for (const [ws, entries] of shorts) {
-    ok(saveShort(stateDir, ws, entries, now, { reason: 'migrate' }))
-  }
+  // 短期层已删（2026-11-26）：`legacy.short` 里的东西按会话归位，
+  // 归不到会话的一律进 `legacy` 会话（见上面 `perSession` 的兜底）。
+  // 这里不再单独保存一份 `short/<工作区>`——那个落脚点在树里没有位置。
 
   // ---------------------------------------------------------------- 退休的旧文件
   // 只改名不删除：它们是源头，出问题还能翻回来对。目标已存在时不覆盖（`archiveFile` 的规矩）。
@@ -367,8 +403,8 @@ export function migrateToV3(args: { stateDir: string; archiveFile: string; now: 
   }
 
   const note =
-    `按 v3 布局写成快照：全局 ${counts.global} 条（其中带出处的 ${counts.workspace} 条）、` +
-    `会话日记 ${counts.session} 条（${counts.sessions.length} 个会话）、短期 ${counts.short} 条` +
+    `按 v3 布局写成快照：记忆 ${counts.session} 条，分在 ${counts.sessions.length} 个会话里` +
+    (counts.legacy > 0 ? `（其中 ${counts.legacy} 条找不到原来的会话，归到「早先的」）` : '') +
     (counts.dropped > 0 ? `，另有 ${counts.dropped} 条读不懂被丢掉` : '') +
     (failed > 0 ? `，有 ${failed} 处没写进去（看看 stateDir 是不是可写）` : '') +
     `。旧档案已改名进 archive/，没有删。`

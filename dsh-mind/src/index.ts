@@ -18,11 +18,14 @@ import { existsSync, mkdirSync, unlinkSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
 import {
   KIND_LABEL,
+  LEGACY_SESSION,
+  SEGMENT_LIMITS,
   adoptKernel,
   describeEntry,
   finalize,
   findEntries,
   forgetEntries,
+  normalizeDocText,
   normalizePersist,
   rollbackKernel,
   toPersist,
@@ -32,17 +35,15 @@ import {
   type MindState,
   type MindStats,
 } from 'dsh-mind-core'
-import { Config, describeConfig, flag, num, str, toTunables, type MindConfig } from './config.js'
-import { mindCommand } from './commands.js'
-import { registerPersonaSection, registerRealtimeContext } from './inject.js'
-import { registerDecision } from './decide.js'
-import { registerProactive } from './proactive.js'
+import { Config, describeConfig, flag, str, toTunables, type MindConfig } from './config.js'
+import { mindCommand, type CommandDeps } from './commands.js'
+import { personaText, realtimeText, registerPersonaSection, registerRealtimeContext } from './inject.js'
 import { configureLogger, logger } from './log.js'
 import { loadArchive, personaFile, signature, stateDir } from './persist.js'
 import { readPersonaKernel, writePersonaTemplate } from './persona-md.js'
 import { hasZod, registerProjection, stateOfVia } from './projection.js'
 import { registerSettingsBridge } from './settings-bridge.js'
-import { FORGET_TOOL, INNER_NOTE_TOOL, forgetTool, innerNoteTool, recallTool } from './tools.js'
+import { INNER_NOTE_TOOL, forgetTool, innerNoteTool, recallTool } from './tools.js'
 import type { CrossSessionResult } from './tools.js'
 import {
   service,
@@ -77,7 +78,7 @@ export type { MindConfig }
 // `import '../lib/tools.js'`。这些符号本来就是"写第二个 adapter 会用到的东西"，
 // 所以放在公共出口是合理的——顺手也让 adapter 作者少翻源码。
 // ─────────────────────────────────────────────────────────
-export { CONFIG_FIELDS, CONFIG_GROUPS, configCatalog, describeConfig, flag, num, str, toTunables } from './config.js'
+export { CONFIG_FIELDS, CONFIG_GROUPS, configCatalog, derefConfigValues, describeConfig, flag, num, str, toTunables } from './config.js'
 export {
   MIND_PACKAGE_NAME,
   MISSING_SETTINGS_REASON,
@@ -95,12 +96,22 @@ export {
   serviceVia,
 } from './settings-bridge.js'
 export { PROJECTION_KEY, STATE_KEYS, STATE_VERSION, registerProjection, stateOf } from './projection.js'
-export { applyDecision, registerDecision } from './decide.js'
+// 2026-11-29：`decide`（决策通道）与 `proactive`（主动开口）两个模块整个删了，不再对外导出。
 export { FORGET_TOOL, INNER_NOTE_TOOL, RECALL_TOOL, forgetTool, innerNoteTool, recallTool } from './tools.js'
 export type { CrossSessionOptions, CrossSessionRecall, CrossSessionResult } from './tools.js'
 export { parsePersonaText, readPersonaKernel, writePersonaTemplate } from './persona-md.js'
-export { PROACTIVE_SOURCE_KIND, PROACTIVE_WAKE_TEXT, registerProactive, wakeMessage } from './proactive.js'
 export { personaText, realtimeText, registerPersonaSection, registerRealtimeContext } from './inject.js'
+// 人格初始化的纯逻辑：全部是无副作用的函数（问什么、怎么拼提示词、怎么校验、兜底怎么拼）。
+// 导出是为了两件事：测试能单独验它们，以及换 adapter 时能复用同一份口径。
+export {
+  INIT_QUESTIONS,
+  buildSystemPrompt,
+  buildUserPrompt,
+  checkDoc,
+  fallbackDoc,
+  gatherMaterial,
+  generateDoc,
+} from './persona-init.js'
 export { extract, loadArchive, personaFile, signature, stateDir } from './persist.js'
 export {
   archiveDir,
@@ -113,7 +124,6 @@ export {
   globalSummaryFile,
   legacyMigrationFile,
   listSessionIds,
-  listShortFiles,
   logFile,
   migrationFile,
   readJson,
@@ -125,8 +135,6 @@ export {
   sessionMemoryFile,
   sessionSummaryFile,
   sessionsDir,
-  shortDir,
-  shortFile,
   trashDir,
   trashFile,
   writeJsonAtomic,
@@ -141,49 +149,49 @@ import { listSessionIds, migrationFile, readText, sessionSummaryFile, sessionsDi
 import { migrateToV3 } from './migrate.js'
 // 运行期把三层记忆写成快照（`global/`、`short/`、`sessions/`）。
 import {
-  asWorkspaceEntry,
   clearSessions,
-  clearShort,
   collectMemoryIds,
-  loadGlobal,
   loadSession,
-  loadShort,
   loadTrash,
   markTrashRestored,
   purgeTrash,
   trashGone,
   type TrashedEntry,
-  saveGlobal,
   savePersonaState,
   saveSession,
-  saveShort,
   selectSessionsBySummary,
   toStored,
 } from './store.js'
-import { appendActions, loadActions } from './store.js'
+// 2026-12-04：`logFile` 上面那段虽然 re-export 了它，但**名字不在本文件作用域里**。
+// 「打开日志文件夹」要真算路径，所以这里单独 import 一次。
+import { logFile } from './layout.js'
 import { type SnapshotReason, type StoredEntry } from './entries.js'
+import {
+  INIT_QUESTIONS,
+  fallbackDoc,
+  gatherMaterial,
+  generateDoc,
+  type InitAnswers,
+} from './persona-init.js'
 export { migrateToV3, migrateV1, type MigrationCounts, type MigrationResult } from './migrate.js'
 // "回收站留多少条"这个常数：测试要拿它断言，别在测试里写死数字（写死了就会跟实现漂）
 // （`SNAPSHOT_KEEP` 早就在上面那一组再导出里了，别再来一条。）
 export { TRASH_KEEP } from './store.js'
-export { appendActions, loadActions } from './store.js'
-export { actionsFile } from './layout.js'
+// 2026-11-29：`appendActions` / `loadActions` / `actionsFile` 不再导出——动作日志不做了。
+// `actionsFile` 留在 `layout.ts` 里（路径函数本身没错，留着给迁移/清理认老文件用），
+// 只是不再从包入口暴露。
 export {
   asWorkspaceEntry,
   clearSessions,
-  clearShort,
   collectMemoryIds,
   loadGlobal,
   loadPersonaState,
   loadSession,
-  loadShort,
   loadTrash,
   markTrashRestored,
   purgeTrash,
-  saveGlobal,
   savePersonaState,
   saveSession,
-  saveShort,
   saveTrash,
   selectSessionsBySummary,
   toStored,
@@ -194,7 +202,6 @@ export {
   type WritableEntry,
 } from './store.js'
 export {
-  SCOPES,
   SNAPSHOT_KEEP,
   SNAPSHOT_REASONS,
   STORE_VERSION,
@@ -208,7 +215,6 @@ export {
   type SnapshotReason,
   type StoredEntry,
   type StoredFile,
-  type StoredScope,
   type StoredSnapshot,
 } from './entries.js'
 
@@ -365,25 +371,53 @@ function sessionKey(session: unknown): string {
 function withoutForgotten(memory: MemoryState): MemoryState {
   const ids = new Set(memory.forgotten)
   if (ids.size === 0) return memory
-  const session = memory.session.filter((entry) => !ids.has(entry.id))
-  const global = memory.global.filter((entry) => !ids.has(entry.id))
-  if (session.length === memory.session.length && global.length === memory.global.length) {
-    return memory
-  }
-  // 两层都过一遍。会话日记现在是**可修订**的（每次写一整份快照），所以这里删掉一条
-  // 就是真的删掉了；名单是权威，任何一层都不能例外。
-  return { ...memory, session, global }
+  const entries = memory.entries.filter((entry) => !ids.has(entry.id))
+  if (entries.length === memory.entries.length) return memory
+  // 名单是权威：一条被划掉的记忆不许在任何地方复活。
+  // （只有一张表了，所以不存在"漏了某一层"这种事——那类事故在这个文件里出过两次。）
+  return { ...memory, entries }
 }
 
 /**
- * 只留全局层的记忆视图，给命令层用。
+ * 只留"别处"的记忆视图，给命令层用。
  *
- * `/mind remember|forget` 面对的是**跨会话库**：会话日记是"这一段对话自己的流水账"，
- * 要删得让它自己走 `forget_memory`（那次调用会落进日志，折叠时才算数）。
- * 所以列表与检索都只看全局层；删依然按 id 删（id 来自全局层，只影响它自己）。
+ * `/mind remember|forget` 面对的是**别处那些会话**：这一段自己的记忆要删，
+ * 得让它自己走 `forget_memory`（那次调用会落进日志，折叠时才算数）。
+ * 所以列表与检索都只看别处；删依然按 id 删（id 来自别处，只影响它自己）。
  */
-function globalOnly(memory: MemoryState): MemoryState {
-  return { ...memory, session: [] }
+function globalOnly(memory: MemoryState, currentSession = ''): MemoryState {
+  return { ...memory, entries: memory.entries.filter((entry) => entry.sessionId !== currentSession) }
+}
+
+/**
+ * 把盘上**所有会话**的记忆读成一张表。
+ *
+ * 命令层（`/mind show`、`/mind forget`、`/mind remember`…）面对的是"别的会话说过什么"，
+ * 而记忆是按会话分文件存的：只读启动时接管进来的那一份，看到的永远是旧快照——
+ * 别的会话刚写下的东西它一无所知（2026-11-26 实测：`/mind forget elsewhere 1` 报 0 条）。
+ * 所以命令层每次现读：一个会话一份，按 id 排序保证结果可复现。
+ *
+ * 读不动的文件跳过——一个坏文件不该让整条命令报错。
+ */
+function allSessionsMemory(archive: MemoryState, raw: string): MemoryState {
+  const merged = new Map<string, MemoryEntry>()
+  for (const entry of archive.entries) merged.set(entry.id, entry)
+  for (const sessionId of listSessionIds(raw)) {
+    try {
+      for (const entry of loadSession(raw, sessionId).entries) {
+        if (!merged.has(entry.id)) merged.set(entry.id, entry)
+      }
+    } catch {
+      /* 读不动就跳过这一份：命令要能用，不能因为一个坏文件整条失败 */
+    }
+  }
+  return {
+    entries: [...merged.values()].filter((entry) => !archive.forgotten.includes(entry.id)),
+    digested: archive.digested ?? [],
+    pendingSignals: archive.pendingSignals,
+    forgotten: archive.forgotten,
+    updatedAt: archive.updatedAt,
+  }
 }
 
 /**
@@ -395,8 +429,37 @@ function globalOnly(memory: MemoryState): MemoryState {
 export async function apply(ctx: MindContext, config?: MindConfig): Promise<void> {
   const now0 = Date.now()
 
-  const enabled = flag(config, 'enabled')
-  const tunables = toTunables(config)
+  /**
+   * 这几个是**可变的**（2026-12-04 起）。
+   *
+   * 原来都是 `const`：配置只在启动那一刻读一次。那对"改设置立即生效"是够的——
+   * 值的变化由宿主自己广播；但「重置全部配置」会一次改掉很多项，
+   * 而 `tunables` 是**算出来的快照**，不重算就会"重置了但行为没变"。
+   */
+  let enabled = flag(config, 'enabled')
+  // 「开启记忆」（2026-11-26）：关掉就完全不记——不写入、不检索、注入里也不报数。
+  // 默认**关**：记忆会长期保存它对你的判断，该由用户自己决定开不开，而不是装上就开始记。
+  let memoryOn = flag(config, 'memoryEnabled')
+  // 「允许跨会话读取」：关掉时 `recall_memory` 只看得到当前这一段。
+  let crossSessionOn = flag(config, 'memoryCrossSession')
+  let tunables = toTunables(config)
+
+  /**
+   * 把一份**新的配置值**重新灌进上面那几个变量。
+   *
+   * `raw` 是设置服务里那条记录的值（可能是 `{}`、可能缺键）。
+   * 只在「重置全部配置」之后调一次——平时单项改动由宿主广播，不用走到这里。
+   */
+  const applyConfigFrom = (raw: unknown): void => {
+    const next = (raw !== null && typeof raw === 'object' && !Array.isArray(raw) ? raw : {}) as MindConfig
+    enabled = flag(next, 'enabled')
+    memoryOn = flag(next, 'memoryEnabled')
+    crossSessionOn = flag(next, 'memoryCrossSession')
+    tunables = toTunables(next)
+  }
+
+  /** 命令层的依赖面（`/mind` 与设置页的「清空所有记忆」共用，见下面赋值的说明）。 */
+  let commandDeps: CommandDeps | undefined
   // **根目录**（不是某个文件）。v2 这里给的是 `stateFile(...)`，也就是 `state.json` 的**文件路径**，
   // 而 `layout.ts` 的那套函数又把它当目录拼了一层，于是落地文件全落到 `<根>/state.json/global/…`——
   // `state.json` 本身是个文件，ENOTDIR，原子写静默返回 false。结果：v2 的"落地那份"在运行期
@@ -451,7 +514,7 @@ export async function apply(ctx: MindContext, config?: MindConfig): Promise<void
   // reset-once 标记：按"没有存档"起步，并**立刻把空的快照写下去**。
   // 这一刻是**唯一**能清干净的时刻：还没有任何会话状态，也就没有东西会写回来。
   if (existsSync(resetMarker)) {
-    const before = persist.memory.global.length + persist.memory.session.length
+    const before = persist.memory.entries.length
     try {
       unlinkSync(resetMarker)
     } catch (error) {
@@ -459,10 +522,10 @@ export async function apply(ctx: MindContext, config?: MindConfig): Promise<void
       warn(ctx, '[dsh-mind] 清不掉 reset-once 标记（下次启动会再清一次）', error)
     }
     persist = normalizePersist(undefined, now0)
-    // 清空 = 往各层**追加一份空快照**（读取只认最后一行，所以这就是"从空开始"），
-    // 旧记忆仍留在文件里可以翻回来对。短期按**文件**清：文件名是工作区键的哈希，反推不回来。
+    // 清空 = 往每个会话**追加一份空快照**（读取只认最后一行，所以这就是"从空开始"），
+    // 旧记忆仍留在文件里可以翻回来对。
     const ok =
-      saveGlobal(root, [], now0, { reason: 'manual' }) &&
+      clearSessions(root, now0) >= 0 &&
       savePersonaState(
         root,
         {
@@ -474,9 +537,8 @@ export async function apply(ctx: MindContext, config?: MindConfig): Promise<void
         now0,
         { reason: 'manual' },
       )
-    const shorts = clearShort(root, now0)
     loadNote = ok
-      ? `按 reset-once 标记清空存档（原有 ${before} 条记忆、${shorts} 份旧的短期文件；人设与长期记忆从空开始）`
+      ? `按 reset-once 标记清空存档（原有 ${before} 条记忆；人设与记忆从空开始）`
       : 'reset-once 标记在，但空快照写不进去（原文件保留未动）'
   }
 
@@ -502,24 +564,72 @@ export async function apply(ctx: MindContext, config?: MindConfig): Promise<void
   }
 
   /**
-   * ⚠️ 短期层已删（2026-11-24）。这个函数只剩一个用途：**把老档案里的短期条目搬进跨会话库**。
+   * 刚生成 / 刚被用户改过的人格文档：等下一个投影事件接进活状态。
    *
-   * 为什么要搬而不是直接丢：用户攒了半年的东西，不该因为我删了一层就静默消失。
-   * 搬完之后 `short/` 目录里的老文件仍在（不主动删），但它们不再被写入，也不会被读第二次
-   * （搬过去时标了 `digested`，而且 `/mind reset-memory` 时会被 `clearShort` 清掉）。
+   * ## 为什么要这么绕
+   *
+   * 会话状态由会话日志派生、**没有写入 API**（宿主只给 register / stateOf /
+   * snapshot / checkpoint / restore / hydrate）。而人格是用户主动触发生成的
+   * （`/mind init` 或设置页），他敲完就要看见效果。
+   *
+   * `adoptPersist` 只在投影 `init` 跑一次，所以"只写档案"等于告诉用户
+   * "下个会话才生效"——他会以为坏了。所以走 `revive` 那条已经验证过的路子：
+   * **文件写回 + 这里记一笔 + 投影的下一个事件把它并进活状态**。
+   *
+   * 这不算破坏可回放：磁盘影响状态，但同一个输入同一个输出，与 `/mind restore` 同性质。
    */
-  const adoptLegacyShort = (workspace: string): MemoryEntry[] => {
+  let pendingDoc: { value: MindState['persona']['document'] } = { value: null }
+
+  /**
+   * 设置桥的引用（`apply` 末尾才赋值，见 `registerSettingsBridge` 那一行）。
+   *
+   * 提前声明是因为**注入开关要实时读**：`config` 是 `apply()` 收到的启动快照，
+   * 用户在设置页把它一关、宿主把值写进了 `cordis.patch.yml`，而我们的 `config`
+   * 变量纹丝不动——于是"关掉了却还在注入"，且没有任何报错。
+   *
+   * 2026-12-07 实测抓到：设置页关掉「注入人设段」之后，
+   * `cordis.patch.yml` 里明明写着 `injectPersona: false`，
+   * 而插件日志照样打「人设段 220 字」。设置页那行"改完自动保存，不用重启"
+   * 在那一刻是**假的**。
+   */
+  let bridgeRef: ReturnType<typeof registerSettingsBridge> | undefined
+
+  /**
+   * 「按当前开关同步工具清单」的句柄。
+   *
+   * 工具注册在 `ctx.inject(['tools'])` 的回调里，而 `agent/pre-step` 在外层——
+   * 外层拿不到那个闭包，用这个盒子把函数递出来。
+   */
+  let syncToolsRef: (() => void) | undefined
+
+  /**
+   * 读一个布尔配置项的**当前值**。
+   *
+   * 顺序：设置服务里的实时值 → 启动快照。设置服务读不到（旧宿主 / 没接上）时
+   * 退回快照，保证"没有设置服务也照常可用"，这是这个插件一直的降级原则。
+   *
+   * ## 为什么必须实时读（2026-12-07）
+   *
+   * 我们给所有配置字段标了 `.volatile()`（那是设置页能保存它的前提），
+   * 而宿主对"只有 volatile 改动"的处理是**原地提交**——它会更新给插件的配置值，
+   * 但**不重启插件**。于是 `apply(ctx, config)` 收到的那个 `config` 永远是启动时那份，
+   * 用户改了开关、文件里写着 `false`，而插件照旧按 `true` 干活，一声不响。
+   *
+   * 所以凡是要"现在就按这个开关决定行为"的地方，一律走这个函数。
+   */
+  const switchOf = (key: string): boolean => {
     try {
-      return loadShort(root, workspace).entries
-    } catch (error) {
-      warn(ctx, '[dsh-mind] 读旧的短期记忆文件失败（不影响使用）', error)
-      return []
+      const value = bridgeRef?.face()?.get()?.value as Record<string, unknown> | undefined
+      if (value !== undefined && typeof value[key] === 'boolean') return value[key]
+    } catch {
+      /* 读不到就走下面的快照 */
     }
+    return flag(config, key)
   }
 
   /**
-   * 新会话的起点：**接管**跨会话的人设与记忆（全局层 + 本工作区短期层）；
-   * 会话日记、情感与思想一律从零开始——它们永远是"这一段对话内"的东西。
+   * 新会话的起点：**接管**人设与记忆（整张表）；情感一律从零开始——
+   * 它永远是"这一段对话内"的东西。
    */
   /**
    * **宿主侧遗忘名单**（权威）：`/mind forget` 与 `/mind reset-memory` 划掉的 id 都在这里。
@@ -547,15 +657,25 @@ export async function apply(ctx: MindContext, config?: MindConfig): Promise<void
           `支配=${baseline.dominance.toFixed(2)}｜离出厂基线 ${drifted.toFixed(3)}` +
           (drifted > 0.001 ? '（已漂移）' : '（未漂移）'),
       )
-      // 老档案里的短期条目：**搬进跨会话库**，并标成已消化。
+      // 接管记忆：**整张表都带过来**（含别的会话）。理由：
+      // 跨会话检索要能在任何一段对话里查到别处的记忆——那是这棵树的意义。
+      // 这一段自己写下的条目，靠 `sessionId` 区分，不需要在这里筛。
       //
-      // 为什么搬：用户攒了半年的东西，不该因为我删了一层就静默消失。
-      // 为什么标已消化：它们不是"这一段长出来的材料"——不标的话，收尾兜底会拿别的会话
-      // 的旧账替这一段代笔（旧日记里"还没解决什么：[seq 433] 你这个包结构…"就是这么来的）。
-      const legacy = adoptLegacyShort(state.workspace)
-      const digested = [...new Set([...(state.memory.digested ?? []), ...legacy.map((e) => e.id)])].slice(-200)
-      const known = new Set(persist.memory.global.map((entry) => entry.id))
-      const carried = legacy.filter((entry) => !known.has(entry.id) && !hostForgotten.has(entry.id))
+      // 早先这里还搬过"老短期层"：那批文件现在由 `migrateToV3` 归到 `legacy` 会话，
+      // 归位之后 `short/` 不再被读（文件留在盘上，不删用户的数据）。
+      // 名单要合并过去——手工遗忘只改了档案，会话这边不跟着过滤的话，
+      // 刚划掉的那条会在这一段对话里复活。宿主侧那份（`hostForgotten`）也要算上：
+      // 档案上的名单可能刚被别的会话的落盘覆盖过，而它是权威。
+      const merged = new Map<string, MemoryEntry>()
+      // 「开启记忆」关着就**一条都不接管**：不接管等于这一段的记忆是空的，
+      // 于是折叠时不会有材料、收尾兜底也没东西可拼、`recall_memory` 也查不到。
+      // 一处开关管住整条链路，比在每个写入点各判一次可靠（那种写法漏一处就静默失效）。
+      if (memoryOn) {
+        for (const entry of [...state.memory.entries, ...persist.memory.entries]) {
+          // 先到先得：会话状态里那一份更接近"此刻真的记着什么"。
+          if (!merged.has(entry.id)) merged.set(entry.id, entry)
+        }
+      }
       return {
         ...state,
         affect: {
@@ -566,17 +686,9 @@ export async function apply(ctx: MindContext, config?: MindConfig): Promise<void
           updatedAt: now,
         },
         persona: persist.persona,
-        // **接管跨会话库**（连同老短期搬过来的那批）。两层理由不同：
-        // - 全局层是"关于人、跨项目成立"的，当然带过来；
-        // - 老短期文件里那些是这个项目手边的事，现在它们就是普通的长期条目（带 `ws` 出处）。
-        // **会话日记（session）不带**：那是某一段对话自己的流水账，串味是错的。
-        // 名单要合并过去——手工遗忘只改了档案，会话这边不跟着过滤的话，
-        // 刚划掉的那条会在这一段对话里复活。宿主侧那份（`hostForgotten`）也要算上：
-        // 档案上的名单可能刚被别的会话的落盘覆盖过，而它是权威。
         memory: withoutForgotten({
           ...state.memory,
-          global: [...persist.memory.global, ...carried.map((entry) => ({ ...entry, scope: 'global' as const }))],
-          digested,
+          entries: [...merged.values()],
           forgotten: [...new Set([...state.memory.forgotten, ...persist.memory.forgotten, ...hostForgotten])].slice(-500),
         }),
         updatedAt: now,
@@ -596,6 +708,8 @@ export async function apply(ctx: MindContext, config?: MindConfig): Promise<void
     note: (message) => logger.info(message),
     // 活状态也照名单过滤（每个事件之后）：宿主侧划掉的条目要在**本会话里也立刻消失**。
     // 并成一份名单再交给内核的 `withoutForgotten`——名单只有这一处真相。
+    // 「开启记忆」：关着时每个事件之后把记忆清空（投影那边一处管住所有写入路）
+    memoryEnabled: () => memoryOn,
     pruneForgotten: (memory) => {
       const extra = [...hostForgotten].filter((id) => !memory.forgotten.includes(id))
       const merged = extra.length === 0 ? memory : { ...memory, forgotten: [...memory.forgotten, ...extra] }
@@ -605,19 +719,30 @@ export async function apply(ctx: MindContext, config?: MindConfig): Promise<void
     //（活状态没有写入 API，只能这么补；没捞过东西时**原样返回**，不动引用纪律）。
     revive: (memory) => {
       if (revived.length === 0) return memory
-      // 两层：会话日记 / 跨会话库。老条目里带 `scope: 'workspace'` 的现在也归到库里
-      // （短期层删掉之后它就是"带工作区出处的全局条目"）。
-      let session = memory.session
-      let global = memory.global
-      for (const entry of revived) {
-        const intoSession = entry.scope === 'session'
-        const pool = intoSession ? session : global
-        if (pool.some((e) => e.id === entry.id)) continue
-        if (intoSession) session = [...session, entry]
-        else global = [...global, entry]
-      }
-      if (session === memory.session && global === memory.global) return memory
-      return { ...memory, session, global }
+      // 只有一张表：捞回来就是往表里补，它自己带的 `sessionId` 说明该回哪一段。
+      const known = new Set(memory.entries.map((entry) => entry.id))
+      const add = revived.filter((entry) => !known.has(entry.id))
+      if (add.length === 0) return memory
+      return { ...memory, entries: [...memory.entries, ...add] }
+    },
+    // 人格文档：刚生成/刚被用户改过的那份，下一个事件起就进活状态。
+    // 与 `revive` 同性质——磁盘影响状态，但同输入同输出，可回放不受损。
+    adoptPersona: (persona) => {
+      // 用一个可变盒子而不是裸的 `let`：裸 `let` 在没有赋值点时会被 TS 收窄成 `null`，
+      // 于是后面 `incoming.at` 变成 `never.at` —— 那是编译器在替我们指出"没人给它赋值"。
+      // 这个盒子的写入点在第 5 步（`/mind init` 与设置页保存）。
+      const incoming = pendingDoc.value
+      if (incoming === null) return persona
+      // 只接管**比当前新的**那份。
+      //
+      // 为什么比时间而不是"有没有"：这一条同时要挡住两种情况——
+      //   ① 会话里模型刚写了人格（`at` = 事件时间），它的时间比待接管那份更晚，
+      //      不该被外面那份覆盖回去；
+      //   ② 同一份已经接过一次了，重复接管会让每个事件都换引用，把 `Object.is` 闸门打掉。
+      // 比 `at` 一次解决两件事。
+      const current = persona.document
+      if (current !== null && current.at >= incoming.at) return persona
+      return { ...persona, document: incoming }
     },
     // 会话 id 不从这里传：它由投影的 `init` 从会话头读（`SessionHeader.id`），
     // 放进状态里跟 `workspace` 一路。这条路由过两次弯路（作用域里没有 agent、
@@ -629,13 +754,28 @@ export async function apply(ctx: MindContext, config?: MindConfig): Promise<void
 
   // ── 提示词注入 ────────────────────────────────────────────────
   const systemPrompt = service<SystemPromptService>(ctx, 'systemPrompt')
-  if (systemPrompt !== undefined && enabled) {
-    if (flag(config, 'injectRealtime')) {
+  /**
+   * 这里**不判 `enabled`**（2026-12-07 用户指出）。
+   *
+   * `enabled` 是 `apply()` 收到的启动快照，而总控是可以在运行中开关的。
+   * 按启动值决定"要不要注册注入"，就等于：启动时关着 → 后来打开也永远不注入，
+   * 而且没有任何报错，只是它一声不响地不生效。
+   *
+   * 要不要注入，交给每一段自己的 `text()` 在渲染那一刻按实时开关判。
+   */
+  if (systemPrompt !== undefined) {
+    if (switchOf('enabled') && switchOf('injectRealtime')) {
       registerRealtimeContext(systemPrompt, {
         tunables: () => tunables,
         stateOfSession,
-        // 「允许外露情绪」关掉 = 不给味道（以前这是个死配置，没人读它）
-        allowFlavor: () => flag(config, 'allowExpose'),
+        // 「允许外露情绪」2026-12-01 已删：它控制的是旧版那句情绪味道，
+        // 而整块味道已经不进提示词（设置页那一项也一起摘掉了）。
+        // 「开启记忆」关着就不报数：对着一个一条记忆都没有的库说"你有 5 条"是骗人，
+        // 模型会去查，然后什么也查不到。
+        memoryOn: () => switchOf('memoryEnabled'),
+        // 渲染那一刻再问一次（2026-12-07）：注册只跑一次，而开关随时能拨。
+        masterOn: () => switchOf('enabled'),
+        liveOn: () => switchOf('injectRealtime'),
       })
     }
 
@@ -652,14 +792,20 @@ export async function apply(ctx: MindContext, config?: MindConfig): Promise<void
       const agentCtx = agent.ctx ?? ctx
 
       // 人设段：`section` 的 text() 是同步无参的，拿不到会话，只能靠闭包抓住这个 agent。
-      if (flag(config, 'injectPersona')) {
+      if (switchOf('injectPersona')) {
         if (session === undefined) {
           // 拿不到会话就不注册 section：实况段会把人设兜进请求末尾（降级，但不缺席）
           logger.debug('[dsh-mind] agent 没有 session，人设段退回请求末尾')
         } else {
           try {
             const scoped = service<SystemPromptService>(agentCtx, 'systemPrompt') ?? systemPrompt
-            registerPersonaSection(scoped, session, agent, { tunables: () => tunables, stateOfSession })
+            registerPersonaSection(scoped, session, agent, {
+              tunables: () => tunables,
+              stateOfSession,
+              // 渲染那一刻再问一次（2026-12-07）：注册只跑一次，而开关随时能拨。
+              masterOn: () => switchOf('enabled'),
+              personaOn: () => switchOf('injectPersona'),
+            })
           } catch (error) {
             warn(ctx, '[dsh-mind] 注册人设段失败（退回请求末尾兜底）', error)
           }
@@ -668,48 +814,61 @@ export async function apply(ctx: MindContext, config?: MindConfig): Promise<void
 
       if (session === undefined) return
 
-      // 决策通道：情绪参与「这一轮该怎么想」（只改 temperature / reasoningEffort）
-      try {
-        registerDecision(agentCtx, session, {
-          tunables: () => tunables,
-          stateOfSession,
-          enabled: () => flag(config, 'enabled'),
-          temperatureTilt: () => num(config, 'decisionTempTilt'),
-        })
-      } catch (error) {
-        warn(ctx, '[dsh-mind] 注册决策通道失败（这一轮用原参数）', error)
-      }
-
-      // 主动开口：默认关。关着就不注册，连判断都不算
-      if (flag(config, 'proactive')) {
-        try {
-          registerProactive(agentCtx, agent, session, {
-            tunables: () => tunables,
-            stateOfSession,
-            lastSpokeAt: () => stats.lastProactiveAt,
-            recordSpoken: (at) => {
-              stats = { ...stats, proactive: stats.proactive + 1, lastProactiveAt: at }
-              // 立刻落盘：冷却按"距上次多久"算，重启一次就忘的话它会马上又说一句
-              try {
-                // 主动开口要**立刻**落盘（冷却按"距上次多久"算，重启一次它就忘了自己刚说过话）。
-                // 它不是总结周期的一部分，所以理由记 `manual`。
-                flush('主动开口', 'manual')
-              } catch (error) {
-                warn(ctx, '[dsh-mind] 记录主动开口之后落盘失败', error)
-              }
-            },
-          })
-        } catch (error) {
-          warn(ctx, '[dsh-mind] 注册主动开口失败（这一条功能就没了）', error)
-        }
-      }
+      // 2026-11-29：这里原来注册两个东西——「决策通道」（情绪参与 temperature /
+      // reasoningEffort）和「主动开口」（它自己起一个回合）。
+      //
+      // 两个都删了：
+      //  · 决策通道的输入是 `thought.tension` + `thought.metaCheck`，思想层删掉之后它没有输入；
+      //  · 主动开口的判据同样是张力与"未落地的事"，同理。
+      // 用户要的是"只做人设和记忆两块"，这两个都是多出来的东西——
+      // 而且它们的代价不小：情绪在背后偷偷改模型的温度和推理强度，用户从界面上看不出发生了什么。
     }) as (...args: unknown[]) => unknown)
   } else if (systemPrompt === undefined) {
     warn(ctx, '[dsh-mind] 拿不到 systemPrompt，提示词注入全部跳过')
   }
 
+  // ── 记住"当前会话到底用的哪个模型" ───────────────────────────
+  //
+  // 人格生成要调一次模型（`/mind init`），必须用**这个会话真的在用的**那个：
+  // `agentDefaultModel.currentSelection()` 只是默认值，用户切过模型它不会跟着变，
+  // 用它去生成可能用错 provider / 用错 key。
+  //
+  // `agent/pre-step` 的 payload 带着 `modelSelection`，就是这次真的要用的那个。
+  // 它是 **waterfall**：必须原样把 `next()` 的结果递回去——这里只观察，不干预。
+  //
+  // **不套 `if (enabled)`**（2026-12-07）：这个监听器还兼着"按开关同步工具清单"。
+  // 如果总控关着就不注册它，那总控一关就再没人能把工具开回来——用户把开关拨回去，
+  // 什么都不会发生，还得重启。这就是典型的"关闭入口把自己也关掉了"。
+  {
+    ctx.on?.('agent/pre-step', ((...args: unknown[]) => {
+      const payload = args[0] as { modelSelection?: { provider?: unknown; model?: unknown } } | undefined
+      const next = args[1] as (() => unknown) | undefined
+      const selection = payload?.modelSelection
+      if (selection !== undefined && typeof selection.provider === 'string' && typeof selection.model === 'string') {
+        cachedModelSelection = { provider: selection.provider, model: selection.model }
+      }
+      /**
+       * 每一步都按当前开关校一次工具清单（2026-12-07）。
+       *
+       * 为什么要绑在这里，而不是只在启动时算一次：用户中途关掉「开启记忆」，
+       * `recall_memory` 必须**那一刻就从工具列表里消失**，而不是等下一个会话。
+       * 一步一次 `face.get()` 的开销可以忽略，而"关掉了入口还在"会让模型白调一次、
+       * 然后以为是自己记错了。
+       */
+      try {
+        syncToolsRef?.()
+      } catch (error) {
+        logger.warn(`[tool] 同步工具清单失败：${error instanceof Error ? error.message : String(error)}`)
+      }
+      return next?.()
+    }) as (...args: unknown[]) => unknown)
+  }
+
   // ── 工具 ─────────────────────────────────────────────────────
-  if (enabled) {
+  // **不套 `if (enabled)`**（2026-12-07）：总控是可以在运行中开关的，
+  // 如果这里按启动时的值决定要不要注入，那"启动时关着、后来打开"就永远注册不上——
+  // 而且不会有任何报错，只是工具一直不出现。要不要注册，交给 `syncTools()` 每一步判。
+  {
     ctx.inject?.(['tools'], (scope) => {
       const tools = service<ToolsService>(scope, 'tools')
       /**
@@ -722,18 +881,75 @@ export async function apply(ctx: MindContext, config?: MindConfig): Promise<void
        * ②失败必须留下**看得见**的痕迹——这里以前只 `warn(ctx, …)` 走宿主日志，
        *   而 headless 下那条日志被 CLI 输出吞掉，结果"工具没注册上"这件事完全静默。
        */
+      /**
+       * 已注册工具的**注销句柄**（`label → dispose`）。
+       *
+       * 有它才能在运行中把工具从模型面前摘掉。没有它的时候，关掉一个开关只是
+       * 让工具内部逻辑失效，**入口仍然挂在工具列表里**——模型看得见就会去调，
+       * 然后拿到"这个功能关了"，转而怀疑自己记错了。
+       */
+      const toolDisposers = new Map<string, (() => void) | undefined>()
+      /** 工具的造法（`label → () => spec`）。关掉再打开时要重新造一份新的。 */
+      const toolSpecs = new Map<string, () => unknown>()
+
       const registerTool = (spec: unknown, label: string): void => {
         if (tools === undefined) return
         // ⚠️ 绝不能把方法取出来再用：`const f = tools.register; f(spec)` 会丢掉 `this`，
         // 真机报 `Cannot read properties of undefined (reading 'layers')`（注册表内部要靠 this）。
         const run = (): unknown => (tools.register as unknown as (s: unknown) => unknown).call(tools, spec)
         try {
-          if (typeof scope.effect === 'function') scope.effect(run)
-          else run()
+          // `scope.effect` 返回**注销函数**（cordis 的 effect 语义）。收着它，
+          // 开关变化时才能真正把工具从模型面前摘掉——见下面的 `syncTools`。
+          const dispose =
+            typeof scope.effect === 'function' ? (scope.effect(run) as unknown) : (run(), undefined)
+          toolDisposers.set(label, typeof dispose === 'function' ? (dispose as () => void) : undefined)
           logger.debug(`[tool] 已注册 ${label}`)
         } catch (error) {
           logger.warn(`[tool] 注册 ${label} 失败：${error instanceof Error ? error.message : String(error)}`)
           warn(ctx, `[dsh-mind] 注册工具 ${label} 失败`, error)
+        }
+      }
+
+      /**
+       * 按**当前开关**决定哪些工具该在模型面前。
+       *
+       * ## 为什么必须有这个（2026-12-07 用户指出）
+       *
+       * 原来三个工具是在 `apply()` 里按 `if (enabled)` 注册一次的：
+       * 用户在运行中关掉「开启记忆」，`recall_memory` 和 `forget_memory` **还挂在工具列表里**——
+       * 模型照样看得见、照样会去调，然后查一个"已经关掉的库"。
+       * 关掉一个功能却留着它的入口，比关不掉更糟：模型会怀疑自己记错了。
+       *
+       * ## 档位
+       *
+       * | 开关 | inner_note | recall_memory | forget_memory |
+       * |---|---|---|---|
+       * | 全开 | ✅ | ✅ | ✅ |
+       * | 关闭记忆 | ✅ | ❌ | ❌ |
+       * | 总控关闭 | ❌ | ❌ | ❌ |
+       *
+       * `inner_note` 不跟记忆走：它是写人格的那支笔，跟"记不记事"是两回事。
+       */
+      const syncTools = (): void => {
+        const wantAll = switchOf('enabled')
+        const wantMemory = wantAll && switchOf('memoryEnabled')
+        const plan: Array<[string, boolean]> = [
+          ['inner_note', wantAll],
+          ['recall_memory', wantMemory],
+          ['forget_memory', wantMemory],
+        ]
+        for (const [label, want] of plan) {
+          const registered = toolDisposers.has(label)
+          if (want && !registered) registerTool(toolSpecs.get(label)?.( ), label)
+          if (!want && registered) {
+            try {
+              toolDisposers.get(label)?.()
+            } catch (error) {
+              logger.warn(`[tool] 注销 ${label} 失败：${error instanceof Error ? error.message : String(error)}`)
+            }
+            toolDisposers.delete(label)
+            logger.debug(`[tool] 已注销 ${label}`)
+          }
         }
       }
       if (tools === undefined) {
@@ -747,10 +963,16 @@ export async function apply(ctx: MindContext, config?: MindConfig): Promise<void
        * 记忆存在哪"的问题，内核只负责给结论排序。读不动就少给几条，绝不让它毁掉整次检索。
        */
       try {
-        registerTool(innerNoteTool(), 'inner_note')
+        /**
+         * 三个工具的**造法**先攒起来，由 `syncTools()` 按当前开关决定注册哪些。
+         *
+         * 存工厂而不是存 spec：`syncTools` 可能在中途把工具注销掉、之后又打开
+         * （用户来回拨开关），那时需要一份**新的** spec 重新注册。
+         */
+        toolSpecs.set('inner_note', () => innerNoteTool())
         // 长期记忆要**主动查**（短期记忆已经注进上下文了）。读的是跨会话档案：
         // 那是同一份"笔记本"，所有会话共用——语义上就该这样，也不必绑某个会话。
-        registerTool(
+        toolSpecs.set('recall_memory', () =>
           recallTool({
             memory: () => persist.memory,
             tunables: () => tunables,
@@ -767,7 +989,10 @@ export async function apply(ctx: MindContext, config?: MindConfig): Promise<void
             },
             // 跨会话：第一段看简介挑会话，第二段只进选中的会话。分页由工具切命中。
             // 拿不到"当前是哪个会话"就如实返回 no-session——宁可明说查不了，不要查错人。
-            crossSession: (query, page, pageSize, options) => {
+            //
+            // 「允许跨会话读取」关着时直接**不接这条依赖**：工具那边会如实回
+            // "跨会话查不了"，而不是偷偷给一份只有这一段的空结果让模型以为"别处没东西"。
+            crossSession: crossSessionOn ? (query, page, pageSize, options) => {
               try {
                 const session = options?.context?.agent?.session
                 const current = session === undefined ? '' : stateOfSession(session)?.session ?? ''
@@ -781,10 +1006,10 @@ export async function apply(ctx: MindContext, config?: MindConfig): Promise<void
                   options?.sessionId,
                 )
               } catch (error) {
-                warn(ctx, '[dsh-mind] 跨会话检索失败（这次只查本会话与跨会话库）', error)
+                warn(ctx, '[dsh-mind] 跨会话检索失败（这次只查这一段）', error)
                 return { entries: [], lookedAt: 0, entered: [], page, total: 0 }
               }
-            },
+            } : undefined,
             // 会话清单：模型不知道有哪些会话就没法挑着读（`/mind sessions` 是给人看的命令，它调不到）。
             listSessions: (context) => {
               try {
@@ -796,28 +1021,18 @@ export async function apply(ctx: MindContext, config?: MindConfig): Promise<void
                 return []
               }
             },
-            // 动作日志：磁盘那份（跨会话、不可变）+ 本会话刚记下还没落盘的那几条。
-            // 合并而不是只用其中一边：落盘是去抖的，刚记完立刻查会查不到。
-            actions: (context) => {
-              try {
-                const session = context?.agent?.session
-                const live = session === undefined ? [] : stateOfSession(session)?.actions ?? []
-                const disk = loadActions(root)
-                const seen = new Set(disk.map((record) => record.id))
-                const merged = [...disk, ...live.filter((record) => !seen.has(record.id))]
-                return merged.sort((a, b) => a.at - b.at)
-              } catch (error) {
-                warn(ctx, '[dsh-mind] 读动作日志失败', error)
-                return []
-              }
-            },
+            // 2026-11-29：`actions` 这个依赖删了（动作日志不做了）。
           }),
-          'recall_memory',
         )
         // 遗忘：**只在用户明确要求忘掉时**才该调（描述里写死了这条纪律）。
         // 工具负责回答"能不能删"，真正的删除在折叠那一步完成——所以它一样可重放。
-        registerTool(forgetTool({ memory: () => persist.memory, tunables: () => tunables }), 'forget_memory')
-        logger.info(`[dsh-mind] 已注册工具 ${INNER_NOTE_TOOL} / recall_memory / ${FORGET_TOOL}`)
+        toolSpecs.set('forget_memory', () => forgetTool({ memory: () => persist.memory, tunables: () => tunables }))
+        syncTools()
+        // 把同步函数交给 `agent/pre-step`：那一步会按最新开关再校一遍清单。
+        syncToolsRef = syncTools
+        logger.info(
+          `[dsh-mind] 工具已按当前开关接上（${[...toolDisposers.keys()].join(' / ') || '一个都没有'}）`,
+        )
       } catch (error) {
         warn(ctx, `[dsh-mind] 注册 ${INNER_NOTE_TOOL} 失败`, error)
       }
@@ -848,7 +1063,7 @@ export async function apply(ctx: MindContext, config?: MindConfig): Promise<void
    *
    * 声明放在这一层：命令闭包要往里写（`restore`），投影依赖要读它（`revive`）。
    */
-  const revived: MindState['memory']['global'] = []
+  const revived: MindState['memory']['entries'] = []
 
   const rebuild = (state: MindState, now: number): MindPersist => {
     const next = toPersist(state, stats, now)
@@ -862,52 +1077,73 @@ export async function apply(ctx: MindContext, config?: MindConfig): Promise<void
   }
 
   /**
-   * 把三层记忆 + 人设快照写成 v3 的快照文件：`global/memory.jsonl.zst`、
-   * `global/persona.jsonl.zst`、`short/<工作区键>.jsonl.zst`、`sessions/<会话 id>/memory.jsonl.zst`。
+   * 把记忆 + 人设快照写成 v3 的快照文件：`global/persona.jsonl.zst`、
+   * `sessions/<会话 id>/memory.jsonl.zst`。
    *
-   * `state` 缺省时只写"跨会话要带走的"（全局层 + 人设快照）：命令层手里只有存档、没有会话状态，
-   * 短期的家是会话状态，会话日记的家是那段对话，命令不该替它们编。
+   * 2026-11-26 改型：记忆只有一棵树，所以落盘只剩一件事——**按会话分家**。
+   * 一张平表按 `sessionId` 分组，每组写进它自己那个会话目录，写一整份（可修订）。
    *
-   * 每条写入都是一整份**新快照**：会话日记不再"只追加"——旧条目这次没出现就等于删了，
-   * 改了就改了。`reason` 说明这一次为什么写（到点总结 / 压缩后 / 收尾 / 人工 / 迁移）。
+   * `state` 缺省时只写人设快照：命令层手里只有存档、没有会话状态，
+   * 它不该替任何一段对话编造它自己的记忆。
+   *
+   * `reason` 说明这一次为什么写（到点总结 / 压缩后 / 收尾 / 人工 / 迁移）。
    */
   const writeLayers = (next: MindPersist, state: MindState | undefined, reason: SnapshotReason, seq?: number): boolean => {
     const now = Date.now()
     const opts = { reason, ...(seq === undefined ? {} : { seq }) }
-    // 全局层分两种：关于人/跨项目的，和在某个工作区里成立的（后者明写出处）。
-    const global: StoredEntry[] = next.memory.global.map((entry) => {
-      if (entry.scope === 'workspace' && typeof entry.ws === 'string' && entry.ws !== '') {
-        return asWorkspaceEntry(entry, entry.ws)
-      }
-      // 老档案里没有 ws 的条目：如实标 legacy，不替它编归属。
-      return toStored(entry, 'global', entry.ws === undefined ? { legacy: true } : {})
-    })
-    let ok = saveGlobal(root, global, now, opts)
-    ok = savePersonaState(
+    let ok = savePersonaState(
       root,
       { persona: next.persona, baseline: next.baseline, stats: next.stats, memory: { forgotten: next.memory.forgotten } },
       now,
       opts,
-    ) && ok
-    if (state === undefined) return ok
-    // 名单是权威，**两层都过**：`next.memory` 已经在 `rebuild` 里滤过一道，可会话那一桶
-    // 是从**活状态**取的，而活状态由会话日志派生、不知道宿主侧划过什么（`/mind forget`、
-    // `/mind reset-memory`）。不在这儿再滤一遍，手工清掉的条目下一次落盘就回来了。
+    )
+    if (state === undefined) {
+      // 命令层手里只有存档、没有会话状态。这时按**每条自己的 sessionId** 写：
+      // 同会话的合到一起，一次一份完整快照。
+      //
+      // 为什么不能再直接 `return ok`（早先就是这么写的）：那样命令改完 `persist.memory`
+      // 等于没改——`/mind clear here` 说清了、盘上一条没少；`/mind restore` 捞回来的
+      // 也没回到文件里。。2026-11-26 这一版才露出来，是因为分层删掉之后**命令层是唯一
+      // 的记忆写入口**，以前它还指望会话落盘顺带把改动带下去。
+      const bySession = new Map<string, StoredEntry[]>()
+      for (const entry of next.memory.entries) {
+        const stored = toStored(entry, entry.ws === undefined ? { legacy: true } : {})
+        const list = bySession.get(stored.sessionId)
+        if (list === undefined) bySession.set(stored.sessionId, [stored])
+        else list.push(stored)
+      }
+      // 关键：**清空也要写**。只遍历 `bySession` 的话，一个会话被删到一条不剩时
+      // 它就不在表里了，文件一次都不会重写——盘上那些条目原地不动，
+      // `/mind forget` 说"已划掉"、`/mind show` 也说没了，可重启之后又全回来了。
+      // （2026-11-26 实测踩到；跟当年"空快照也是内容"是同一类事故。）
+      const touched = new Set<string>([...bySession.keys(), ...listSessionIds(root)])
+      for (const sessionId of touched) {
+        const previous = loadSession(root, sessionId).entries.filter((entry) => !hostForgotten.has(entry.id))
+        const known = new Set(previous.map((entry) => entry.id))
+        for (const entry of bySession.get(sessionId) ?? []) {
+          if (!known.has(entry.id)) previous.push(entry)
+        }
+        ok = saveSession(root, sessionId, previous, now, opts) && ok
+      }
+      return ok
+    }
+    // 名单是权威：档案那份已滤过一道，可这里取的是**活状态**，而活状态由会话日志派生、
+    // 不知道宿主侧划过什么（`/mind forget`、`/mind reset-memory`）。
+    // 不在这儿再滤一遍，手工清掉的条目下一次落盘就回来了。
     const forgotten = [...new Set([...state.memory.forgotten, ...hostForgotten])]
     const live = withoutForgotten({ ...state.memory, forgotten })
-    // ⚠️ 短期文件**不再写入**（2026-11-24 这一层删掉）。
-    // 盘上老的 `short/*.jsonl.zst` 留着不动：它们在下一次启动时被搬进跨会话库
-    // （见 `adoptLegacyShort`），`/mind reset-memory` 时会由 `clearShort` 清掉。
-    // 会话日记：写一整份当前内容（可修订）。写完整份，就不会出现"旧条目还留在盘上"的矛盾。
-    if (state.session !== '') {
-      ok = saveSession(root, state.session, live.session.map((entry) => toStored(entry, 'session')), now, opts) && ok
+    // 按会话分家：一个会话一份文件，没有第二处落脚点。
+    const bySession = new Map<string, StoredEntry[]>()
+    for (const entry of live.entries) {
+      const stored = toStored(entry, entry.ws === undefined ? { legacy: true } : {})
+      const list = bySession.get(stored.sessionId)
+      if (list === undefined) bySession.set(stored.sessionId, [stored])
+      else list.push(stored)
     }
-    // 动作日志：**纯追加**（不可变事实）。跟上面几层不一样——它们记的是"当前认知"，
-    // 认知会变所以要整份覆盖；"我做过这件事"不会变，只能追加。
-    if (state.actions.length > 0) {
-      const added = appendActions(root, state.actions)
-      if (added > 0) logger.debug(`[dsh-mind] 动作日志新增 ${added} 条`)
+    for (const [sessionId, entries] of bySession) {
+      ok = saveSession(root, sessionId, entries, now, opts) && ok
     }
+    // 2026-11-29：动作日志那一段删了（原来在这里 append 进 `global/actions.jsonl`）。
     return ok
   }
 
@@ -926,7 +1162,7 @@ export async function apply(ctx: MindContext, config?: MindConfig): Promise<void
     try {
       // 假删的唯一入口：跟上一份落盘的档案比，"消失的条目"记进回收站（正文留着，随时能捞回来）。
       // 覆盖命令 / 工具 / 遗忘过滤 / 池子淘汰四条路；真删只有 `/mind purge` 一处。
-      const layers = (memory: MindState['memory']) => [...memory.session, ...memory.global]
+      const layers = (memory: MindState['memory']) => memory.entries
       const why = reason === 'manual' ? '人工操作（命令或清库）' : `会话落盘（${reason}）`
       trashGone(root, layers(committed), layers(next.memory), Date.now(), why)
       const ok = writeLayers(next, state, reason, seq)
@@ -964,6 +1200,257 @@ export async function apply(ctx: MindContext, config?: MindConfig): Promise<void
     if (writeArchive(next, latest.state, reason, seq)) logger.debug(`[dsh-mind] 存档已写回（${why}）`)
   }
 
+  /**
+   * 当前会话用的 provider / model。
+   *
+   * 为什么不能只用 `agentDefaultModel.currentSelection()`：那是**默认值**，
+   * 用户在会话里切过模型之后它不会跟着变。拿它去生成人格，可能用错 provider、
+   * 用错 key，轻则失败重则花钱在别的账号上。
+   *
+   * 所以主路是 `agent/pre-step` 的 payload（那次真的要用的那个），
+   * 备路才是默认值——新会话第一次 pre-step 之前就要生成时才用得上。
+   */
+  let cachedModelSelection: { provider: string; model: string } | null = null
+
+  /** 备路：读默认模型。拿不到返回 null（不编一个）。 */
+  const defaultModelSelection = (): { provider: string; model: string } | null => {
+    const svc = service<{ currentSelection(): unknown }>(ctx, 'agentDefaultModel')
+    if (svc === undefined) return null
+    try {
+      const selection = svc.currentSelection() as { provider?: unknown; model?: unknown } | null
+      if (selection === null || typeof selection !== 'object') return null
+      if (typeof selection.provider !== 'string' || typeof selection.model !== 'string') return null
+      return { provider: selection.provider, model: selection.model }
+    } catch {
+      return null
+    }
+  }
+
+  /**
+   * 用当前模型调一次，拿纯文本回来。
+   *
+   * ## 为什么这里不需要绕回合锁
+   *
+   * 它**只在命令路径上调**（`/mind init`），而宿主的命令执行是
+   * 「direct log-only appends — no turn wraps them」——**不持有回合锁**。
+   * 那个"在 `agent/turn-stopping` 回调栈里嵌套调模型会死等"的坑（别家插件踩出来的）
+   * 在这里够不着。
+   *
+   * ⚠️ 将来若要在 `agent/turn-stopping` / `agent/pre-step` / 工具 execute 的栈里
+   * 调它，必须先把调用推出那个栈（`setImmediate`），否则会卡住整个回合。
+   */
+  const generateWithModel = async (system: string, user: string, signal?: AbortSignal): Promise<string> => {
+    const llm = service<{ stream(options: unknown): AsyncIterable<unknown> }>(ctx, 'llm')
+    if (llm === undefined) throw new Error('这台宿主没有模型服务（llm），生成不了')
+    const selection = cachedModelSelection ?? defaultModelSelection()
+    if (selection === null) throw new Error('拿不到当前用的模型（provider / model）')
+
+    let text = ''
+    const stream = llm.stream({
+      provider: selection.provider,
+      model: selection.model,
+      system,
+      messages: [{ role: 'user', content: [{ type: 'text', text: user }] }],
+      // 上限卡住：人格文档 200-700 字，1500 token 足够，超了说明它在灌水。
+      maxTokens: 1500,
+      ...(signal === undefined ? {} : { signal }),
+    })
+    for await (const raw of stream) {
+      const chunk = raw as {
+        type?: string
+        text?: string
+        reason?: { kind?: string; failure?: { message?: string } }
+      }
+      if (chunk.type === 'text-delta' && typeof chunk.text === 'string') {
+        text += chunk.text
+      } else if (chunk.type === 'finish') {
+        const kind = chunk.reason?.kind
+        if (kind === 'error' || kind === 'aborted') {
+          throw new Error(chunk.reason?.failure?.message ?? `模型调用结束于 ${kind}`)
+        }
+      }
+    }
+    return text
+  }
+
+  /**
+   * 插件的自我体检：初始化报告的第一段。
+   *
+   * 为什么这一段必须放进 `/mind init`：**记忆默认是关的**（`memoryEnabled: false`）。
+   * 装完不打开，它什么都不记，而用户完全看不出来——他会以为"记忆坏了"。
+   * 初始化是唯一一个"用户愿意读几行字"的时刻，把这件事说清楚比什么都值。
+   */
+  const initReport = (): string[] => {
+    const existing = persist.persona.document
+    return [
+      '# 插件状态',
+      '',
+      `· 总开关：${switchOf('enabled') ? '开' : '**关着**（关了它不做任何事）'}`,
+      `· 注入：人设段 ${switchOf('enabled') && switchOf('injectPersona') ? '开' : '关'}｜实况段 ${switchOf('enabled') && switchOf('injectRealtime') ? '开' : '关'}`,
+      `· 记忆：${switchOf('memoryEnabled') ? '开' : '**关着** —— 不打开就什么都不记，也不会去查'}`,
+      `· 跨会话读取：${crossSessionOn ? '允许' : '不允许'}`,
+      `· 档案目录：${root}`,
+      `· 人设内核：${kernelPath}`,
+      `· 人格：${existing === null ? '还没有' : `已有一份（${existing.source === 'user' ? '你定的' : existing.source === 'generated' ? '生成的' : '它自己写的'}）`}`,
+    ]
+  }
+
+  /**
+   * 把它自己问出来：弹提问卡 → 收集素材 → 调一次模型 → 校验 → 写档案 → 交出待接管。
+   *
+   * 返回的是**给用户看的一段话**（命令层直接把它当命令结果）。
+   *
+   * 每一处失败都如实说、并且**什么都不改**——人格是最不该"凑一个"的东西。
+   *
+   * @param tail `/mind init` 后面那半个词。`reset` = 重写已有的人格。
+   */
+  const initPersona = async (agent: unknown, signal: AbortSignal, tail: string): Promise<string> => {
+    const liveAgent = agent as Parameters<typeof stateOfVia>[2]
+
+    // ① 已经有一个人格了，而且没说要重写 → 只做体检并告诉它怎么重写。
+    //
+    // 为什么不当场覆盖：人格是最不该"手滑改掉"的东西，而 `/mind init` 是个很容易
+    // 被顺手敲的命令。这条纪律和 `/mind clear`（裸写只列不真清）是同一个道理。
+    const existing = persist.persona.document
+    const wantsReset = /^(reset|重写|重新|重置)$/.test(tail.trim())
+    if (existing !== null && !wantsReset) {
+      return [
+        ...initReport(),
+        '',
+        '---',
+        '',
+        `人格已经有一份了（${existing.text.split('\n').filter((line) => line.trim() !== '').length} 行）。`,
+        '要重写它：`/mind init reset`。',
+        '只想看它现在写了什么：`/mind prompt`。',
+      ].join('\n')
+    }
+
+    // ② 问用户。没有这个服务就如实说，别退化成"让模型在对话里猜"。
+    const userQuestions = service<{
+      ask(request: unknown): Promise<{ answers: { id: string; selected: string[]; custom?: string }[] }>
+    }>(ctx, 'userQuestions')
+    if (userQuestions === undefined) {
+      return [
+        '# 这台宿主没有提问服务',
+        '',
+        '`/mind init` 要弹一张提问卡，需要 `userQuestions` 服务（DSH 0.2+ 才有）。',
+        '没有它的旧版本上，可以自己在设置页「人格」那一栏写——或者让我用 `inner_note` 的 persona 参数写一份。',
+      ].join('\n')
+    }
+
+    let answered: { answers: { id: string; selected: string[]; custom?: string }[] }
+    try {
+      answered = await userQuestions.ask({
+        questions: INIT_QUESTIONS.map((q) => ({
+          id: q.id,
+          header: q.header,
+          question: q.question,
+          ...(q.detail === undefined ? {} : { detail: q.detail }),
+          ...(q.options === undefined ? {} : { options: q.options }),
+          ...(q.multiSelect === undefined ? {} : { multiSelect: q.multiSelect }),
+        })),
+        agent: liveAgent,
+        signal,
+      })
+    } catch (error) {
+      // `CALLER_NOT_LIVE` / `DELEGATED_CALLER` / `ASK_ABORTED` 都会落到这里。
+      // 不区分得太细：用户看到的都是"这一次没问成"，原因放后面。
+      const message = error instanceof Error ? error.message : String(error)
+      logger.warn(`[人格] 提问失败：${message}`)
+      return [
+        '# 没问成',
+        '',
+        `原因：${message}`,
+        '',
+        '常见情况：这个会话不是普通会话（子 agent 里不能问），或者提问卡被关掉了。',
+        '什么都没改。',
+      ].join('\n')
+    }
+
+    // ② 把结构化答案合成"一句话答案"。选项与自由输入都要：用户可能两个都填。
+    const answers: InitAnswers = {}
+    for (const item of answered.answers) {
+      const custom = (item.custom ?? '').trim()
+      const selected = item.selected.join('、').trim()
+      const merged = custom !== '' && selected !== '' ? `${selected}（${custom}）` : custom !== '' ? custom : selected
+      if (merged !== '') answers[item.id] = merged
+    }
+
+    // ③ 收集素材：用户答案 + 记忆里的事实 + 行为统计。
+    const now = Date.now()
+    const material = gatherMaterial({
+      entries: persist.memory.entries,
+      answers,
+      days: Math.max(0, Math.floor((now - persist.persona.relation.firstSeenAt) / 86_400_000)),
+      turns: persist.persona.relation.turns,
+      pushbacks: persist.persona.relation.pushbacks,
+      previous: persist.persona.document?.text ?? null,
+    })
+
+    // ④ 生成。失败就退到规则兜底——宁可短、宁可糙，不许编。
+    const outcome = await generateDoc(
+      {
+        generate: async (system, user, sig) => generateWithModel(system, user, sig),
+        material: () => material,
+        note: (message) => logger.info(message),
+      },
+      signal,
+    )
+
+    let doc = outcome.doc ?? null
+    let fellBack = false
+    if (doc === null) {
+      doc = fallbackDoc(material, now)
+      fellBack = doc !== null
+    }
+    if (doc === null) {
+      return [
+        '# 没生成出来',
+        '',
+        outcome.reason ?? '模型这次没写出能用的东西，而且素材也不够拼一份兜底。',
+        '',
+        '什么都没改。可以再试一次，或者直接在设置页「人格」那一栏自己写。',
+      ].join('\n')
+    }
+
+    // ⑤ 写档案 + 交给投影，下一个事件进活状态。
+    // 走 `persist` 而不是活状态：人格是**档案级**数据（跨会话带走），
+    // 活状态由日志派生、没有写入 API。`pendingDoc` 负责让它当前就生效。
+    persist = { ...persist, persona: { ...persist.persona, document: doc } }
+    const saved = writeArchive(persist)
+    pendingDoc.value = doc
+
+    const head = fellBack
+      ? '# 生成没成功，用素材拼了一份（如实标注来源）'
+      : '# 初始化完成，人格已经写好'
+    const lines = [
+      head,
+      '',
+      ...initReport(),
+      '',
+      '---',
+      '',
+      doc.text,
+      '',
+      '---',
+      '',
+      ...(fellBack && outcome.reason !== undefined ? [`（${outcome.reason}）`, ''] : []),
+      `依据：${doc.evidence.length} 条记忆${doc.evidence.length === 0 ? '（刚装好，还没积累——这一份全靠你刚才答的）' : ''}。`,
+      saved ? '已写进档案，**下一个事件起就在注入里生效**（不用换会话）。' : '⚠️ 档案写入失败，这一份只在当前进程里。',
+      '',
+      '## 接下来',
+      '',
+      // 2026-12-02：这一段也改第一人称——`/mind init` 是它自己在报告自己的初始化结果，
+      // 用"它会"读起来像第三方在介绍它做什么。
+      memoryOn
+        ? '· 我会一边干活一边把值得留下的东西记下来，用 `/mind remember` 查我记得什么。'
+        : '· **记忆现在是关的**（上面那一行）。不打开我什么都不记——装完第一件事建议先去设置页「心念 → 记忆」把「开启记忆」打开。',
+      '· 过一段时间我积累够了，再敲 `/mind init reset` 重写一次：那时候我能从真实经历里提炼，比现在这份准。',
+      '· 想看现在到底往提示词里塞了什么：`/mind prompt`。',
+    ]
+    return lines.filter((line) => line !== '').join('\n')
+  }
+
   let timer: NodeJS.Timeout | null = null
   const scheduleSave = (): void => {
     if (timer !== null) return
@@ -989,11 +1476,30 @@ export async function apply(ctx: MindContext, config?: MindConfig): Promise<void
         // 不翻译时真机报 `Cannot read properties of undefined (reading 'layers')`，注册即失败。
         const source = spec as Record<string, unknown>
         const inner = source['handler'] as (invocation: unknown) => unknown
+        /** 把命令层的返回值翻成宿主认识的 `CommandResult`。 */
+        const toResult = (result: unknown): unknown =>
+          typeof result === 'string' ? { kind: 'success', text: result } : result
         const adapted: Record<string, unknown> = {
           ...source,
+          /**
+           * 契约翻译：宿主要的是 `CommandResult` 对象，命令层为了可读性返回字符串。
+           * 不翻译时真机报 `Cannot read properties of undefined (reading 'layers')`。
+           *
+           * ## 为什么要区分同步/异步两种返回（2026-12-01）
+           *
+           * 宿主的签名是 `handler: (invocation) => CommandResult | Promise<CommandResult>`，
+           * **两种都合法**。而 `/mind init` 会一路 `await`（问用户 → 调模型 → 写档案）。
+           *
+           * 这里**按返回值判断**，而不是把整条路改成 async——理由很实际：
+           * 绝大多数命令是纯同步的（看一眼状态），把它们全变成 Promise 会逼着
+           * 19 处调用点全部加 `await`，而收益是零。**改契约要改得值。**
+           */
           handler: (invocation: unknown) => {
             const result = inner(invocation)
-            return typeof result === 'string' ? { kind: 'success', text: result } : result
+            if (result !== null && typeof result === 'object' && typeof (result as Promise<unknown>).then === 'function') {
+              return (result as Promise<unknown>).then(toResult)
+            }
+            return toResult(result)
           },
         }
         // 同上：不能丢 this
@@ -1073,86 +1579,85 @@ export async function apply(ctx: MindContext, config?: MindConfig): Promise<void
        */
       const clearLayer = (layer: string, live: MindState | undefined): string => {
         const now = Date.now()
-        const memory = persist.memory
+        // 现读盘上所有会话（见 `allSessionsMemory`）：用启动时接管的那份快照去清，
+        // 会漏掉"这次启动之后别人才写下的"条目，等于清了假的。
+        const memory = allSessionsMemory(persist.memory, root)
+        const sessionId = live?.session ?? ''
+        const here = memory.entries.filter((entry) => entry.sessionId === sessionId)
+        const elsewhere = memory.entries.filter((entry) => entry.sessionId !== sessionId)
         if (layer === '' || layer === 'forgotten') {
-          const counts = {
-            session: (live?.memory.session ?? memory.session).length,
-            global: memory.global.length,
-          }
           return [
-            '用法：/mind clear <session|global|all>',
+            '用法：/mind clear <here|elsewhere|all>',
             '',
-            `现在：本会话日记 ${counts.session} 条｜跨会话库 ${counts.global} 条`,
+            `现在：这一段 ${here.length} 条｜别处 ${elsewhere.length} 条`,
             '',
-            '　· clear session　只清本会话日记（别的会话的日记命令碰不到，它们由各自的会话日志派生）',
-            '　· clear global　　只清跨会话库（日记不动）',
-            '　· clear all　　　　两层一起清（＝ reset-memory；人设与统计不动）',
+            '　· clear here　　　只清这一段（当前会话的记忆）',
+            '　· clear elsewhere　只清别处（别的会话的记忆；命令碰不到它们的活状态）',
+            '　· clear all　　　　两处一起清（＝ reset-memory；人设与统计不动）',
             '',
-            '清是不可逆的：这些 id 会进遗忘名单，之后不会被重新接管回来。要真清，把层名写上。',
+            '清是不可逆的：这些 id 会进遗忘名单，之后不会被重新接管回来。要真清，把范围写上。',
           ].join('\n')
         }
 
         const ids: string[] = []
-        // 短期层已删（2026-11-24）：`clear short` 不再存在。剩下两层。
-        if (layer === 'session') {
-          const sessionId = live?.session ?? ''
-          if (sessionId === '') return '这个会话还没有 id，日记无从清起。'
-          for (const entry of live?.memory.session ?? memory.session) ids.push(entry.id)
+        if (layer === 'here') {
+          if (sessionId === '') return '这个会话还没有 id，记忆无从清起。'
+          for (const entry of here) ids.push(entry.id)
           for (const entry of loadSession(root, sessionId).entries) ids.push(entry.id)
           saveSession(root, sessionId, [], now, { reason: 'manual' })
-        } else if (layer === 'global') {
-          for (const entry of memory.global) ids.push(entry.id)
-          for (const entry of loadGlobal(root).entries) ids.push(entry.id)
-          // 老短期文件里已经搬进库的条目，上面 `memory.global` 那一轮已经覆盖到了；
-          // 还没搬的（这次启动之后才产生的）在下一次启动会被搬进来，届时是全新的数据，
-          // 不需要在这里额外处理。
+        } else if (layer === 'elsewhere') {
+          for (const entry of elsewhere) ids.push(entry.id)
+          // 别处的记忆分散在各自的会话文件里：逐个会话清空（只清那些真有东西的）。
+          for (const other of new Set(elsewhere.map((entry) => entry.sessionId))) {
+            const onDisk = loadSession(root, other).entries
+            saveSession(root, other, [], now, { reason: 'manual' })
+            for (const entry of onDisk) ids.push(entry.id)
+          }
         } else {
-          return '用法：/mind clear <session|global|all>'
+          return '用法：/mind clear <here|elsewhere|all>'
         }
 
         const unique = [...new Set(ids)]
         // 档案那一份也要真的少了这批条目：回收站的捕获是"跟上一份落盘比，谁不见了"，
-        // 命令自己不动这一份的话，清日记就一条都记不进回收站（2026-11-16 实测）。
+        // 命令自己不动这一份的话，清记忆就一条都记不进回收站（2026-11-16 实测）。
         const gone = new Set(unique)
-        const kept = (list: MindState['memory']['session']) => list.filter((entry) => !gone.has(entry.id))
-        const nextMemory =
-          layer === 'session' ? { ...memory, session: kept(memory.session) } : { ...memory, global: [] }
-        persist = { ...persist, memory: markForgotten(unique, nextMemory), savedAt: now }
+        const kept = memory.entries.filter((entry) => !gone.has(entry.id))
+        persist = { ...persist, memory: markForgotten(unique, { ...memory, entries: kept }), savedAt: now }
         savedSignature = signature(persist)
         const ok = writeArchive(persist)
-        const what = layer === 'session' ? '本会话日记' : '跨会话库'
+        const what = layer === 'here' ? '这一段' : '别处'
         return [
-          `已清掉 ${what}：${unique.length} 条。`,
-          ok ? '名单与档案已经写下去（人设与统计没动）。' : '档案写入失败（原文件保留未动），但这一层已经写过空快照。',
+          `已清掉${what}：${unique.length} 条。`,
+          ok ? '名单与档案已经写下去（人设与统计没动）。' : '档案写入失败（原文件保留未动），但记忆已经写过空快照。',
           '',
-          layer === 'session'
-            ? '别的会话的日记命令碰不到（它们由各自的会话日志派生）——要清得停机删文件。'
+          layer === 'here'
+            ? '别的会话的记忆命令碰不到它们的活状态——要清得停机删文件，或者用 clear elsewhere。'
             : '正在跑的会话里它可能还看得见（状态由日志派生，命令改不了它）——**下一个事件起就干净**（名单每一步都会过滤）。',
         ].join('\n')
       }
 
-      /** `forget <层> <序号|片段>`：只在该层里找（序号来自 `show <层>`，各层各自从 1 开始）。 */
+      /** `forget <范围> <序号|片段>`：只在那个范围里找（序号来自 `show <范围>`，各范围各自从 1 开始）。 */
       const forgetInLayer = (layer: string, target: string, live: MindState | undefined): string => {
         const now = Date.now()
-        const liveMemory = live?.memory
-        const entries: MindState['memory']['session'] =
-          layer === 'global'
-            ? persist.memory.global
-            : (liveMemory?.session ?? persist.memory.session)
-        const label = layer === 'global' ? '跨会话库' : '本会话日记'
+        const sessionId = live?.session ?? ''
+        // 与 `showMemory` 同一分工：这一段看活状态，别处看盘（`allSessionsMemory`）。
+        // 混用会让 `forget elsewhere 1` 在"这一段"的序号表上找人——删错的正是这一条。
+        const all = allSessionsMemory(persist.memory, root)
+        const entries: readonly MemoryEntry[] =
+          layer === 'elsewhere'
+            ? all.entries.filter((entry) => entry.sessionId !== sessionId)
+            : (live?.memory ?? persist.memory).entries.filter((entry) => entry.sessionId === sessionId)
+        const label = layer === 'elsewhere' ? '别处' : '这一段'
         if (entries.length === 0) return `${label}里现在是空的，没什么可划。`
         if (target === '') return `用法：/mind forget ${layer} <序号|片段>（序号看 \`/mind show ${layer}\`）`
 
-        let chosen: MindState['memory']['session'][number] | undefined
+        let chosen: MemoryEntry | undefined
         const asIndex = Number.parseInt(target, 10)
         if (String(asIndex) === target && asIndex >= 1 && asIndex <= entries.length) {
           chosen = entries[asIndex - 1]
         } else {
-          const pool: MindState['memory'] = {
-            ...(liveMemory ?? persist.memory),
-            session: layer === 'session' ? entries : [],
-            global: layer === 'global' ? entries : [],
-          }
+          // 检索范围就是**这一批**：别处的记忆不能因为在这里说过的某句话被误删。
+          const pool: MindState['memory'] = { ...all, entries: [...entries] }
           const hits = findEntries(pool, target, 5).filter((hit) => hit.score >= 0.3)
           const first = hits[0]
           const second = hits[1]
@@ -1189,10 +1694,7 @@ export async function apply(ctx: MindContext, config?: MindConfig): Promise<void
       // ── 回收站：假删的挽回路径（恢复 / 撤销遗忘 / 真删）─────────────────────
 
       /** 回收站里的一条 → 内核能用的记忆条目（补回活状态时用）。 */
-      const asMemoryEntry = (
-        entry: TrashedEntry,
-        scope: MindState['memory']['session'][number]['scope'],
-      ): MindState['memory']['session'][number] => ({
+      const asMemoryEntry = (entry: TrashedEntry): MemoryEntry => ({
         id: entry.id,
         kind: entry.kind,
         text: entry.text,
@@ -1202,9 +1704,9 @@ export async function apply(ctx: MindContext, config?: MindConfig): Promise<void
         lastAt: entry.lastAt,
         because: entry.because,
         origin: entry.origin,
-        scope,
+        // 一条记忆必有家：回收站里的老条目没带会话 id 就归 `legacy`（"早先的"）。
+        sessionId: entry.sessionId !== undefined && entry.sessionId !== '' ? entry.sessionId : LEGACY_SESSION,
         ...(entry.ws === undefined ? {} : { ws: entry.ws }),
-        ...(entry.sessionId === undefined ? {} : { sessionId: entry.sessionId }),
         ...(entry.seq === undefined ? {} : { seq: entry.seq }),
       })
 
@@ -1214,8 +1716,9 @@ export async function apply(ctx: MindContext, config?: MindConfig): Promise<void
           .filter((entry) => entry.restoredAt === undefined)
           .sort((a, b) => b.trashedAt - a.trashedAt)
 
-      const layerLabel = (scope: string): string =>
-        scope === 'workspace' ? '手边' : scope === 'session' ? '本会话日记' : '跨会话库'
+      /** 回收站里的条目"原来在哪儿"——现在只有会话这一个维度。 */
+      const layerLabel = (sessionId: string): string =>
+        sessionId === LEGACY_SESSION ? '早先的' : `会话 ${shortId(sessionId)}`
 
       /** `show trash`：把回收站摊开给人看（序号与 `restore` / `purge` 对齐）。 */
       const trashList = (): string => {
@@ -1244,12 +1747,16 @@ export async function apply(ctx: MindContext, config?: MindConfig): Promise<void
       }
 
       /**
-       * `restore`：把回收站里的条目送回某一层。三件事必须一起做，少一件都是"恢复了但没用"：
+       * `restore`：把回收站里的条目送回它原来那个会话。三件事必须一起做，少一件都是"恢复了但没用"：
        *   ① **撤销遗忘**——不摘名单，捞回来也会在下一个事件被过滤掉；
-       *   ② **写回那一层的文件**——跨会话库写进档案（立刻生效），手边 / 日记写回各自文件；
+       *   ② **写回那个会话的文件**——立刻生效；
        *   ③ **记进 `revived`**——活状态由日志派生、命令改不了它，下一个事件由 `revive` 补上。
+       *
+       * 2026-11-26：没有"送回哪一层"这个问题了。一条记忆只有一个家（`sessionId`），
+       * 恢复就是回它自己那个会话；`/mind restore <n> <范围>` 那个可选参数随之取消。
        */
       const restoreTarget = (target: string, layerArg?: string): string => {
+        void layerArg
         const entries = pendingTrash()
         if (target === '' || target === 'trash' || target === '回收站') return trashList()
         const wantsAll = target === 'all' || target === '全部'
@@ -1264,55 +1771,24 @@ export async function apply(ctx: MindContext, config?: MindConfig): Promise<void
             ? '回收站是空的，没有可恢复的。'
             : `没对上要恢复的条目（「${target}」）——序号看 \`/mind show trash\`。什么都没做。`
         }
-        const to =
-          layerArg === 'short' || layerArg === 'workspace'
-            ? 'workspace'
-            : layerArg === 'session'
-              ? 'session'
-              : layerArg === 'global'
-                ? 'global'
-                : undefined
 
         const now = Date.now()
         const moved: string[] = []
-        const notes: string[] = []
         for (const entry of picked) {
-          const layer = to ?? entry.trashedFrom ?? entry.scope
-          if (layer === 'session' && (entry.sessionId ?? '') === '') {
-            notes.push(`「${entry.text.slice(0, 12)}…」没记住是哪个会话，恢复不了日记层——加 ` + '`global`' + ' 可以放进跨会话库。')
-            continue
-          }
+          const revivedEntry = asMemoryEntry(entry)
+          const sessionId = revivedEntry.sessionId
           hostForgotten.delete(entry.id)
-          if (layer === 'global') {
-            if (!persist.memory.global.some((e) => e.id === entry.id)) {
-              persist = {
-                ...persist,
-                memory: { ...persist.memory, global: [...persist.memory.global, asMemoryEntry(entry, 'global')] },
-                savedAt: now,
-              }
-            }
-          } else if (layer === 'workspace') {
-            const ws = entry.ws ?? ''
-            const stored = loadShort(root, ws).entries
-            if (!stored.some((e) => e.id === entry.id)) {
-              saveShort(
-                root,
-                ws,
-                [...stored, { ...entry, scope: 'workspace', ...(ws === '' ? {} : { ws }) }],
-                now,
-                { reason: 'manual' },
-              )
-            }
-          } else {
-            const sessionId = entry.sessionId ?? ''
-            const stored = loadSession(root, sessionId).entries
-            if (!stored.some((e) => e.id === entry.id)) {
-              saveSession(root, sessionId, [...stored, { ...entry, scope: 'session', sessionId }], now, { reason: 'manual' })
-            }
+          const stored = loadSession(root, sessionId).entries
+          if (!stored.some((e) => e.id === entry.id)) {
+            saveSession(root, sessionId, [...stored, toStored(revivedEntry)], now, { reason: 'manual' })
           }
-          revived.push(asMemoryEntry(entry, layer))
+          // 档案那一份也补上（`writeArchive` 只写人设与名单，记忆按会话写在上面了）。
+          if (!persist.memory.entries.some((e) => e.id === entry.id)) {
+            persist = { ...persist, memory: { ...persist.memory, entries: [...persist.memory.entries, revivedEntry] }, savedAt: now }
+          }
+          revived.push(revivedEntry)
           markTrashRestored(root, [entry.id], now)
-          moved.push(`[${KIND_LABEL[entry.kind]}] ${entry.text.slice(0, 20)}…→ ${layerLabel(layer)}`)
+          moved.push(`[${KIND_LABEL[entry.kind]}] ${entry.text.slice(0, 20)}…→ ${layerLabel(sessionId)}`)
         }
 
         persist = {
@@ -1328,8 +1804,6 @@ export async function apply(ctx: MindContext, config?: MindConfig): Promise<void
           ok ? '名单也撤了（不再被遗忘挡着），档案已经写下去。' : '档案写入失败（原文件保留未动）。',
           '',
           '它会在**下一个事件**起出现在面板与注入里（状态由日志派生，这一步只能这么补）。',
-          '日记层的恢复只在**这个会话**里可靠（重启后日记由会话日志重建）；要长期留住，恢复时加 `global`。',
-          ...(notes.length === 0 ? [] : ['', ...notes]),
         ].join('\n')
       }
 
@@ -1352,15 +1826,13 @@ export async function apply(ctx: MindContext, config?: MindConfig): Promise<void
         }
         savedSignature = signature(persist)
         const ok = writeArchive(persist)
-        const alive = [...persist.memory.session, ...persist.memory.global].some(
-          (entry) => entry.id === id,
-        )
+        const alive = persist.memory.entries.some((entry) => entry.id === id)
         return [
           `已从遗忘名单里撤掉：${id}`,
           ok ? '名单已经写下去。' : '档案写入失败（原文件保留未动）。',
           alive
-            ? '它本来就在三层里（只是被名单挡着），现在回来了——下一个事件起出现在面板与注入里。'
-            : '它已经不在三层里了。正文在回收站：`/mind show trash` 之后 `/mind restore <序号>`。',
+            ? '它本来就在记忆里（只是被名单挡着），现在回来了——下一个事件起出现在面板与注入里。'
+            : '它已经不在记忆里了。正文在回收站：`/mind show trash` 之后 `/mind restore <序号>`。',
         ].join('\n')
       }
 
@@ -1388,11 +1860,20 @@ export async function apply(ctx: MindContext, config?: MindConfig): Promise<void
       }
 
       try {
-        registerCommand(
-          mindCommand({
+        /**
+         * 命令层的依赖面。
+         *
+         * **提成变量是为了复用**：设置页的「清空所有记忆」要用同一个 `resetMemory`
+         * （2026-12-04）。规则只有一处——按钮和 `/mind reset-memory` 干的事必须完全一样，
+         * 各写一份必然分叉，而分叉的样子是"命令清干净了、按钮没清干净"，最难查。
+         */
+        commandDeps = {
             tunables: () => tunables,
             stateOfSession,
-            persist: () => persist,
+            // 命令层看到的"全部记忆"必须包括**别的会话刚写下的**（它们各在自己的文件里）。
+            // 只给 `persist`（启动时那份快照）的话，`/mind show elsewhere` 永远是空的，
+            // `clear elsewhere` 报"清了 0 条"——命令看着没坏，其实什么也没做（2026-11-26 实测）。
+            persist: () => ({ ...persist, memory: allSessionsMemory(persist.memory, root) }),
             stats: () => stats,
             trashList: () => trashList(),
             restore: (target, layerArg) => restoreTarget(target, layerArg),
@@ -1402,20 +1883,20 @@ export async function apply(ctx: MindContext, config?: MindConfig): Promise<void
             clear: (layer, live) => clearLayer(layer, live),
             remember: (query) => {
               const now = Date.now()
-              const global = persist.memory.global
-              if (global.length === 0) {
+              // 命令层看**别处**那些会话：这一段自己的记忆要动，得让它自己走 `forget_memory`。
+              const elsewhere = globalOnly(persist.memory)
+              if (elsewhere.entries.length === 0) {
                 return [
-                  '# 跨会话库还是空的',
+                  '# 别处还没有记忆',
                   '',
-                  '记忆是自动写的、够重要才固化：要么被反复取用（≥2 次），要么重要度高（≥0.75）。',
-                  '所以刚装上的头几天它是空的——短期记忆（手边那几条）在 `/mind` 里能看到，',
-                  '本会话的日记在 `sessions/<会话 id>/memory.jsonl.zst` 里（命令不动它）。',
+                  '记忆是它自己写下的（`inner_note` 的 remember 参数），每一条都归写下它的那个会话。',
+                  '这一段自己的记忆：`/mind show here`。',
                 ].join('\n')
               }
-              const hits = findEntries(globalOnly(persist.memory), query, 20)
+              const hits = findEntries(elsewhere, query, 20)
               const head =
                 query === ''
-                  ? `# 跨会话库 ${global.length} 条（按重要度倒序）`
+                  ? `# 别处的记忆 ${elsewhere.entries.length} 条（按重要度倒序）`
                   : `# 记得「${query}」的有 ${hits.length} 条`
               if (hits.length === 0) {
                 return [
@@ -1435,16 +1916,16 @@ export async function apply(ctx: MindContext, config?: MindConfig): Promise<void
                 .join('\n')
             },
             forget: (target, layer, live) => {
-              // 带层的用法（v2.4.x）：`forget short 3` / `forget global 片段` —— 只在该层里找
-              if (layer === 'short' || layer === 'session' || layer === 'global') {
+              // 带范围的用法：`forget here 3` / `forget elsewhere 片段` —— 只在那个范围里找
+              if (layer === 'here' || layer === 'elsewhere') {
                 return forgetInLayer(layer, target, live)
               }
               const now = Date.now()
               if (target === '') {
                 return [
-                  '用法：/mind forget [short|session|global] <序号|片段>',
+                  '用法：/mind forget [here|elsewhere] <序号|片段>',
                   '',
-                  '序号看 `/mind show <层>` 的输出（各层各自从 1 开始）；不带层时按"跨会话库"算（老习惯）。',
+                  '序号看 `/mind show <范围>` 的输出（各范围各自从 1 开始）；不带范围时按"别处"算（老习惯）。',
                   '关键词要够像原文——对上多条时它不会替你猜，会把候选列出来。',
                 ].join('\n')
               }
@@ -1499,11 +1980,91 @@ export async function apply(ctx: MindContext, config?: MindConfig): Promise<void
               ].join('\n')
             },
             sessions: sessionsText,
+            initPersona,
+            promptPreview: (live) => {
+              // 「这一轮到底发出去什么」——把两段注入按**真实调用顺序**重新算一遍。
+              //
+              // 为什么重算而不是缓存上次结果：缓存要多维护一份"上次发了什么"的状态，
+              // 而那个状态本身就可能与真相不符（这正是本命令要消除的东西）。
+              // 重算是纯函数调用，没有副作用，算出来的就是下一次请求会用的那份。
+              if (live === undefined) {
+                return [
+                  '# 这一轮发出去的提示词',
+                  '',
+                  '拿不到这个会话的状态，所以两段都是空的（新会话、或者投影还没走到第一步）。',
+                  '先随便说一句话，再敲一次。',
+                ].join('\n')
+              }
+              // 这里也要算上总控：否则总控关着时 `/mind prompt` 会显示「人设段 开」，
+              // 而实际上一个字都没发出去——诊断自己说谎比没有诊断更坏（2026-12-07）。
+              const masterOn = switchOf('enabled')
+              const personaOn = masterOn && switchOf('injectPersona')
+              const realtimeOn = masterOn && switchOf('injectRealtime')
+              const personaBody = personaOn ? personaText(live, tunables) : ''
+              const realtimeBody = realtimeOn
+                ? realtimeText(live, tunables, Date.now(), undefined, switchOf('memoryEnabled'))
+                : ''
+
+              /** 一段的体检结论：开了没有、多长、撞没撞上限、撞了截在哪。 */
+              const audit = (
+                title: string,
+                on: boolean,
+                text: string,
+                limit: number,
+                where: string,
+              ): string[] => {
+                if (!on) return [`## ${title}`, '', `**没开**（设置里的开关关着）→ 这一段整段不出现。`]
+                if (text.trim() === '') {
+                  return [
+                    `## ${title}`,
+                    '',
+                    `**空**。放在 ${where}，但这一轮没有任何可写的东西。`,
+                    '（空是合法状态：没有素材时这一段的正确形式就是不存在，不要用废话填满它。）',
+                  ]
+                }
+                const hitLimit = text.length >= limit - 20
+                return [
+                  `## ${title}`,
+                  '',
+                  `放在 ${where}｜**${text.length} 字**（上限 ${limit}）` +
+                    (hitLimit ? `｜⚠️ **撞到上限，尾巴被截掉了**` : ''),
+                  '',
+                  '```text',
+                  text,
+                  '```',
+                ]
+              }
+
+              const lines: string[] = [
+                '# 这一轮真的会发出去的两段',
+                '',
+                '这是按**当前状态**重算出来的，不是上次发过的缓存——它就是下一次请求会用的那一份。',
+                '（`/mind` 这个命令本身不进模型上下文，所以这里多长都不会撑爆什么。）',
+                '',
+                ...audit('人设段（系统提示词）', personaOn, personaBody, SEGMENT_LIMITS.persona, '`systemPrompt.section`，order 132'),
+                '',
+                ...audit('实况段（请求末尾）', realtimeOn, realtimeBody, SEGMENT_LIMITS.realtime, '`systemPrompt.context`，order 133'),
+                '',
+                '---',
+                '',
+                '## 怎么看这个输出',
+                '',
+                `· 两段都空 → 先看总开关（现在是 ${flag(config, 'enabled') ? '开着的' : '**关着的**'}）`,
+                '· 人设段里全是"我说话：…"这种叙述句 → 那是六轴兜底文案，说明**它还没写过人格**',
+                '· 实况段里全是"主要是挫败——…""合起来：…" → 那是**状态描述**，不是给人执行的指令',
+                '· 存在但你觉得没用 → 先看这段话里有没有一句是"我该怎么说"，没有就是形态不对',
+              ]
+              return lines.join('\n')
+            },
             personaFile: () => kernelPath,
             diagnose: () => {
+              // 全部走实时读（2026-12-07）：这里报的是"现在是什么状态"，
+              // 用启动快照报就是骗人——用户刚关了开关，它会说还开着。
+              const masterOn = switchOf('enabled')
               const lines = [
-                `总开关：${enabled ? '开' : '关'}`,
-                `注入：人设段 ${flag(config, 'injectPersona') ? '开' : '关'}｜实况段 ${flag(config, 'injectRealtime') ? '开' : '关'}`,
+                `总开关：${masterOn ? '开' : '关'}`,
+                `注入：人设段 ${masterOn && switchOf('injectPersona') ? '开' : '关'}｜实况段 ${masterOn && switchOf('injectRealtime') ? '开' : '关'}`,
+                `记忆：${switchOf('memoryEnabled') ? '开' : '关'}｜跨会话读取：${switchOf('memoryCrossSession') ? '允许' : '不允许'}`,
                 `状态 schema：${hasZod ? 'zod（宿主自带）' : 'zod 不可用，已降级为浅校验'}`,
                 `存储目录：${root}（跨会话库 global/memory.jsonl.zst｜人设与统计 global/persona.jsonl.zst）`,
                 `人设内核：${kernelPath}`,
@@ -1515,12 +2076,12 @@ export async function apply(ctx: MindContext, config?: MindConfig): Promise<void
             logTail: (limit) => logger.tail(limit),
             resetArchive: () => {
               const fresh = normalizePersist(undefined, Date.now())
-              const before = persist.memory.global.length + persist.memory.session.length
+              const before = persist.memory.entries.length
               persist = fresh
               savedSignature = signature(fresh)
-              // 清空 = 全局层与人设层各追加一份空快照（读取只认最后一行），短期的每份文件也清掉
+              // 清空 = 人设层追加一份空快照 + 每个会话的记忆都清掉（读取只认最后一行）。
               const ok = writeArchive(fresh, undefined, 'manual')
-              const cleared = clearShort(root, Date.now())
+              const cleared = clearSessions(root, Date.now())
               // 再留一个「下次启动清空」标记：正在跑的会话会把状态写回存档，
               // 所以真正清干净要等下一次启动（那一刻还没有会话状态，没人能写回来）。
               let marked = false
@@ -1533,7 +2094,7 @@ export async function apply(ctx: MindContext, config?: MindConfig): Promise<void
               }
               if (!ok) return `存档清空失败（写入出错），原文件保留未动：${root}`
               return [
-                `存档已清空（原有 ${before} 条记忆、${cleared} 份短期）：人设自我认知 + 长期记忆从空开始。`,
+                `存档已清空（原有 ${before} 条记忆、${cleared} 个会话的记忆文件）：人设自我认知 + 记忆从空开始。`,
                 `目录：${root}`,
                 '',
                 '**要彻底干净，请重启一次 DSH。** 正在跑的会话，状态是从它自己的日志折叠出来的，',
@@ -1558,36 +2119,28 @@ export async function apply(ctx: MindContext, config?: MindConfig): Promise<void
             resetMemory: () => {
               const now = Date.now()
               const before = persist.memory
-              // id 要从**磁盘**上收（三层都收）：档案里只有跨会话层，手边住在会话状态那边、
-              // 会话日记住在各会话目录里。只从 `persist.memory` 收，会把日记那层漏出名单——
-              // 2026-11-13 真机就是这么漏的（有两条没被划掉，随后又被写回盘上）。
-              const ids = [
-                ...new Set([
-                  ...collectMemoryIds(root),
-                  ...before.session.map((entry) => entry.id),
-                  ...before.global.map((entry) => entry.id),
-                ]),
-              ]
+              // id 要从**磁盘**上收：档案里是全部会话的条目，但盘上可能还有更旧的（归档过的）。
+              // 只从 `persist.memory` 收会漏——2026-11-13 真机就是这么漏的
+              // （有两条没被划掉，随后又被写回盘上）。
+              const ids = [...new Set([...collectMemoryIds(root), ...before.entries.map((entry) => entry.id)])]
               for (const id of ids) hostForgotten.add(id)
               persist = {
                 ...persist,
                 memory: {
                   ...before,
-                  session: [],
-                  global: [],
+                  entries: [],
                   forgotten: [...hostForgotten].slice(-500),
                 },
                 savedAt: now,
               }
               savedSignature = signature(persist)
               const ok = writeArchive(persist)
-              const shorts = clearShort(root, now)
               const diaries = clearSessions(root, now)
               if (!ok) return `清记忆失败（写入出错），原文件保留未动：${root}`
               return [
-                `记忆已清空：原有 ${ids.length} 条（本会话日记 ${before.session.length}｜跨会话库 ${before.global.length}）。`,
+                `记忆已清空：原有 ${ids.length} 条。`,
                 `**人设、性情基线、相处统计原样保留**（要连它们一起归零，用 \`/mind reset-archive\`）。`,
-                `旧的短期文件清了 ${shorts} 份，会话日记清了 ${diaries} 份；那批 id 进了遗忘名单（共 ${persist.memory.forgotten.length} 条），不会被重新接管回来。`,
+                `会话记忆文件清了 ${diaries} 份；那批 id 进了遗忘名单（共 ${persist.memory.forgotten.length} 条），不会被重新接管回来。`,
                 '',
                 '刚被划掉的条目在**正在跑的会话**里可能还看得见（它的状态由日志派生，命令改不了它），',
                 '但盘上已经是空的、名单也挡着：重启一次 DSH 就彻底干净了（不需要等重启才能不再写回去）。',
@@ -1623,8 +2176,8 @@ export async function apply(ctx: MindContext, config?: MindConfig): Promise<void
                 `你写的 persona.md 不受影响：${kernelPath}`,
               ].join('\n')
             },
-          }),
-        )
+        }
+        registerCommand(mindCommand(commandDeps))
         logger.info('[dsh-mind] 已注册命令 /mind')
       } catch (error) {
         warn(ctx, '[dsh-mind] 注册 /mind 失败', error)
@@ -1712,7 +2265,58 @@ export async function apply(ctx: MindContext, config?: MindConfig): Promise<void
   // 设置页半边：把配置接到宿主的 `settings` 服务上，再开一条受围栏的路由给客户端读写。
   // 三个服务（settings / webServer / connection）全是动态可选注入——没有它们，
   // 聊天照旧，只是设置页里没有可编辑的入口（页面会如实说明原因）。
-  registerSettingsBridge(ctx)
+  const bridge = registerSettingsBridge(
+    ctx,
+    {
+      get: () => persist.persona.document,
+      update: (text) => {
+        const body = normalizeDocText(text)
+        if (body === '') {
+          return { ok: false, reason: '自我介绍不能是空的。要把它整个清掉，用 `/mind reset-archive`。' }
+        }
+        const doc = { text: body, at: Date.now(), source: 'user' as const, evidence: [] }
+        persist = { ...persist, persona: { ...persist.persona, document: doc } }
+        const ok = writeArchive(persist)
+        if (ok) pendingDoc.value = doc
+        return { ok, reason: ok ? undefined : '写档案失败，什么都没改。' }
+      },
+    },
+    {
+      /**
+       * 重置全部配置：把设置服务里这一条的 live 字段全部回到出厂值。
+       *
+       * **不碰记忆、不碰自我介绍**——那两样各有自己的按钮，混在一起用户就
+       * 不知道自己按的到底是哪一个了。
+       */
+      resetConfig: async () => {
+        const face = bridge.face()
+        if (face === undefined) throw new Error('这台宿主没有提供设置服务，只能在配置文件里改。')
+        const current = face.get()
+        await face.reset(current.revision)
+        // 配置变了要重新读一遍 tunables：`config` 是启动时算出来的快照，
+        // 不刷新的话"重置了但行为没变"——那是最难查的一类错。
+        applyConfigFrom(face.get().value)
+      },
+      /** 清空所有记忆：**复用命令那条路**，规则只有一处。 */
+      clearMemory: async () => {
+        if (commandDeps === undefined) throw new Error('/mind 命令没注册上，清记忆暂时不可用。')
+        return commandDeps.resetMemory()
+      },
+      /** 日志文件夹：与 `configureLogger` 给的是同一个位置（口径只此一处）。 */
+      logDir: () => path.dirname(logFile(root)),
+      // `openLogDir`（打开日志文件夹）已删（2026-12-04 用户决定）。
+      // 原因：插件跑在宿主的 Node 进程里，拉起资源管理器要穿过 Electron 的进程模型
+      // 与沙箱。实测 `spawn('explorer', [dir])` **静默什么都不做**——explorer 是单实例
+      // 程序，新起的那个把请求转给已有实例就以 1 退出，而 detached 恰好切断了那条通道；
+      // 换 `cmd /c start` 又依赖这个进程能不能碰到桌面会话。
+      // 一条"能不能打开窗口"取决于部署形态的功能，不该留在插件里。
+      // 路径照旧显示（`logDir`），可选中复制，用户自己粘贴到资源管理器地址栏。
+    },
+  )
+  // 让前面那些 `switchOf(...)` 从这里起能读到实时配置。
+  // 赋值放在 `registerSettingsBridge` 返回之后——之前调用的那些（`apply` 前半段）
+  // 会退回启动快照，那条路本来就是对的：没有设置服务时也该能跑。
+  bridgeRef = bridge
 
   logger.info('[dsh-mind] 接线完成')
 }

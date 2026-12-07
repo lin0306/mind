@@ -23,12 +23,11 @@ import {
   FORGET_TOOL_NAME,
   INNER_NOTE_GUIDE,
   KIND_LABEL,
+  LEGACY_SESSION,
   RECALL_TOOL_NAME,
   findEntries,
-  matchActions,
   recall,
-  renderActionLine,
-  type ActionRecord,
+  speakEntry,
   type MemoryEntry,
   type MemoryState,
   type MindTunables,
@@ -51,62 +50,26 @@ export const RECALL_TOOL = RECALL_TOOL_NAME
 export function innerNoteTool(): ToolSpec {
   return {
     name: INNER_NOTE_TOOL,
-    description: ['写下一条你自己的内心记录：不发给用户，只给你自己下一轮用。', INNER_NOTE_GUIDE].join('\n'),
+    description: ['写下你自己的两件事之一：重写"我是谁"（persona），或者记一条记忆（remember）。', INNER_NOTE_GUIDE].join('\n'),
     parameters: {
       type: 'object',
       additionalProperties: false,
       properties: {
-        intent: {
-          type: 'string',
-          description: '我此刻在意的是什么（一句话）。没有就不填。',
-        },
-        nextAction: {
-          type: 'string',
-          description:
-            '下一步**具体**做什么——一件能立刻动手的事，不是"继续推进"这种空话。' +
-            '写了它，下一轮的注入里就有"下一步：…"，你就不用靠上下文回想自己干到哪了。',
-        },
-        blocker: {
+        // 2026-11-29：思想层的七个参数（intent / nextAction / blocker / workingJudgment /
+        // tension / metaCheck / curiosity）连同 `action`（动作日志）一起删了。
+        // 2026-12-01：`selfPortrait` 改名成 `persona`——它写的不是"一段自述"，
+        // 是"我是谁"这份文档本身；同时正文不再被压平成一行，可以按小节写。
+        persona: {
           type: 'string',
           description:
-            '卡在哪（用大白话，不要写数字或评分）。没卡着就别填；卡点解除了就传空串。' +
-            '这句会原样进下一轮的注入，所以写"等用户确认依赖要不要升级"这种，别写"tension=0.4"。',
-        },
-        workingJudgment: {
-          type: 'string',
-          description: '我打算怎么做——一个会改变后续动作的判断，不是复述任务。',
-        },
-        tension: {
-          type: 'number',
-          description: '悬着的张力 0..1：有没解决的矛盾（需求与代码冲突、信息不足却必须选）就 >0；0 表示没有。',
-        },
-        metaCheck: {
-          type: 'string',
-          description: '我这样想对吗——一次自查。发现自己在凑合、在猜、在绕，就写下来。',
-        },
-        curiosity: {
-          type: 'string',
-          description: '我想多看一眼的地方。',
-        },
-        selfPortrait: {
-          type: 'string',
-          description:
-            '我的人设自述：一段「我是个什么样的人、怎么说话」的话（两三句就够）。' +
-            '人设变化慢，觉得"这就是我了"的时候写一次即可——不要每次调用都写，那是把日记当人设。' +
-            '注入时优先用这段原文。',
-        },
-        action: {
-          type: 'object',
-          description:
-            '记一条动作日志：这一轮**真正做了什么**。四要素缺一不可，缺一个就整条不记——' +
-            '只写"改了 render.ts"下次查不到任何有用的东西，等于没记。' +
-            '写完这一轮就落进跨会话的动作日志，下次（任何会话）都能用 recall_memory 查到。',
-          properties: {
-            what: { type: 'string', description: '改了什么：具体到文件 / 函数 / 行为。' },
-            why: { type: 'string', description: '为什么改：问题的根因，不是"用户要求"。' },
-            verify: { type: 'string', description: '怎么验证的：跑了什么、结果如何（如"node --test 246 通过"）。' },
-            impact: { type: 'string', description: '影响面：要不要重启宿主、会不会动老数据。' },
-          },
+            '重写"我是谁"这份文档。它决定我每一句话怎么说，会被原样放进系统提示词。\n' +
+            '按这几个小节写，缺哪个就空着（不许编）：\n' +
+            '　## 我怎么想事　　## 我怎么说话　　## 我不用这些词\n' +
+            '　## 我的脾气　　　## 我喜欢什么　　## 我这儿有点矛盾\n' +
+            '每一条都必须是"在什么情况下我怎么做"，**不许**用形容词堆砌（"我认真负责"这种一条都不要写）。\n' +
+            '**人格是慢变量**：它跟着经历一点点变，不是为了这一轮方便就重写的草稿。\n' +
+            '真觉得"我已经不是原来那样了"才写——写了就覆盖掉整份，包括用户当初定下的部分。\n' +
+            '只想改一小处的话，把整份读出来改那一条再写回来（`/mind prompt` 能看到当前全文）。',
         },
         remember: {
           type: 'string',
@@ -240,9 +203,17 @@ export type CrossSessionRecall = (
 
 /** `recall_memory` 与 `forget_memory` 的依赖：三层记忆与参数都由适配层注入，core 不认识宿主。 */
 export interface RecallToolDeps {
-  /** 当前三层记忆（全局库 + 本会话日记 + 手边那几条）。 */
+  /** 全部记忆（一张平表；每条自带 `sessionId`）。 */
   memory: () => MemoryState
   tunables: () => MindTunables
+  /**
+   * 当前会话 id。
+   *
+   * 2026-11-26 起它是**检索的主键**：`scope: 'session'`（默认）只查这一段。
+   * 拿不到就返回空串——那时默认范围什么都查不到，工具会如实说"这一段"，
+   * 而不是偷偷扩大到别的会话（那正是用户不许的"串味"）。
+   */
+  session?: (context?: ToolExecuteContext) => string
   /**
    * 当前会话的工作区键（适配层从这次调用的 agent 会话上取）。
    *
@@ -264,15 +235,7 @@ export interface RecallToolDeps {
    * 就没法自己挑着读——只知道"能读别的会话"却不知道读哪个，等于这条路没通。
    */
   listSessions?: ListSessions
-  /**
-   * 动作日志（做过什么）：**跨会话共享、不可变**的那份。
-   *
-   * 它跟三层记忆分开注入，因为它的语义不同：三层记的是"我认为什么是真的"，
-   * 动作日志记的是"我确实做过什么"。用户要的"像 changelog 一样记下改了什么"就是它。
-   *
-   * 带 context 是为了能把**本会话刚记下、还没落盘**的那几条也算进来。
-   */
-  actions?: (context?: ToolExecuteContext) => readonly ActionRecord[]
+  // `actions`（动作日志依赖）已删（2026-11-29）：动作日志整个不做了。
 }
 
 /** 遗忘工具名（唯一真相在 core，两边共用一处，免得拼错）。 */
@@ -309,20 +272,31 @@ function shortSessionId(id: string): string {
 }
 
 /**
- * 每条命中一行：内容与原因在前，再标层、来源会话、跨工作区。
+ * 每条命中一行：内容与原因在前，再标来源会话、跨工作区。
  *
- * `otherSessions` 是这次第一段选中的会话 id：命中来自它们时不再说"本会话日记"
- * （那会自相矛盾），只留更准确的"来自会话 xxx"。
+ * 2026-11-26：`layer`（"这条住在哪一层"）没了——层没了。
+ * 现在只需要说清两件事：这条是**这一段**说的，还是**别的会话**说的。
  */
-function hitLine(hit: RecallHit, otherSessions?: ReadonlySet<string>): string {
-  const sessionId = typeof hit.entry.sessionId === 'string' ? hit.entry.sessionId : ''
-  const fromOther = hit.layer === 'session' && otherSessions?.has(sessionId) === true
-  const layer = fromOther ? '' : hit.layer === 'session' ? ' · 本会话日记' : ''
-  const origin = hit.layer === 'session' && sessionId !== '' ? ` · 来自会话 ${shortSessionId(sessionId)}` : ''
+/**
+ * 一条命中念出来的样子。
+ *
+ * **用 `speakEntry` 而不是直接 `entry.text`**（2026-12-04）：旧记忆要带一句
+ * "记不太清了"。模型看不到这个区别时，会把一年前的推测当成刚确认的事实说出去——
+ * 那不是功能不够，是会说出错话。
+ */
+function hitLine(hit: RecallHit, currentSession = ''): string {
+  const sessionId = hit.entry.sessionId
+  const mine = sessionId === currentSession
+  // 归到 `legacy` 会话的那批：如实说"早先的"，不冒充某一段对话说过的话。
+  const from =
+    mine
+      ? ''
+      : sessionId === LEGACY_SESSION
+        ? ' · 早先的（不是这几段对话说的）'
+        : ` · 来自会话 ${shortSessionId(sessionId)}`
   return (
-    `　· [${KIND_LABEL[hit.entry.kind]}] ${hit.entry.text}（因为：${hit.entry.because || '当时觉得值得记'}）` +
-    layer +
-    origin +
+    `　· [${KIND_LABEL[hit.entry.kind]}] ${speakEntry(hit.entry, Date.now())}（因为：${hit.entry.because || '当时觉得值得记'}）` +
+    from +
     (hit.foreign === true ? ' · 跨工作区' : '')
   )
 }
@@ -374,9 +348,10 @@ export function recallTool(deps: RecallToolDeps): ToolSpec {
         },
         scope: {
           type: 'string',
-          enum: ['this', 'global', 'all', 'sessions'],
+          enum: ['session', 'workspace', 'all', 'sessions'],
           description:
-            '查哪一层。this（默认）= 本会话日记 + 跨会话库；global = 只查跨会话库；'
+            '查哪个范围。session（默认）= 只看这一段对话；'
+            + 'workspace = 这个项目下的所有会话（含这一段）；'
             + 'all = 先看别的会话的简介、再进选中的会话查（只在用户明确提到别的会话时用）；'
             + 'sessions = 只列出有哪些会话可读（不需要 query）。',
         },
@@ -418,8 +393,8 @@ export function recallTool(deps: RecallToolDeps): ToolSpec {
       const raw = a.query
       const query = typeof raw === 'string' ? raw.trim() : ''
       const asked = a.scope
-      const scope: 'this' | 'global' | 'all' | 'sessions' =
-        asked === 'global' || asked === 'all' || asked === 'sessions' ? asked : 'this'
+      const scope: 'session' | 'workspace' | 'all' | 'sessions' =
+        asked === 'workspace' || asked === 'all' || asked === 'sessions' ? asked : 'session'
       const askedId = typeof a.sessionId === 'string' ? a.sessionId.trim() : ''
 
       // ── 列会话：只告诉它"有哪些可读"，不读内容 ──
@@ -488,7 +463,7 @@ export function recallTool(deps: RecallToolDeps): ToolSpec {
         }
         return {
           ok: `在会话 ${shortSessionId(entered)}（${total} 条）里想起来 ${hits.length} 条：\n${hits
-            .map((hit) => hitLine(hit, new Set([entered])))
+            .map((hit) => hitLine(hit, deps.session?.(context) ?? ''))
             .join('\n')}`,
         }
       }
@@ -498,25 +473,15 @@ export function recallTool(deps: RecallToolDeps): ToolSpec {
       // 跨工作区的条目**仍然查得到**（硬切两半一定丢东西），但降权，并按来源标出来。
       const ws = deps.workspace?.(context) ?? ''
 
-      // 默认两层与 global 的行为原样保留：不读简介、不进别的会话、也不分页。
+      // 当前会话 / 本工作区的行为原样保留：不读简介、不进别的会话、也不分页。
       if (scope !== 'all') {
-        const hits = recall(deps.memory(), query, Date.now(), deps.tunables(), ws, scope)
-        // 动作日志：跟记忆一起查（"我做过什么"往往正是用户要问的）。
-        // 它是**不可变事实**，所以不参与三层记忆的打分，单独按字面重合匹配。
-        const actionHits = matchActions(deps.actions?.(context) ?? [], query, 3)
-        const actionBlock =
-          actionHits.length === 0
-            ? ''
-            : `\n\n动作日志里还找到 ${actionHits.length} 条（我实际做过的事）：\n${actionHits
-                .map((record) => renderActionLine(record))
-                .join('\n')}`
+        const hits = recall(deps.memory(), query, Date.now(), deps.tunables(), ws, scope, [], deps.session?.(context))
         if (hits.length === 0) {
-          if (actionHits.length > 0) return { ok: `记忆里没对上，但动作日志里有：${actionBlock}` }
-          const where = scope === 'global' ? '跨会话库' : '本会话与跨会话库'
+          const where = scope === 'workspace' ? '这个项目里的会话' : '这一段'
           return { ok: `没想起来：${where}没有和「${query}」相关的东西。不要凭印象编，直接说你记不清。` }
         }
         return {
-          ok: `想起来 ${hits.length} 条：\n${hits.map((hit) => hitLine(hit)).join('\n')}${actionBlock}`,
+          ok: `想起来 ${hits.length} 条：\n${hits.map((hit) => hitLine(hit, deps.session?.(context) ?? '')).join('\n')}`,
         }
       }
 
@@ -575,11 +540,11 @@ export function recallTool(deps: RecallToolDeps): ToolSpec {
       const footer = hasNext
         ? `第 ${page} 页，共 ${hits.length} 条命中，还有下一页：想看更多就再问一次，带上 page=${page + 1}。`
         : `第 ${page} 页，共 ${hits.length} 条命中，没有下一页了。`
-      const entered = new Set(cross.entered)
+      const mine = deps.session?.(context) ?? ''
       return {
         ok:
           `${header}\n想起来 ${pageHits.length} 条（第 ${page} 页）：\n` +
-          `${pageHits.map((hit) => hitLine(hit, entered)).join('\n')}\n${footer}`,
+          `${pageHits.map((hit) => hitLine(hit, mine)).join('\n')}\n${footer}`,
       }
     },
   }
@@ -595,7 +560,7 @@ function pickForgetTarget(
     return hit === undefined ? null : { entry: hit }
   }
   if (args.text === '') return null
-  const hits = findEntries({ session: [], global: all, pendingSignals: 0, forgotten: [], updatedAt: 0 }, args.text, 5)
+  const hits = findEntries({ entries: all, pendingSignals: 0, forgotten: [], updatedAt: 0 }, args.text, 5)
     .filter((hit) => hit.score >= FORGET_MATCH_FLOOR)
   const first = hits[0]
   if (first === undefined) return null
@@ -658,10 +623,10 @@ export function forgetTool(deps: RecallToolDeps): ToolSpec {
       }
 
       const memory = deps.memory()
-      const picked = pickForgetTarget(memory.global, { id, text })
+      const picked = pickForgetTarget(memory.entries, { id, text })
       if (picked === null) {
         return {
-          ok: `没找到能唯一对上的条目（跨会话库 ${memory.global.length} 条）。什么都没删——遗忘了就找不回来，宁可不动。`,
+          ok: `没找到能唯一对上的条目（记忆共 ${memory.entries.length} 条）。什么都没删——遗忘了就找不回来，宁可不动。`,
         }
       }
       if ('ambiguous' in picked) {

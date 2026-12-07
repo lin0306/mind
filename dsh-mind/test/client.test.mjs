@@ -92,8 +92,9 @@ test('面板数据链路：wire 里 viewSchema 与 view 成对，且 view 给的
         callId: 'c2',
         name: 'inner_note',
         arguments: JSON.stringify({
-          intent: '先确认需求再动手',
-          metaCheck: '别急着写',
+          // 2026-11-29：`intent` / `metaCheck` / `tension` 跟着思想层删了。
+          // 现在这个工具能写的只剩人设自述与记忆，所以这里就写这两样。
+          persona: '## 我怎么想事\n- 先确认需求再动手，不急着写。',
           // v2.3：记忆由它自己整理成一句话（用户的原话一概不入库）
           remember: '这个项目用 pnpm，不要用 npm',
           rememberKind: 'agreement',
@@ -114,7 +115,18 @@ test('面板数据链路：wire 里 viewSchema 与 view 成对，且 view 给的
     for (const line of section.lines) assert.equal(typeof line, 'string')
   }
   assert.equal(typeof view.summary, 'string')
-  assert.equal(typeof view.tension, 'number')
+  // 2026-12-02：这里换了一个同名但不同义的字段。
+  //
+  // 旧的 `tension` 是思想层的"心里搁着没解决的事"，随那一层删了；
+  // 新的 `tension` 是**这一轮的档位**（`tight` / `normal` / `loose`）——
+  // 它就是注入里那句话的来源，所以面板显示的和真发出去的必然一致。
+  //
+  // **原来的断言错在哪**：它守的是"张力不许下发"，而那是针对旧字段的；
+  // 新字段必须下发，不下发面板就画不出"它现在会怎么跟我说话"。
+  assert.ok(
+    ['tight', 'normal', 'loose'].includes(view.tension),
+    `档位必须是三值之一，实际：${String(view.tension)}`,
+  )
 
   // 悬浮说明那条链路：内核得把"当时是什么情况"（`Signal.because`）带到情绪痕迹上，
   // 投影再把它和词表原话（`EmotionWord.inner`）一起送出来——面板才答得出"为什么这么高"。

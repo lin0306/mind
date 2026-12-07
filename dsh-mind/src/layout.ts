@@ -148,33 +148,18 @@ export function listSessionIds(raw: string): string[] {
   }
 }
 
-/** `short/`：短期记忆，按工作区一份。 */
-export function shortDir(raw: string): string {
-  return path.join(rootDir(raw), 'short')
-}
-
-/** 短期记忆（一个工作区一份，每次写入追加一份完整快照）。 */
-export function shortFile(raw: string, workspaceKey: string): string {
-  return path.join(shortDir(raw), `${safeKey(workspaceKey)}.jsonl.zst`)
-}
-
 /**
- * 列出已经存在的短期文件（绝对路径，按文件名排序）。
+ * `short/` 与 `listShortFiles` 已删（2026-11-26）。
  *
- * 清空短期记忆时按**文件**清：文件名是工作区键的哈希，反推不回工作区键，
- * 而"这个工作区在这儿"未必有人知道（换个工作区开新会话就不知道了）。
+ * 那一层是"按工作区存一份、每次说话都全量注入"。删掉的理由：
+ *   · 上下文本身就是短期记忆，再存一份只会让压缩后的旧版本冒充现状；
+ *   · 记忆改成**只认会话**（工作区 1:N 会话，会话 1:N 记忆）之后，
+ *     "按工作区一份"这种落脚点在树里没有位置。
+ *
+ * 老版本留下的 `short/<工作区键>.jsonl.zst` **文件还在盘上，不删**：
+ * 迁移时（`migrateToV3`）会把里面每一条按会话归位，归不到的一律进 `legacy` 会话。
+ * 归位之后这些文件就不再被读取，也不再被写入。
  */
-export function listShortFiles(raw: string): string[] {
-  const dir = shortDir(raw)
-  try {
-    return readdirSync(dir)
-      .filter((name) => name.endsWith('.jsonl.zst'))
-      .map((name) => path.join(dir, name))
-      .sort()
-  } catch {
-    return []
-  }
-}
 
 /** `archive/`：退休的旧文件。只进不出，出问题还能翻回来对。 */
 export function archiveDir(raw: string): string {

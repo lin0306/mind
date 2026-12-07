@@ -25,7 +25,7 @@ const entry = (id, text, extra = {}) => ({
   hits: 0,
   createdAt: 1,
   lastAt: 1,
-  scope: 'workspace',
+  sessionId: 's-trash',
   ws: 'E:/code/thought',
   ...extra,
 })
@@ -38,7 +38,7 @@ test('trashGone：从三层里消失的条目进回收站，且按 id 去重', (
   assert.equal(trashGone(dir, before, after, 1000, '人工操作（命令或清库）'), 2, '消失了 2 条')
   const trashed = loadTrash(dir)
   assert.deepEqual(trashed.map((e) => e.id).sort(), ['a', 'c'], '掉的两条都在')
-  assert.equal(trashed[0].trashedFrom, 'workspace', '要记住它原来在哪一层')
+  assert.equal(trashed[0].trashedFrom, 's-trash', '要记住它原来在哪个会话')
   assert.equal(trashed[0].trashedReason, '人工操作（命令或清库）', '要记住为什么掉的')
   assert.equal(trashed[0].text, '第一条', '**正文一个字都不能少**——这正是回收站存在的理由')
 

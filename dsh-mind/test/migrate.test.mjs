@@ -10,19 +10,14 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 
+import { LEGACY_SESSION } from 'dsh-mind-core'
 import {
-  globalMemoryFile,
-  globalPersonaFile,
-  globalSummaryFile,
-  loadGlobal,
   loadPersonaState,
   loadSession,
-  loadShort,
   migrateToV3,
   migrationFile,
   safeKey,
   sessionMemoryFile,
-  shortFile,
 } from '../lib/index.js'
 
 const HERE = 'E:/code/thought'
@@ -93,64 +88,45 @@ test('v1→v3：老档案按归属拆成快照，读不懂的报数、只搬一�
 
     assert.equal(res.migrated, true, '第一次要真的搬')
     assert.equal(res.from, 'v1', '认出这是 v1 的档案（没有 global/session 那些 v2 字段名）')
-    assert.equal(res.counts.global, 4, '全局：显式全局 + 带工作区 + 两条 legacy')
-    assert.equal(res.counts.workspace, 1, '其中一条带出处')
-    assert.equal(res.counts.session, 1, '未分组会话那条进会话记忆')
-    assert.equal(res.counts.short, 2)
-    assert.deepEqual(res.counts.sessions, [SESSION])
+    // 2026-11-26 改型之后没有"全局层 / 短期层"了，老数据一律按会话归位：
+    //   l3 自己写了会话 id → 进 SESSION
+    //   l1/l2/l4/l5 与老短期 s1/s2 都没有会话归属 → 进「早先的」
+    // 所以这里只报两个数：落进会话的总条数、其中归到 legacy 的条数。
+    assert.equal(res.counts.session, 7, '七条能读懂的都该落进会话（一条都不许丢）')
+    assert.equal(res.counts.legacy, 6, '其中六条没有会话归属，归到「早先的」')
+    assert.deepEqual(res.counts.sessions.sort(), [SESSION, LEGACY_SESSION].sort())
     assert.equal(res.counts.dropped, 1, '种类读不懂的那条要被丢掉并报数')
-    assert.equal(res.counts.files, 5, '全局 1 + 人设 1 + 会话 1 + 短期 2 份快照')
 
-    // ---- 全局：四条，归属如实 ----
-    const global = loadGlobal(dir)
-    assert.equal(global.dropped, 0)
-    assert.equal(global.entries.length, 4)
+    // ---- 记忆：只在会话目录里，没有第二处落脚点 ----
+    const legacyMemory = loadSession(dir, LEGACY_SESSION)
+    assert.equal(legacyMemory.dropped, 0)
+    assert.equal(legacyMemory.entries.length, 6)
 
-    const pref = global.entries.find((e) => e.id === 'l1')
-    assert.equal(pref.scope, 'global')
-    assert.equal(pref.legacy, undefined, '显式全局不是"老档案"')
-    assert.equal(pref.where, undefined)
+    const pref = legacyMemory.entries.find((e) => e.id === 'l1')
+    assert.ok(pref, '"关于人"的那条不许丢')
+    // 2026-11-26：`ws: ''`（显式全局）这一档删掉了——工作区是会话的属性，
+    // 旧档案里那个空串说的就是"那个会话不属于任何项目"，读成缺省是对的，不是丢信息。
+    assert.equal(pref.ws, undefined, '显式全局那一档删了，读成"不属于任何工作区"')
+    assert.equal(pref.legacy, undefined, '写过 ws 的条目不算"当年没这个字段"')
 
-    const wsEntry = global.entries.find((e) => e.id === 'l2')
-    assert.equal(wsEntry.scope, 'workspace')
-    assert.equal(wsEntry.where, HERE, '要明写出处')
-    assert.equal(wsEntry.ws, HERE)
+    const wsEntry = legacyMemory.entries.find((e) => e.id === 'l2')
+    assert.equal(wsEntry.ws, HERE, '工作区键要原样带过来')
 
-    const legacy = global.entries.find((e) => e.id === 'l4')
-    assert.equal(legacy.legacy, true, '当年没记归属就要如实标出来')
-    assert.equal(legacy.scope, 'global')
+    const oldFact = legacyMemory.entries.find((e) => e.id === 'l4')
+    assert.equal(oldFact.legacy, true, '当年没记归属就要如实标出来')
 
-    const noSession = global.entries.find((e) => e.id === 'l5')
-    assert.equal(noSession.legacy, true, '不知道是哪个会话，也不能编一个')
-    assert.equal(noSession.sessionId, undefined)
+    const noSession = legacyMemory.entries.find((e) => e.id === 'l5')
+    // 磁盘上的 `ws` 是 `string | undefined`：`null`（"那个会话确实不在任何项目里"）
+    // 落盘时折成缺省。两档在磁盘上分不开，但它俩的**会话**是一样的（legacy），
+    // 而归属现在由会话说了算——所以这个折叠不再丢信息。
+    assert.equal(noSession.ws, undefined, 'null 落盘成缺省，归属看会话不看 ws')
 
-    // ---- 会话日记：独立一份快照文件，带上 sessionId ----
-    assert.equal(sessionMemoryFile(dir, SESSION).endsWith('.jsonl.zst'), true)
-    const session = loadSession(dir, SESSION)
-    assert.equal(session.entries.length, 1)
-    assert.equal(session.entries[0].id, 'l3')
-    assert.equal(session.entries[0].sessionId, SESSION)
-
-    // ---- 短期：按工作区两份（空工作区那份落在 `_global`）----
-    const here = loadShort(dir, HERE)
-    assert.equal(here.entries.length, 1)
-    assert.equal(here.entries[0].id, 's1')
-    assert.equal(here.entries[0].scope, 'workspace')
-    const ungrouped = loadShort(dir, '')
-    assert.equal(ungrouped.entries.length, 1)
-    assert.equal(ungrouped.entries[0].id, 's2')
-    assert.equal(ungrouped.entries[0].ws, undefined, '不知道工作区就不写 ws')
-
-    // ---- 人设的跨会话部分 + 遗忘名单（丢了它会自己冒回来）----
-    const persona = loadPersonaState(dir)
-    assert.equal(persona.baseline.arousal, 0.25)
-    assert.equal(persona.forgotten.length, 1, '遗忘名单必须跟着走')
-
-    // ---- 简介写给人看（v3 只剩这两份 md：全局的与会话目录里的）----
-    const summary = readFileSync(globalSummaryFile(dir), 'utf8')
-    assert.match(summary, /# 全局记忆简介/)
-    assert.match(summary, /这个工作区里说的/)
-    assert.match(summary, /当年没记归属/)
+    // ---- 老短期层里的两条也进「早先的」：它们按工作区存，本来就不知道是哪一段说的 ----
+    for (const id of ['s1', 's2']) {
+      const carried = legacyMemory.entries.find((e) => e.id === id)
+      assert.ok(carried, `老短期条目 ${id} 不许丢`)
+      assert.equal(carried.sessionId, LEGACY_SESSION, `老短期条目 ${id} 归「早先的」`)
+    }
     assert.equal(existsSync(path.join(dir, 'mirror', 'memory.md')), false, 'v3 不再产出镜像')
 
     // ---- 退休：改名进 archive/，不删 ----
@@ -165,8 +141,8 @@ test('v1→v3：老档案按归属拆成快照，读不懂的报数、只搬一�
     assert.equal(again.from, 'none')
     assert.match(again.note, /标记/)
     assert.match(readFileSync(migrationFile(dir), 'utf8'), /migrated-to-v3|来源：v1/)
-    assert.equal(globalPersonaFile(dir).endsWith(path.join('global', 'persona.jsonl.zst')), true)
-    assert.equal(globalMemoryFile(dir).endsWith(path.join('global', 'memory.jsonl.zst')), true)
+    // 2026-11-26：v3 不再写 `global/memory.jsonl.zst`，记忆只在会话目录里。
+    assert.equal(existsSync(path.join(dir, 'sessions', LEGACY_SESSION, 'memory.jsonl.zst')), true)
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
@@ -229,26 +205,30 @@ test('v2→v3：聚合档案是活的权威（落地文件里多出来的条目�
 
     assert.equal(res.migrated, true)
     assert.equal(res.from, 'v2', 'memory 里已经有 global/session 字段名，是 v2 的档案')
-    assert.equal(res.counts.global, 1)
-    assert.equal(res.counts.short, 1)
-    assert.equal(res.counts.session, 2, '聚合档案 1 条 + 会话文件 1 条，按会话并起来')
-    assert.deepEqual(res.counts.sessions, [SESSION])
+    // 2026-11-26：没有"全局层 / 短期层"这两个桶了，全部按会话归位。
+    //   s-1（short，带 ws）与 g-1（global）都没有会话归属 → legacy
+    //   d-2 自己写了 SESSION；落地文件 sessions/<SESSION>/memory.json 里还有 d-1
+    assert.equal(res.counts.legacy, 2, 's-1 与 g-1 都归「早先的」')
+    // `counts.session` 是**写进去的条目总数**（不分哪个会话）：
+    //   SESSION 会话里 2 条（d-1 来自落地文件、d-2 来自聚合档案）
+    //   legacy 会话里 2 条（s-1 老短期、g-1 老全局）
+    assert.equal(res.counts.session, 4, '四条都该落进各自的会话文件')
+    assert.deepEqual(res.counts.sessions.sort(), [LEGACY_SESSION, SESSION].sort(), '两个会话都要建出来')
     assert.equal(res.counts.dropped, 0)
-    assert.equal(res.counts.files, 4, '全局 1 + 人设 1 + 会话 1 + 短期 1')
+    assert.equal(res.counts.files, 3, '人设 1 份 + 两个会话各 1 份（没有 global/short 那两份了）')
 
     // 聚合档案赢：只在落地文件里的那条不复活（两份真相正是用户抱怨的"前后不一致"）
-    const global = loadGlobal(dir)
-    assert.deepEqual(global.entries.map((e) => e.id), ['g-1'])
-    assert.equal(global.entries.some((e) => e.id === 'landed-only'), false)
+    const legacyIds = loadSession(dir, LEGACY_SESSION).entries.map((e) => e.id)
+    assert.ok(legacyIds.includes('g-1'), '聚合档案里的 g-1 要在「早先的」里')
+    assert.equal(legacyIds.includes('landed-only'), false, '只在落地文件里的那条不复活')
 
     // 会话日记按会话 id 并集去重
     assert.deepEqual(loadSession(dir, SESSION).entries.map((e) => e.id).sort(), ['d-1', 'd-2'])
 
-    // 短期：聚合档案里的那一份（也带出处）
-    const short = loadShort(dir, HERE)
-    assert.equal(short.entries.length, 1)
-    assert.equal(short.entries[0].id, 's-1')
-    assert.equal(short.entries[0].where, undefined, '短期层不再重复写 where，出处看文件名与 ws')
+    // 老短期层里的那条也进「早先的」（它带 ws，出处原样留着）
+    const short = loadSession(dir, LEGACY_SESSION).entries.find((e) => e.id === 's-1')
+    assert.ok(short, '老短期层的那条不许丢')
+    assert.equal(short.ws, HERE, '工作区键要原样带过来')
 
     // 人设 / 基线 / 统计 / 遗忘名单：聚合档案优先
     const persona = loadPersonaState(dir)

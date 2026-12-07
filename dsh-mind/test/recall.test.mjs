@@ -10,13 +10,13 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 
 // 注意路径：core 的东西在 mind-core 下，根包的 lib/ 只是 DSH 适配层
-import { DEFAULT_TUNABLES as T, normalizeState, rememberLong } from '../../mind-core/lib/index.js'
+import { DEFAULT_TUNABLES as T, normalizeState, remember } from '../../mind-core/lib/index.js'
 import { recallTool } from '../lib/index.js'
 
 function archiveWith(entries) {
   let memory = normalizeState({}, T, 0).memory
   for (const entry of entries) {
-    memory = rememberLong(memory, { at: 0, ...entry }, T)
+    memory = remember(memory, { at: 0, ...entry }, T)
   }
   return memory
 }

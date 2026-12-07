@@ -47,9 +47,16 @@ function demoEvents(es) {
     es.toolCall(
       'inner_note',
       {
-        intent: '装不上依赖',
-        workingJudgment: '换 pnpm 试',
-        tension: 0.6,
+        // 2026-12-01：`selfPortrait` 改名成 `persona`，而且它写的是一份按小节组织的文档，
+        // 不再是"两三句自述"。demo 里给一份最短的合格样本——每一条都是"什么情况下我怎么做"。
+        persona: [
+          '## 我怎么想事',
+          '- 装不上就先换一条路试，不在一棵树上吊死。',
+          '## 我怎么说话',
+          '- 开口就说结论。"行"、"这个不行"都是我的开头。',
+          '## 我不用这些词',
+          '总之、希望对你有帮助',
+        ].join('\n'),
         // v2.3：记忆必须由它自己整理成一句话写下来（用户的原话一概不入库），
         // 所以这里顺手记一条——demo 里这三轮要覆盖记忆那条线。
         remember: '这个项目用 pnpm，不要用 npm',
@@ -132,9 +139,11 @@ function main() {
       folded,
       dynamic: segments.dynamic,
       emotions,
-      tension: Number(state.thought.tension.toFixed(2)),
-      session: state.memory.session.length,
-      global: state.memory.global.length,
+      // `tension` 随思想层删了（2026-11-29）。这里不拿 arousal 顶替——
+      // 张力是"还有事没落地"，唤醒是"心里有多紧"，那是两个数，混了就是假读。
+      // 2026-11-26：记忆只有一张表，按会话分。这里报"这一段 / 别处"两个数。
+      session: state.memory.entries.filter((e) => e.sessionId === state.session).length,
+      global: state.memory.entries.filter((e) => e.sessionId !== state.session).length,
     }
     turns.push(report)
 
@@ -142,7 +151,7 @@ function main() {
     say(`── 第 ${report.turn} 轮收束（已折 ${folded} 个事件）`)
     say(report.dynamic || '（这一段是空的——没有值得说的东西时它就该空着）')
     say(
-      `　情绪：${report.emotions || '平静'}｜张力 ${report.tension}｜本会话日记 ${report.session} 条｜跨会话库 ${report.global} 条`,
+      `　情绪：${report.emotions || '平静'}｜这一段 ${report.session} 条｜别处 ${report.global} 条`,
     )
   }
 
@@ -159,9 +168,9 @@ function main() {
   say()
   say('## 面板 / 跨会话档案')
   const persist = mind.persist(at(6))
-  say(`　档案里有：人设 1 份、跨会话库 ${persist.memory.global.length} 条、本会话日记 ${persist.memory.session.length} 条`)
+  say(`　档案里有：人设 1 份、记忆 ${persist.memory.entries.length} 条（一条记忆属于一个会话）`)
   say(`　性情基线 ${persist.baseline.valence.toFixed(2)}/${persist.baseline.arousal.toFixed(2)}/${persist.baseline.dominance.toFixed(2)}`)
-  say('　落盘两处（v3：一行一份快照，读最后一行）：global/memory.jsonl.zst（跨会话库）、sessions/<会话 id>/memory.jsonl.zst（本会话日记，可修订）。短期层已删（2026-11-25），盘上若还有 short/ 下的老文件，启动时会被搬进跨会话库。')
+  say('　落盘一处（v3：一行一份快照，读最后一行）：sessions/<会话 id>/memory.jsonl.zst。记忆只有这一个落脚点，没有第二份副本。')
   say(`　累计：回合 ${persist.stats.turns}｜情绪脉冲 ${persist.stats.pulses}｜主动开口 ${persist.stats.proactive}`)
 
   if (has('--json')) {

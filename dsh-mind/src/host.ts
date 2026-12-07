@@ -184,6 +184,13 @@ export interface ToolsService {
 export interface CommandInvocation {
   agent?: { id?: string; session?: SessionLike }
   rawInput?: string
+  /**
+   * 宿主给的取消信号（UI 请求持有的那个）。
+   *
+   * 真机的 `CommandInvocation` 一定有它（`readonly signal: AbortSignal`），
+   * 这里标可选是因为测试里的假 invocation 可能不传——**拿到就用，没有就自己造一个**。
+   */
+  signal?: AbortSignal
   [extra: string]: unknown
 }
 

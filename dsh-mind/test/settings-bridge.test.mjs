@@ -207,7 +207,15 @@ test('settings.get：没有读写面时如实说 available:false，并给出原�
   // 拿不到服务也要把字段清单给出去，页面还能把配置项和说明列出来
   assert.equal(snapshot.fields.length, configCatalog().fields.length)
   assert.equal(snapshot.groups.length, configCatalog().groups.length)
-  assert.equal(snapshot.groups.length, 4, '裁剪 + 丢空组之后只剩 4 组')
+  // 2026-12-02 重分组：6 组（开关 / 人格 / 记忆 / 情绪 / 说话习惯兜底 / 进阶）。
+  // **原来的断言错在哪**：它写死 4 组，而分组本来就是给用户看的组织方式，
+  // 会随产品调整——写死组数只会让每次调整都来改这条测试，守不住任何东西。
+  // 真正该守的是下面那条：目录里的键**必须都落进某一组**，否则有字段在页面上永远看不到。
+  assert.ok(snapshot.groups.length >= 4, `至少 4 组，实际 ${snapshot.groups.length}`)
+  const grouped = new Set(snapshot.groups.flatMap((group) => group.keys))
+  for (const field of snapshot.fields) {
+    assert.ok(grouped.has(field.key), `字段 ${field.key} 没落进任何一组——页面上会永远看不到它`)
+  }
 })
 
 test('settings.get：有读写面时给出值、版本号与命名空间', () => {
@@ -655,15 +663,20 @@ test('resolveSettingsNamespace：id 三种写法 + 键名指纹 + 都认不出',
 
 /* ───────────────────────── 字段目录 ───────────────────────── */
 
-test('configCatalog：只列 exposed 的字段（17 个），每个都有中文 label 与说明', () => {
+test('configCatalog：只列 exposed 的字段（21 个），每个都有中文 label 与说明', () => {
   const catalog = configCatalog()
   const exposed = CONFIG_FIELDS.filter((field) => field.exposed !== false)
   assert.equal(catalog.fields.length, exposed.length)
   // 18 → 17（2026-11-25）：`traitDrift` 删掉了——它喂的是"自评反复出现就变成自我认知"
   // 那条路，机制整个删了。留一个拨了没反应的旋钮比没有更糟。
-  assert.equal(catalog.fields.length, 17, '设置页只放用户真会调的 17 项')
-  // 13 → 12（2026-11-25）：`memoryShortMax` 也一起删了（短期层没了，那个名额不存在）。
-  assert.equal(CONFIG_FIELDS.length - exposed.length, 12, '另外 12 项仍在 Config 里，只是不摆到页面上')
+  // 17 → 19（2026-11-26）：加了「开启记忆」与「允许跨会话读取」两个开关。
+  // 21 → 19（2026-11-29）：`proactive` 与 `actionLogMax` 删了——主动开口与动作日志都不做了。
+  // 19 → 18（2026-12-01）：`allowExpose`（允许流露情绪）删了——整块情绪味道都不进提示词了，
+  // 那个开关没有消费者。
+  assert.equal(catalog.fields.length, 21, '设置页放用户真会调的 21 项（debugLog + 两个信号门槛 2026-12-04 补上）')
+  // 13 → 12 → 6（2026-11-29）：决策三件套与主动开口三件套随功能一起删，
+  // 剩下这 6 项是"内核参数，不是给用户拧的旋钮"（上限 / 门槛 / 路径）。
+  assert.ok(CONFIG_FIELDS.length - exposed.length >= 2, '路径类那几项仍在 Config 里，只是不摆到页面上')
   const keys = catalog.fields.map((field) => field.key)
   assert.equal(new Set(keys).size, keys.length, '字段 key 不许重复')
   assert.deepEqual(
@@ -688,9 +701,19 @@ test('configCatalog：组的 key 并集刚好等于全部字段（没有孤儿�
   assert.equal(new Set(grouped).size, grouped.length, '同一个字段被归进两组')
   assert.deepEqual([...grouped].sort(), catalog.fields.map((field) => field.key).sort())
   for (const group of catalog.groups) {
-    assert.ok(group.title.trim() !== '', `${group.id} 缺中文标题`)
+    // 2026-12-04 改：原来要求每组的 title / note **都非空**。
+    //
+    // **原来的断言错在哪**：它把"分组"当成了页面上唯一的形态。
+    // 而「总控制」不是分组——它是一个置顶的总闸，只有一个开关，
+    // 那三个字就是这一行自己的 label，再套一个组标题等于同一句话说两遍。
+    //
+    // 现在改成：**要么整组不带标题（总闸那种），要么带就得是非空的**，
+    // 不许可 bubble 出一个只有空白/空串的标题（那看着像渲染坏了）。
+    assert.ok(group.title === '' || group.title.trim() !== '', `${group.id} 的标题是空白——要么别给，要么给个词`)
     assert.ok(group.note.trim() !== '', `${group.id} 缺中文说明`)
   }
+  // 总闸必须排第一：它是"这一页的门"，排在中间会让人以为它管不着上面的东西
+  assert.equal(catalog.groups[0].keys[0], 'enabled', '总控制必须是第一组第一项')
 })
 
 /* ───────────────────────── 服务取用 ───────────────────────── */

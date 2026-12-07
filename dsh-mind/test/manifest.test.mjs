@@ -110,6 +110,7 @@ test('入口：四个导出都在，且 apply 是可调用的函数', async () =
  */
 test('Config 必须是 Standard Schema：~standard.validate 可用且会补默认值', async () => {
   const entry = await importFile(path.join(ROOT, 'lib/index.js'))
+  const { derefConfigValues } = entry
   const standard = entry.Config['~standard']
   assert.ok(standard, 'Config 缺 ~standard，loader 会在 resolveConfig 里直接抛错')
   assert.equal(typeof standard.validate, 'function')
@@ -117,9 +118,18 @@ test('Config 必须是 Standard Schema：~standard.validate 可用且会补默�
   const result = standard.validate({ halfLifeMin: 30 })
   assert.ok(!('then' in result), '校验必须是同步的（异步会抛 Async config validation is not supported）')
   assert.equal(result.issues, undefined)
-  assert.equal(result.value.halfLifeMin, 30, '用户传的值必须原样保留')
-  assert.equal(result.value.moodHalfLifeHours, 12, '没传的必须补上默认值')
-  assert.equal(result.value.enabled, true)
+  // 2026-12-04 改：字段标了 `volatile` 之后，`validate()` 吐出来的**不是裸值**，
+  // 而是可写引用（`{ get, Symbol(cosmokit.volatile.write) }`）——那是宿主的机制，
+  // 让"改一个字段不用重挂插件"。宿主的设置页自己会解这层，我们读值要自己解
+  // （见 `config.ts` 的 `deref`）。
+  //
+  // **原来的断言错在哪**：它直接断言 `result.value.halfLifeMin === 30`，
+  // 那在没标 volatile 时成立，标了之后就成了断言一个过时的形状。
+  // 现在先解引用再断言——守的东西没变（值要对），只是承认了外面那层壳。
+  const plain = derefConfigValues(result.value)
+  assert.equal(plain.halfLifeMin, 30, '用户传的值必须原样保留')
+  assert.equal(plain.moodHalfLifeHours, 12, '没传的必须补上默认值')
+  assert.equal(plain.enabled, true)
 
   // 空模板（DSH 在没有 Config 时会传这个）也要能补全——**每一项**都要在，
   // 否则用户配置里没写到的项就取不到默认值（这条正是真实加载失败换来的教训）。
@@ -130,6 +140,32 @@ test('Config 必须是 Standard Schema：~standard.validate 可用且会补默�
     CONFIG_FIELDS.map((field) => field.key).sort(),
     '空模板进来也要拿到全部配置项',
   )
+})
+
+/**
+ * 字段标了 `volatile` 之后，`validate()` 吐的是可写引用而不是裸值。
+ *
+ * **这条守的是一个差点静默失效的坑**（2026-12-04）：`pick()` 原来是
+ * `typeof value === typeof fallback`，拿到引用对象就一路回落到 fallback——
+ * 用户改的所有配置**全部失效，而界面一切正常**。这种错最难查，
+ * 因为它不报错、不崩、只是行为不对。
+ */
+test('volatile 引用必须能被解开：flag/num/str 读得到用户改的值', async () => {
+  const entry = await importFile(path.join(ROOT, 'lib/index.js'))
+  const validated = entry.Config['~standard'].validate({
+    injectPersona: false,
+    halfLifeMin: 30,
+    personaPath: 'E:/tmp/p.md',
+  })
+  assert.equal(validated.issues, undefined)
+
+  // 用**宿主会传下来的那个值**（含 volatile 引用）直接读——不先解壳
+  assert.equal(entry.flag(validated.value, 'injectPersona'), false, '开关改动必须读得出来')
+  assert.equal(entry.num(validated.value, 'halfLifeMin'), 30, '数字改动必须读得出来')
+  assert.equal(entry.str(validated.value, 'personaPath'), 'E:/tmp/p.md', '字符串改动必须读得出来')
+  // 没改的那些仍走默认值
+  assert.equal(entry.flag(validated.value, 'injectRealtime'), true)
+  assert.equal(entry.num(validated.value, 'moodHalfLifeHours'), 12)
 })
 
 test('人设内核解析器：三种写法都能认，空文件等于没有内核', async () => {

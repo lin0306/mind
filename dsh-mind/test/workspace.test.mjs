@@ -10,7 +10,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 
 // 注意路径：core 的东西在 mind-core 下，根包的 lib/ 只是 DSH 适配层
-import { DEFAULT_TUNABLES as T, normalizeState, rememberLong } from '../../mind-core/lib/index.js'
+import { DEFAULT_TUNABLES as T, normalizeState, remember } from '../../mind-core/lib/index.js'
 import { PROJECTION_KEY, STATE_VERSION, realtimeText, recallTool, registerProjection } from '../lib/index.js'
 
 const HERE = 'E:/code/thought'
@@ -32,8 +32,13 @@ function definitionOf() {
   return definition
 }
 
-test('投影：STATE_VERSION=3，工作区键从会话头 cwd 来、会话 id 从 id 来，没有就是空串', () => {
-  assert.equal(STATE_VERSION, 3, 'v3 多了 session：不升版本，zod 的 object() 会把它剥掉')
+test('投影：STATE_VERSION=5，工作区键从会话头 cwd 来、会话 id 从 id 来，没有就是空串', () => {
+  // 3 → 4（2026-11-29）：`thought` 与 `actions` 两个顶层键删了，状态形状变了。
+  // 4 → 5（2026-12-01）：`express` 顶层键删了（表达层整层不做），
+  //   并且 `persona.selfPortrait` 换成了 `persona.document`（`PersonaDoc`）。
+  // 形状一变就必须升版本——否则旧状态会被当成"同版本"直接 hydrate，
+  // 折叠时读到不存在的字段，那种错是静默的（这一条当年就是那么来的）。
+  assert.equal(STATE_VERSION, 5, 'v5 删掉了 express，并把 selfPortrait 换成 document')
 
   const definition = definitionOf()
   assert.equal(definition.key, PROJECTION_KEY)
@@ -60,9 +65,9 @@ test('注入：记忆**一条都不注入**，只报数量索引（它想用自�
   const base = definition.init({ cwd: HERE })
 
   let memory = base.memory
-  memory = rememberLong(memory, { kind: 'agreement', text: '本工作区记得用 pnpm', at: 0, ws: HERE }, T)
-  memory = rememberLong(memory, { kind: 'lesson', text: '别的项目记得别用 npm', at: 1, ws: OTHER }, T)
-  memory = rememberLong(memory, { kind: 'preference', text: '用户记得要中文回复', at: 2 }, T)
+  memory = remember(memory, { kind: 'agreement', text: '本工作区记得用 pnpm', at: 0, ws: HERE }, T)
+  memory = remember(memory, { kind: 'lesson', text: '别的项目记得别用 npm', at: 1, ws: OTHER }, T)
+  memory = remember(memory, { kind: 'preference', text: '用户记得要中文回复', at: 2 }, T)
 
   const text = realtimeText({ ...base, memory }, T, 1000)
   // 2026-11-25 改：短期层删掉之后，记忆**一个字都不进注入**（用户定死的规矩：
@@ -72,29 +77,40 @@ test('注入：记忆**一条都不注入**，只报数量索引（它想用自�
   assert.ok(!text.includes('【手边记着的事】'), '短期层已经没了，那一节不该存在')
   assert.match(
     text,
-    /【记忆】.*这个工作区 1 条、关于全局 0 条、另有 1 条没标工作区/,
+    /【记忆】/,
     '但必须让它知道自己有地方可查——不然它一次都不会去查',
   )
+  // 2026-11-26：报数按**会话**分档（这一段 / 同项目别的会话 / 别的项目 / 早先没标会话的），
+  // 不再是"这个工作区几条、关于全局几条"。三条都写了 ws，其中两条属于 HERE：
+  // 那两条落在这个会话（`sessionId` 空 → 与 `base.session` 空相等），算「这一段」；
+  // 写 OTHER 的那条算「别的项目」。
+  assert.match(text, /这一段 2 条/, '这一段自己的要报出来')
+  assert.match(text, /别的项目 1 条/, '别的项目里有多少也如实说')
+  assert.ok(!text.includes('关于全局'), '没有"全局"那一档了')
 })
 
-test('跨会话库为空（或只有别的工作区的库存）时，注入里不报数', () => {
+test('空记忆时不报数；只有别处有货时照样报——不然它不知道去哪儿找', () => {
   const definition = definitionOf()
   const empty = definition.init({ cwd: HERE })
-  assert.ok(!realtimeText(empty, T, 1000).includes('【记忆】'), '库是空的就不该说"你有记忆"')
+  assert.ok(!realtimeText(empty, T, 1000).includes('【记忆】'), '一条都没有就不该说"你有记忆"')
 
   let memory = empty.memory
-  memory = rememberLong(memory, { kind: 'fact', text: '别的项目的长期记忆', importance: 0.9, at: 0, ws: OTHER }, T)
-  assert.ok(
-    !realtimeText({ ...empty, memory }, T, 1000).includes('【记忆】'),
-    '只有别的工作区的库存时，本工作区/全局都是 0 条，不该报数',
-  )
+  memory = remember(memory, { kind: 'fact', text: '别的项目的长期记忆', importance: 0.9, at: 0, ws: OTHER }, T)
+  const text = realtimeText({ ...empty, memory }, T, 1000)
+  // 2026-11-26 改：早先这里断言"不报数"，因为那时只报"本工作区 / 关于全局"两档，
+  // 别处的库存不在报数范围内。改成按会话分档之后，"别处有货"正是它最该知道的事——
+  // 不报的话它会以为"我没有记忆可查"，一次都不去查（这一条在真机上就是这么坏的）。
+  //
+  // 「这一段 0 条」是要说的：它得知道自己这一段是空的，才会往别处找。
+  assert.match(text, /这一段 0 条/, '这一段是空就如实说 0 条')
+  assert.match(text, /别的项目 1 条/, '别处有货要说出来')
 })
 
 test('recall_memory：跨工作区的命中标出来源，拿不到工作区时不判跨区', async () => {
   let memory = normalizeState({}, T, 0).memory
-  // 两条文本要足够不像，否则 rememberLong 会当重复条目直接跳过
-  memory = rememberLong(memory, { kind: 'agreement', text: '本工作区用 pnpm 管包', importance: 0.9, at: 0, ws: HERE }, T)
-  memory = rememberLong(memory, { kind: 'agreement', text: '另一个项目也提过 pnpm', importance: 0.7, at: 0, ws: OTHER }, T)
+  // 两条文本要足够不像，否则 remember 会当重复条目直接跳过
+  memory = remember(memory, { kind: 'agreement', text: '本工作区用 pnpm 管包', importance: 0.9, at: 0, ws: HERE }, T)
+  memory = remember(memory, { kind: 'agreement', text: '另一个项目也提过 pnpm', importance: 0.7, at: 0, ws: OTHER }, T)
 
   const scoped = recallTool({ memory: () => memory, tunables: () => T, workspace: () => HERE })
   const hit = await scoped.execute({ query: 'pnpm' })
@@ -120,49 +136,56 @@ test('recall_memory：跨工作区的命中标出来源，拿不到工作区时�
   assert.deepEqual(seen, { id: 's1' }, 'recallTool 要把执行上下文交给 workspace 取值函数')
 })
 
-test('面板分组：库里按工作区/全局/未标注各成一档，组里带得出条目与来源', () => {
+test('面板分组：按**会话**各成一档，这一段排第一，组里带得出条目与来源', () => {
   const definition = definitionOf()
-  // `cwd` 必须是 HERE，否则"本项目"那一档认不出来（`here` 为空时所有路径都算"别的项目"）
-  const base = definition.init({ id: 'session-a', cwd: HERE })
+  const ME = 'session-aaaa1111-1'
+  const OTHER_SESSION = 'session-bbbb2222-2'
+  const base = definition.init({ id: ME, cwd: HERE })
 
-  // 直接构造库里的条目（不经 `rememberLong`）。
-  //
-  // ⚠️ 2026-11-25 复核后的结论：原来自这里测的"未分组会话各成一组"**已经不可达**了。
-  // 短期层删掉之后，`locationOf` 把"没绑工作区"的条目送进**本会话日记**（`scope: 'session'`），
-  // 而规范化层会把这类条目归回 `memory.session`——它们再也不会以"落在库里、带 sessionId"
-  // 的形状出现。所以这一版只测**真的会发生**的那几档：本项目 / 别的项目 / 显式全局 / 未标注。
+  // 2026-11-26：分组维度从"工作区"换成了"会话"——树的形状是
+  // 工作区 1:N 会话、会话 1:N 记忆，所以面板上每一组就是一段对话。
+  // 这里直接构造条目（不经 `remember`），要测的是**视图层怎么分组**。
   const baseEntry = { importance: 0.6, hits: 0, createdAt: 0, lastAt: 0, because: '记的' }
   const memory = {
     ...base.memory,
-    global: [
-      { ...baseEntry, id: 'g1', kind: 'agreement', text: '这个项目用 pnpm 装依赖', scope: 'workspace', ws: HERE, origin: 'self' },
-      { ...baseEntry, id: 'g2', kind: 'agreement', text: '提交之前要跑全量测试', scope: 'workspace', ws: OTHER },
-      { ...baseEntry, id: 'g3', kind: 'preference', text: '回复要先给结论', scope: 'global', ws: '' },
-      { ...baseEntry, id: 'g4', kind: 'fact', text: '这条是当年还没有工作区字段的老条目', scope: 'global' },
+    entries: [
+      { ...baseEntry, id: 'e1', kind: 'agreement', text: '这个项目用 pnpm 装依赖', sessionId: ME, ws: HERE, origin: 'self' },
+      { ...baseEntry, id: 'e2', kind: 'lesson', text: '提交之前要跑全量测试', sessionId: ME, ws: HERE, origin: 'self' },
+      { ...baseEntry, id: 'e3', kind: 'preference', text: '回复要先给结论', sessionId: OTHER_SESSION, ws: HERE },
+      { ...baseEntry, id: 'e4', kind: 'fact', text: '当年没有会话归属的老条目', sessionId: 'legacy' },
     ],
   }
 
   const view = definition.wire.view({ ...base, memory })
   const groups = view.longGroups
-  assert.equal(groups.length, 4, `四档都要在：${JSON.stringify(groups.map((g) => g.scope))}`)
+  assert.equal(groups.length, 3, `三段对话要各成一组：${JSON.stringify(groups.map((g) => g.key))}`)
 
-  // 本项目那一档要带出条目，且标题写路径
-  const here = groups.find((group) => group.key === HERE)
-  assert.ok(here !== undefined, '本项目那一档要单独成组')
-  assert.equal(here.count, 1)
-  assert.match(here.label, /thought/, '组标题要写路径，别只说"这个项目"')
+  // 这一段排第一
+  const here = groups[0]
+  assert.equal(here.scope, 'here')
+  assert.equal(here.key, ME)
+  assert.equal(here.count, 2, '这一段两条')
 
-  assert.equal(groups.filter((group) => group.scope === 'global').length, 1, '显式全局（偏好）自己一档')
-  assert.equal(groups.filter((group) => group.scope === 'unknown').length, 1, '没有 ws 的老条目算"未标注"')
-  assert.equal(groups.filter((group) => group.scope === 'other').length, 1, '别的项目单独一档')
+  // 别的会话各一组，标成 elsewhere
+  const others = groups.filter((group) => group.scope === 'elsewhere')
+  assert.equal(others.length, 2, '别的会话与「早先的」各一组')
+  assert.ok(
+    others.some((group) => group.key === OTHER_SESSION),
+    '同一项目的另一个会话也要单独成组（它说的话不是这一段说的）',
+  )
+  const legacyGroup = others.find((group) => group.key === 'legacy')
+  assert.ok(legacyGroup !== undefined, '「早先的」自己一组')
+  assert.equal(legacyGroup.label, '早先的', '它的组标题要如实说"早先的"')
 
   // 每条记忆自己也要带 scope：客户端按它决定要点哪种说明
   const all = groups.flatMap((group) => group.entries)
   const scopes = new Set(all.map((entry) => entry.scope))
-  assert.ok(scopes.has('here') && scopes.has('other') && scopes.has('global') && scopes.has('unknown'))
+  assert.deepEqual([...scopes].sort(), ['elsewhere', 'here'], '只有两档了：这一段 / 别处')
 
   // 来源也要带出来：面板靠它把"它自己记的"和"听来的原话"分开画
-  // （缺省 = 听来的：老档案和兜底摘句都是这一档，不能冒领成它自己写的）
   assert.equal(all.find((entry) => /pnpm/.test(entry.text))?.origin, 'self')
   assert.equal(all.find((entry) => /pnpm/.test(entry.text))?.scope, 'here')
+
+  // 这一段自己的明细单独一份（面板上不用从组里再捞一遍）
+  assert.equal(view.sessionMemory.length, 2, 'sessionMemory 就是这一段的条目')
 })

@@ -16,14 +16,10 @@ import {
   loadGlobal,
   loadPersonaState,
   loadSession,
-  loadShort,
   readZstdLines,
-  saveGlobal,
   savePersonaState,
   saveSession,
-  saveShort,
   sessionMemoryFile,
-  shortFile,
   toStored,
   writeZstdLines,
 } from '../lib/index.js'
@@ -48,43 +44,12 @@ function entry(over) {
   }
 }
 
-test('短期：全量语义（旧的该消失就消失）+ 按工作区一份', () => {
-  const dir = mkdtempSync(path.join(tmpdir(), 'mind-store-short-'))
-  try {
-    const first = [
-      toStored(entry({ id: 'a', text: '这个项目用 pnpm 装依赖', ws: HERE }), 'workspace'),
-      toStored(entry({ id: 'b', text: '提交前跑全量测试', ws: HERE }), 'workspace'),
-    ]
-    saveShort(dir, HERE, first, 1_800_000_000_000, { reason: 'steps' })
-    assert.equal(loadShort(dir, HERE).entries.length, 2)
-    assert.equal(shortFile(dir, HERE).endsWith('.jsonl.zst'), true, 'v3 的短期是 jsonl.zst')
-
-    // 全量重写：只留一条，另一条就真的没了
-    saveShort(dir, HERE, [first[0]], 1_800_000_000_001, { reason: 'steps' })
-    const back = loadShort(dir, HERE)
-    assert.equal(back.entries.length, 1)
-    assert.equal(back.entries[0].id, 'a')
-    assert.equal(back.entries[0].scope, 'workspace')
-
-    // 清空也要写下去：不然盘上那份旧的会在下一个会话里复活
-    saveShort(dir, HERE, [], 1_800_000_000_002, { reason: 'manual' })
-    assert.equal(loadShort(dir, HERE).entries.length, 0, '空快照也是内容，别当成"没写"')
-
-    // 另一个工作区是另一份文件，互不影响
-    assert.equal(loadShort(dir, 'E:/code/other').entries.length, 0)
-    assert.notEqual(shortFile(dir, HERE), shortFile(dir, 'E:/code/other'))
-  } finally {
-    rmSync(dir, { recursive: true, force: true })
-  }
-})
-
 test('会话记忆：每次写一整份完整快照——可改写、可删除，读的永远是最后一行', () => {
   const dir = mkdtempSync(path.join(tmpdir(), 'mind-store-session-'))
   try {
-    const a = toStored(entry({ id: 'j1', kind: 'lesson', text: '定下：先定需求再动手', sessionId: SESSION, seq: 12 }), 'session')
+    const a = toStored(entry({ id: 'j1', kind: 'lesson', text: '定下：先定需求再动手', sessionId: SESSION, seq: 12 }))
     const b = toStored(
       entry({ id: 'j2', kind: 'fact', text: '试过用脚本改文件，被采样噪声写坏了', sessionId: SESSION, seq: 40 }),
-      'session',
     )
 
     saveSession(dir, SESSION, [a], 1_800_000_000_000, { reason: 'steps' })
@@ -94,9 +59,8 @@ test('会话记忆：每次写一整份完整快照——可改写、可删除�
     // 后一次"做完了"：改掉旧正文、删掉那条已经不作数的
     const fixed = toStored(
       entry({ id: 'j2', kind: 'fact', text: '后来确认：是采样噪声写坏的，已改用原子写', sessionId: SESSION, seq: 40 }),
-      'session',
     )
-    const c = toStored(entry({ id: 'j3', kind: 'agreement', text: '以后改文件一律走 edit 工具', sessionId: SESSION, seq: 88 }), 'session')
+    const c = toStored(entry({ id: 'j3', kind: 'agreement', text: '以后改文件一律走 edit 工具', sessionId: SESSION, seq: 88 }))
     saveSession(dir, SESSION, [fixed, c], 1_800_000_000_002, { reason: 'final' })
 
     const now = loadSession(dir, SESSION)
@@ -118,102 +82,6 @@ test('会话记忆：每次写一整份完整快照——可改写、可删除�
     assert.equal(last.reason, 'final')
     assert.equal(last.owner, SESSION)
     assert.equal(last.entries.length, 2)
-  } finally {
-    rmSync(dir, { recursive: true, force: true })
-  }
-})
-
-test('快照裁剪：超过 SNAPSHOT_KEEP 行就静默裁掉最老的，只留最近 20 行', () => {
-  const dir = mkdtempSync(path.join(tmpdir(), 'mind-store-keep-'))
-  try {
-    const total = SNAPSHOT_KEEP + 5
-    for (let i = 0; i < total; i += 1) {
-      const one = toStored(entry({ id: `s-${i}`, text: `第 ${i} 次写下的正文`, ws: HERE }), 'workspace')
-      saveShort(dir, HERE, [one], 1_800_000_000_000 + i, { reason: 'steps' })
-    }
-    const lines = readZstdLines(shortFile(dir, HERE)).lines
-    assert.equal(lines.length, SNAPSHOT_KEEP, `最多留 ${SNAPSHOT_KEEP} 行`)
-    assert.equal(JSON.parse(lines[0]).entries[0].id, 's-5', '最老的 5 行被裁掉了')
-    assert.equal(JSON.parse(lines.at(-1)).entries[0].id, `s-${total - 1}`, '最后一行是最新的')
-    assert.equal(loadShort(dir, HERE).entries[0].id, `s-${total - 1}`)
-  } finally {
-    rmSync(dir, { recursive: true, force: true })
-  }
-})
-
-test('全局：全量 + 顺手写简介；工作区条目要明写出处', () => {
-  const dir = mkdtempSync(path.join(tmpdir(), 'mind-store-global-'))
-  try {
-    const pref = toStored(entry({ id: 'g1', kind: 'preference', text: '注释一律用中文', origin: 'self' }), 'global')
-    const heard = asWorkspaceEntry(entry({ id: 'g2', kind: 'agreement', text: '这个项目用 pnpm' }), HERE)
-    // 收尾兜底拼的日记（v2.2 起是独立一档）：落盘再读回来必须还是 `digest`，
-    // 不许被窄化成"听来的原话"——那句话既不是用户说的，也不是它自己说的。
-    const digest = toStored(entry({ id: 'g3', kind: 'lesson', text: '这一段收尾时按规则拼的', origin: 'digest' }), 'global')
-    saveGlobal(dir, [pref, heard, digest], 1_800_000_000_000, { reason: 'steps' })
-
-    const back = loadGlobal(dir)
-    assert.equal(back.entries.length, 3)
-    assert.equal(back.dropped, 0)
-    const stored = back.entries.find((e) => e.id === 'g2')
-    assert.equal(stored.scope, 'workspace')
-    assert.equal(stored.where, HERE)
-    assert.equal(stored.origin, 'heard', '没写 origin 就按听来的算')
-    assert.equal(back.entries.find((e) => e.id === 'g3')?.origin, 'digest', 'digest 不许被降级成 heard')
-
-    const summary = readFileSync(globalSummaryFile(dir), 'utf8')
-    assert.match(summary, /# 全局记忆简介/)
-    assert.match(summary, /注释一律用中文/)
-    assert.match(summary, /这个工作区里说的/)
-  } finally {
-    rmSync(dir, { recursive: true, force: true })
-  }
-})
-
-test('坏文件、坏行、坏条目都不许挡住聊天：能读多少读多少、丢掉要报数', () => {
-  const dir = mkdtempSync(path.join(tmpdir(), 'mind-store-bad-'))
-  try {
-    const target = shortFile(dir, HERE)
-    // （先建目录：`short/<工作区键>.jsonl.zst` 在子目录里，直接 writeFileSync 会 ENOENT）
-    mkdirSync(path.dirname(target), { recursive: true })
-
-    // ① 整个文件读不动（不是 zstd）：按"丢了一份"报 1，绝不抛
-    writeFileSync(target, '这不是 zstd', 'utf8')
-    assert.deepEqual(loadShort(dir, HERE), { entries: [], dropped: 1 })
-
-    const good = JSON.stringify({
-      version: 3,
-      scope: 'workspace',
-      at: 1,
-      reason: 'steps',
-      entries: [{ id: 'ok', kind: 'fact', text: '好的一条' }],
-    })
-
-    // ② 最后一行是坏 JSON：丢掉那一行并报数
-    writeZstdLines(target, [good, '{ 这不是 JSON'])
-    assert.deepEqual(loadShort(dir, HERE), { entries: [], dropped: 1 })
-
-    // ③ 坏的是**旧的**快照：既然只读最后一行，当前内容一点没受影响
-    writeZstdLines(target, ['{ 坏掉的旧快照', good])
-    const older = loadShort(dir, HERE)
-    assert.equal(older.entries.length, 1)
-    assert.equal(older.dropped, 0, '旧快照不参与读取，坏了也不算丢')
-
-    // ④ 行是好的，里面有一条没正文：丢掉那一条，其余照旧
-    writeZstdLines(target, [
-      JSON.stringify({
-        version: 3,
-        scope: 'workspace',
-        at: 3,
-        reason: 'steps',
-        entries: [
-          { id: 'ok', kind: 'fact', text: '好的那条' },
-          { id: 'empty', kind: 'fact', text: '   ' },
-        ],
-      }),
-    ])
-    const mixed = loadShort(dir, HERE)
-    assert.equal(mixed.entries.length, 1)
-    assert.equal(mixed.dropped, 1, '丢掉的条数要能报出来')
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }

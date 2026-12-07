@@ -17,7 +17,6 @@ import {
   globalPersonaFile,
   globalSummaryFile,
   listSessionIds,
-  listShortFiles,
   logFile,
   migrationFile,
   readJson,
@@ -29,8 +28,6 @@ import {
   sessionMemoryFile,
   sessionSummaryFile,
   sessionsDir,
-  shortDir,
-  shortFile,
   writeJsonAtomic,
   writeTextAtomic,
   writeZstdLines,
@@ -79,7 +76,6 @@ test('路径全在根目录下，会话 id 被归一化后不会跑到目录外�
     globalPersonaFile(root),
     globalSummaryFile(root),
     sessionsDir(root),
-    shortDir(root),
     archiveDir(root),
     logFile(root),
     migrationFile(root),
@@ -91,7 +87,13 @@ test('路径全在根目录下，会话 id 被归一化后不会跑到目录外�
   assert.equal(globalPersonaFile(root).endsWith(path.join('global', 'persona.jsonl.zst')), true)
   assert.equal(globalSummaryFile(root).endsWith(path.join('global', 'summary.md')), true)
   assert.equal(logFile(root).endsWith(path.join('log', 'mind.log')), true)
-  assert.equal(shortFile(root, 'E:/code/thought').endsWith(`${safeKey('E:/code/thought')}.jsonl.zst`), true)
+  // 2026-11-26：短期层删掉之后不再有 `short/<工作区键>.jsonl.zst`。
+  // 那条断言原本要守的是"带键的文件名不会越过根目录"，现在守同一件事的
+  // 是会话记忆——键换成了会话 id，规矩没变。
+  assert.equal(
+    sessionMemoryFile(root, 'session-4a9596a3-1').startsWith(sessionsDir(root) + path.sep),
+    true,
+  )
   assert.equal(migrationFile(root).endsWith('migrated-to-v3'), true)
   assert.equal(archiveDir(root).endsWith(`${path.sep}archive`), true)
 
@@ -172,21 +174,16 @@ test('zstd 快照：中文往返、原子写；文件缺失或不是 zstd 都只
   }
 })
 
-test('listSessionIds / listShortFiles：只认自己那一种，坏路径给空数组', () => {
+test('listSessionIds：只认目录，坏路径给空数组', () => {
   const { dir, done } = tempRoot()
   try {
     assert.deepEqual(listSessionIds(dir), [], '还没有任何会话目录')
-    assert.deepEqual(listShortFiles(dir), [], '还没有任何短期文件')
     for (const id of ['session-b', 'session-a']) {
       assert.equal(writeZstdLines(sessionMemoryFile(dir, id), ['{}']), true)
     }
     // 顺带放一个不是目录的东西，别把它算进来
     writeTextAtomic(path.join(sessionsDir(dir), 'stray.txt'), 'x')
     assert.deepEqual(listSessionIds(dir), ['session-a', 'session-b'])
-
-    assert.equal(writeZstdLines(shortFile(dir, 'E:/code/thought'), ['{}']), true)
-    writeTextAtomic(path.join(shortDir(dir), 'notes.txt'), 'x')
-    assert.deepEqual(listShortFiles(dir), [shortFile(dir, 'E:/code/thought')])
   } finally {
     done()
   }

@@ -29,9 +29,35 @@
 
 import { configCatalog } from './config.js'
 import { service, warn, type MindContext } from './host.js'
+// 2026-12-04：诊断信息也要落**插件自己的**日志文件。
+// 宿主 logger 在这台机器上并不落盘，只靠它等于没有证据。
+import { logger } from './log.js'
 
-/** 本包名（loader 用它把 entry 与包对上）。 */
-export const MIND_PACKAGE_NAME = 'dsh-mind'
+/**
+ * 本包在 loader 里可能出现的名字。
+ *
+ * ## 为什么是复数（2026-12-02 真机抓到的 bug）
+ *
+ * 原来只写了一个 `'dsh-mind'`，而 `ownEntryId` 用**严格相等**去比。
+ * 真机上 `Config/listConfigs` 报的那一条是：
+ *
+ * ```
+ * { id: "include:mind", patchId: "mind", name: "@lin0306/dsh-mind" }
+ * ```
+ *
+ * 名字是**包的真名**（`@lin0306/dsh-mind`），不是 profile 里 `link:` 的目录名（`dsh-mind`）。
+ * 于是 `name !== 'dsh-mind'` 把所有条目都跳过了，`ownEntryId` 永远返回 undefined。
+ *
+ * 后果不是"设置页不可用"，而是**设置页存不进去**——页面顶部那行
+ * 「设置里还没有「心念」这一条记录」就是它。用户改任何一项都白改。
+ *
+ * 教训：**entry 的 name 取决于怎么装的**（包名 / link 名的两种写法都见过），
+ * 任何按名字对 entry 的地方都必须两种都认。
+ */
+export const MIND_PACKAGE_NAMES = ['dsh-mind', '@lin0306/dsh-mind'] as const
+
+/** 旧名字，保留给外部引用（等价于 `MIND_PACKAGE_NAMES[0]`）。 */
+export const MIND_PACKAGE_NAME = MIND_PACKAGE_NAMES[0]
 
 /** 路由前缀：客户端把 `<前缀>/settings.get` 与 `<前缀>/settings.update` POST 过来。 */
 export const SETTINGS_ROUTE_PREFIX = '/dsh-mind/api'
@@ -54,6 +80,10 @@ interface LoaderEntryLike {
   options?: { name?: unknown; id?: unknown }
   disabled?: unknown
   fiber?: unknown
+  /** 父条目（`entries()` 用它判"这条是不是挂在 include 树下"）。 */
+  parent?: {
+    tree?: { ctx?: { fiber?: { entry?: { id?: unknown } } } }
+  }
 }
 
 interface LoaderLike {
@@ -73,15 +103,45 @@ export function ownEntryId(ctx: MindContext): string | undefined {
     const loader = loaderOf(ctx)
     if (loader === undefined || typeof loader.entries !== 'function') return undefined
     const fiber = (ctx as { fiber?: unknown }).fiber
+    /**
+     * 候选分三档，**按可信度从高到低**取第一个命中的。
+     *
+     * ## 2026-12-05 真机抓到的 bug：两个 entry 同名
+     *
+     * 诊断日志打出了这个：
+     *
+     * ```
+     * [{ id: "mkt-mind", parentId: "include:dsh-market", hasConfig: false }
+     *  { id: "mind",     parentId: "include",            hasConfig: true  }]
+     * ```
+     *
+     * `dsh-market`（插件市场）里也有一条指向本包的 entry，而它**先被遍历到**，
+     * 于是旧的"第一个未禁用的就是 fallback"规则选了 `mkt-mind`——
+     * 那条根本没有 Config（`hasConfig: false`），设置页当然认不出来。
+     *
+     * 真正的我们那条是 `mind`：父条目是 `include`，且 `fiber.runtime.Config` 有 `toJSON`。
+     *
+     * 所以判据换成：**谁身上真有本包的 Config schema，谁就是"我们"**。
+     */
+    let byConfig: string | undefined
+    let byId: string | undefined
     let fallback: string | undefined
     for (const entry of loader.entries()) {
       const name = entry?.options?.name
       const id = entry?.options?.id
-      if (name !== MIND_PACKAGE_NAME || typeof id !== 'string' || id === '') continue
+      // 两种名字都认（包名 / link 目录名），见 `MIND_PACKAGE_NAMES` 的说明。
+      if (typeof name !== 'string' || !MIND_PACKAGE_NAMES.includes(name as (typeof MIND_PACKAGE_NAMES)[number])) continue
+      if (typeof id !== 'string' || id === '') continue
+      // ① 同一个 fiber = 就是我们自己（最可靠）
       if (fiber !== undefined && entry.fiber === fiber) return id
+      // ② 身上带着本包的 Config schema = 真在跑的那一条
+      const runtime = (entry.fiber as { runtime?: { Config?: { toJSON?: unknown } } } | undefined)?.runtime
+      if (byConfig === undefined && typeof runtime?.Config?.toJSON === 'function') byConfig = id
+      // ③ 父条目是 `include`（顶层组合里的那一条，不是某个聚合包内联的副本）
+      if (byId === undefined && entry.parent?.tree?.ctx?.fiber?.entry?.id === 'include') byId = id
       if (entry.disabled !== true && fallback === undefined) fallback = id
     }
-    return fallback
+    return byConfig ?? byId ?? fallback
   } catch {
     return undefined
   }
@@ -120,6 +180,14 @@ interface SettingsDescriptorLike {
   value?: unknown
   revision?: unknown
   schema?: unknown
+  /**
+   * 宿主给这一条自动画不画表单（`SettingsDescriptor.autoGenerate`）。
+   *
+   * 我们**没有**调 `settings.configure({ auto: false })`（那段注释里写着为什么不能调），
+   * 所以它正常应当是 `true`。留这个字段是为了诊断：如果真有哪次变成 false，
+   * 那就是这一页存不进去的直接原因。
+   */
+  autoGenerate?: unknown
 }
 
 /**
@@ -130,7 +198,20 @@ interface SettingsDescriptorLike {
  * 才是 `mind`）。`describe()` 里的 `ns` 到底是哪一个，不该靠猜——猜错的代价是**整页读不到值**。
  * 所以先用 id 的几种写法对名字，对不上就用"这份 schema 里有只有我们才有的键"做指纹。
  */
-const NAMESPACE_PROBE_KEYS = ['memorySummarySteps', 'injectRealtime', 'baselineValence', 'voiceDrift', 'proactive']
+/**
+ * 键名指纹：只用**现存**的、且只有我们会有的键。
+ *
+ * ## 2026-12-02 修掉一个自己埋的雷
+ *
+ * 这里原来有 `proactive` —— 那个配置项 2026-11-29 跟着"主动开口"一起删了。
+ * 指纹要求"至少命中 2 个"，含有已删键的列表不会**立刻**失效，但它把余量吃掉了：
+ * 一旦别的键也改了名，指纹就再也命中不了，而失败的样子是**静默的**
+ * （设置页顶部出现"存不进去"，但日志里只有一句 warn）。
+ *
+ * 纪律：**删配置项时，要顺手搜一遍这种"键名清单"**——它们不在 `CONFIG_FIELDS` 里，
+ * 编译器不会提醒。
+ */
+const NAMESPACE_PROBE_KEYS = ['memorySummarySteps', 'injectRealtime', 'baselineValence', 'voiceDrift', 'memoryEnabled']
 
 /**
  * 本插件在设置里的命名空间的候选写法。
@@ -167,15 +248,31 @@ function describeList(settings: SettingsServiceLike): SettingsDescriptorLike[] {
 
 /** 这份描述里有没有只有我们才有的键（键名出现在 schema 或值里都算）。 */
 function looksLikeOurs(entry: SettingsDescriptorLike): boolean {
+  return probeHitCount(entry) >= 2
+}
+
+/**
+ * 这份描述命中几个"只有我们才有的键"。
+ *
+ * 判定用 `>= 2`（见 `looksLikeOurs`），这个函数单独拿出来是为了**诊断**：
+ * 认不出命名空间时，"有条目命中 1 个" 和 "一个都没有" 是两个完全不同的结论
+ * （前者是 ns 候选表该补，后者是我们的 Config 压根没被投影成表单）。
+ */
+function probeHitCount(entry: SettingsDescriptorLike): number {
   let text: string
   try {
     text = JSON.stringify(entry.schema ?? entry.value ?? {})
   } catch {
-    return false
+    return 0
   }
   let hits = 0
   for (const key of NAMESPACE_PROBE_KEYS) if (text.includes(key)) hits += 1
-  return hits >= 2
+  return hits
+}
+
+/** 描述表里有几条命中过我们的键（诊断用）。 */
+function probeHitCountAmong(descriptors: readonly SettingsDescriptorLike[]): number {
+  return descriptors.filter((entry) => probeHitCount(entry) > 0).length
 }
 
 /**
@@ -203,6 +300,13 @@ export function resolveSettingsNamespace(
 export interface SettingsServiceLike {
   describe?: (options?: { redactSecrets?: boolean }) => unknown
   update?: (ns: string, patch: Record<string, unknown>, expectedRevision?: unknown) => unknown
+  /**
+   * "先把所有 live 字段重置，再套上这一份"——**恢复默认值只能走它**。
+   *
+   * `update` 是合并语义，传空对象等于什么都没做；要"回到出厂"必须让宿主自己
+   * 先把 live 字段清掉。这是 2026-12-04 加"重置全部配置"时才注意到的区别。
+   */
+  replace?: (ns: string, section: Record<string, unknown>, expectedRevision?: unknown) => unknown
   configure?: (options: { auto: boolean }, fiber: unknown) => unknown
 }
 
@@ -225,12 +329,47 @@ export interface SettingsView {
 export interface SettingsFace {
   get: () => SettingsView
   update: (patch: Record<string, unknown>, expectedRevision: unknown) => Promise<SettingsView>
+  /** 恢复出厂值。`section` 传空对象即可（见实现里的说明）。 */
+  reset: (expectedRevision: unknown) => Promise<SettingsView>
 }
 
 /** 桥的当前状态：`face` 有就是接通了；没有时 `reason` 是一句给用户看的中文实话。 */
 export interface SettingsBridgeState {
   face?: SettingsFace
   reason: string
+}
+
+/**
+ * 设置页上那两个"危险按钮"要干的事（由适配层提供）。
+ *
+ * ## 为什么它们是两条独立的路由，而不是一个 `settings.update` 的补丁
+ *
+ * 「重置全部配置」和「清空所有记忆」都**不是在改配置项**：
+ *  · 重置配置 = 把所有 live 字段回到默认值（要 `replace` 而不是 `update`：
+ *    `update` 只是合并，传空对象等于什么都不做）；
+ *  · 清空记忆 = 动档案与各会话的记忆文件，跟 profile 的 Config 毫无关系。
+ *
+ * 塞进 `settings.update` 的后果是先把两件事都说成"改一个字段"，
+ * 用户就分不清"我改的这一项"和"把一切都抹掉"哪个真的发生了。
+ */
+export interface SettingsActionsLike {
+  /** 把所有配置项恢复出厂值（**不动记忆**）。失败要抛，由路由翻成错误信封。 */
+  resetConfig: () => Promise<void>
+  /** 清空所有记忆（**不动配置、不动自我介绍**）。返回一句给用户看的结果。 */
+  clearMemory: () => Promise<string>
+  /**
+   * 日志文件夹的绝对路径（2026-12-04）。
+   *
+   * 只有宿主知道它在哪（`<stateDir>/log`），所以必须由它给。
+   * 客户端拿到它会**显示出来**——用户得能看见"日志到底写到哪儿了"，
+   * 而不是只知道"有个调试开关"。
+   *
+   * **只显示，不打开**：曾经有过一个"打开文件夹"的路由，删了。
+   * 插件跑在宿主的 Node 进程里，拉起资源管理器要穿过 Electron 的进程模型与沙箱，
+   * 实测 `spawn('explorer', [dir])` 会**静默什么都不做**。一条"能不能打开窗口"
+   * 取决于部署形态的功能不该留在插件里——路径可选中复制，用户自己粘贴更可靠。
+   */
+  logDir: () => string
 }
 
 /**
@@ -257,6 +396,24 @@ export function makeSettingsFace(settings: SettingsServiceLike, hint: string | u
       if (match === undefined) throw new RouteFailure('settings-unavailable', '设置里找不到「心念」这一条记录，暂时存不进去。', 503)
       if (expectedRevision === undefined) await update.call(settings, match.ns, patch)
       else await update.call(settings, match.ns, patch, expectedRevision)
+      return viewOf()
+    },
+    /**
+     * 把这一条的所有 live 字段恢复出厂值。
+     *
+     * `section` 传**空对象**：`replace` 的语义是"先重置所有 live 字段，再套上这一份"，
+     * 所以空对象正好等于"全部回到默认"。传一份"默认值"反而会错——
+     * 那需要另存一张默认值表，而它必然和 `CONFIG_FIELDS.fallback` 分叉。
+     */
+    reset: async (expectedRevision) => {
+      const replace = settings.replace
+      if (typeof replace !== 'function') {
+        throw new RouteFailure('settings-unavailable', '这台宿主的设置服务不支持重置（没有 replace）。', 503)
+      }
+      const match = resolveSettingsNamespace(settings, hint)
+      if (match === undefined) throw new RouteFailure('settings-unavailable', '设置里找不到「心念」这一条记录，暂时存不进去。', 503)
+      if (expectedRevision === undefined) await replace.call(settings, match.ns, {})
+      else await replace.call(settings, match.ns, {}, expectedRevision)
       return viewOf()
     },
   }
@@ -299,6 +456,88 @@ function messageOf(error: unknown): string {
 }
 
 /**
+ * 人格文档的读写面（由适配层提供，因为档案在它那边）。
+ *
+ * ## 为什么人格不走 `settings.update`
+ *
+ * 设置服务管的是 **profile 里的 Config**（`cordis.patch.yml`）；而人格文档存在
+ * `$DSH_HOME/dsh-mind/global/persona.jsonl.zst` 里——它是**档案**，不是配置。
+ * 两者生命周期完全不同：配置改了就生效且永远不变，人格会随经历演化。
+ *
+ * 硬塞进 `settings.update` 的后果是：人格会跟着 Config 一起被"恢复默认"，
+ * 而那是它最不该丢的东西。
+ */
+export interface PersonaBridgeLike {
+  /** 读当前人格；没写过就是 null。 */
+  get(): { text: string; at: number; source: 'self' | 'generated' | 'user'; evidence: string[] } | null
+  /**
+   * 用用户给的文本覆盖人格（来源标 `user`）。
+   *
+   * `ok: false` 表示**写盘失败**——那时页面必须如实说，不能假装存住了。
+   */
+  update(text: string): { ok: boolean; reason?: string }
+}
+
+/**
+ * 人格的数据部分（不含字段目录）。
+ *
+ * `settings.get` 与 `persona.*` 都带它：设置页一进来就要同时知道"配置是什么"和"人格是什么"，
+ * 分两次请求会出现"配置是新的、人格是旧的"的中间态。
+ */
+function personaData(persona: PersonaBridgeLike | undefined): Record<string, unknown> {
+  const doc = persona?.get() ?? null
+  return {
+    empty: doc === null,
+    text: doc?.text ?? '',
+    at: doc?.at ?? 0,
+    source: doc?.source ?? null,
+    evidence: doc?.evidence ?? [],
+  }
+}
+
+/**
+ * 日志目录。拿不到就给空串（客户端据此不画那一行）。
+ *
+ * 为什么不让它抛：这条信息只是**附带说明**，日志目录拿不到不该让整个快照失败——
+ * 那会把"设置页能用、只是看不到日志路径"变成"设置页打不开"。
+ */
+function logDirOf(actions: SettingsActionsLike | undefined): string {
+  if (actions === undefined) return ''
+  try {
+    const dir = actions.logDir()
+    return typeof dir === 'string' ? dir : ''
+  } catch {
+    return ''
+  }
+}
+
+/**
+ * 人格快照。
+ *
+ * 与 `settings.get` 的信封**同构**（`available` / `fields` / `groups` / `reason` 都在），
+ * 客户端因此可以复用同一个调用函数和同一套错误处理——多一条并行的读路径，
+ * 就多一处"只改了一半"的地方。
+ */
+function personaSnapshotOf(
+  persona: PersonaBridgeLike | undefined,
+  actions?: SettingsActionsLike,
+): Record<string, unknown> {
+  const catalog = configCatalog()
+  return {
+    available: persona !== undefined,
+    namespace: undefined,
+    namespaceFound: persona !== undefined,
+    value: undefined,
+    revision: undefined,
+    reason: persona === undefined ? '人格读写没接上（适配层没提供）。' : undefined,
+    fields: catalog.fields,
+    groups: catalog.groups,
+    persona: personaData(persona),
+    logDir: logDirOf(actions),
+  }
+}
+
+/**
  * 路由的方法表。
  *
  * 两个方法返回的都是**同一形状**的快照（含字段清单），这样客户端一次请求就能把整页画出来，
@@ -306,6 +545,8 @@ function messageOf(error: unknown): string {
  */
 export function createSettingsApi(
   bridge: () => SettingsBridgeState,
+  persona?: PersonaBridgeLike,
+  actions?: SettingsActionsLike,
 ): Record<string, (payload: unknown) => unknown> {
   const snapshotOf = (view: SettingsView | undefined, state: SettingsBridgeState): Record<string, unknown> => {
     const catalog = configCatalog()
@@ -319,6 +560,8 @@ export function createSettingsApi(
         reason: state.reason,
         fields: catalog.fields,
         groups: catalog.groups,
+        persona: personaData(persona),
+        logDir: logDirOf(actions),
       }
     }
     return {
@@ -333,6 +576,8 @@ export function createSettingsApi(
       reason: view.found ? undefined : '设置里还没有「心念」这一条记录，这一页暂时存不进去。',
       fields: catalog.fields,
       groups: catalog.groups,
+      persona: personaData(persona),
+      logDir: logDirOf(actions),
     }
   }
 
@@ -340,6 +585,38 @@ export function createSettingsApi(
     'settings.get': () => {
       const state = bridge()
       return snapshotOf(state.face?.get(), state)
+    },
+
+    /**
+     * 读人格文档。
+     *
+     * 返回形状与 `settings.get` **同构**（都是"快照"），所以客户端复用同一个调用函数与同一个信封：
+     * 少一条并行的读路径，就少一处"只改了一半"的地方。
+     */
+    'persona.get': () => personaSnapshotOf(persona, actions),
+
+    /**
+     * 用用户给的文本覆盖人格。
+     *
+     * 来源会变成 `user`——但那**不是锁**（2026-12-02 起 `source` 没有任何拦截力）。
+     * 它只是让面板能如实显示"这份现在是你定的"。
+     */
+    'persona.update': (payload) => {
+      if (persona === undefined) {
+        throw new RouteFailure('persona-unavailable', '人格读写没接上（适配层没提供）。', 503)
+      }
+      const record = payload !== null && typeof payload === 'object' && !Array.isArray(payload)
+        ? (payload as Record<string, unknown>)
+        : {}
+      const text = record['text']
+      if (typeof text !== 'string') {
+        throw new RouteFailure('bad-request', 'text 必须是字符串。', 400)
+      }
+      const result = persona.update(text)
+      if (!result.ok) {
+        throw new RouteFailure('persona-rejected', result.reason ?? '写档案失败，什么都没改。', 400)
+      }
+      return personaSnapshotOf(persona, actions)
     },
 
     'settings.update': async (payload) => {
@@ -371,6 +648,47 @@ export function createSettingsApi(
         throw new RouteFailure('settings-rejected', messageOf(error), 400)
       }
     },
+
+    /**
+     * 把所有配置恢复出厂值，**不动记忆**。
+     *
+     * 为什么用 `replace` 而不是 `update`：`update` 是合并，传空对象等于什么都没做；
+     * 要"回到默认"只能把完整的一份表单值交回去。每个字段的 `fallback` 就是出厂值，
+     * 所以这里从字段目录现算一份，不另存一张默认值表（第二份真相必然分叉）。
+     */
+    'settings.reset': async () => {
+      const state = bridge()
+      const face = state.face
+      if (face === undefined) throw new RouteFailure('settings-unavailable', state.reason, 503)
+      if (actions === undefined) {
+        throw new RouteFailure('settings-unavailable', '重置没接上（适配层没提供）。', 503)
+      }
+      await actions.resetConfig()
+      return snapshotOf(face.get(), state)
+    },
+
+    /**
+     * 清空所有记忆，**不动配置、不动自我介绍**。
+     *
+     * 返回里带一句结果（清了多少条），让页面能如实说到底发生了什么——
+     * 只说"已清空"而不说清了多少，用户没法判断是本来就没有还是真的清了。
+     */
+    'memory.clear': async () => {
+      if (actions === undefined) {
+        throw new RouteFailure('settings-unavailable', '清空记忆没接上（适配层没提供）。', 503)
+      }
+      try {
+        const note = await actions.clearMemory()
+        const state = bridge()
+        return { ...snapshotOf(state.face?.get(), state), cleared: note }
+      } catch (error) {
+        if (error instanceof RouteFailure) throw error
+        throw new RouteFailure('memory-rejected', messageOf(error), 400)
+      }
+    },
+    // `log.open`（打开日志文件夹）已删（2026-12-04 用户决定）：
+    // 插件跑在宿主 Node 进程里，拉起资源管理器要穿过 Electron 的进程模型与沙箱，
+    // 实测 spawn 会静默什么都不做。路径照旧显示（`logDir`），可选中复制。
   }
 }
 
@@ -465,11 +783,15 @@ export async function handleSettingsRequest(req: unknown, res: unknown, deps: Se
     trusted = false
   }
   if (!trusted) {
+    // 2026-12-04：这个功能在真机上"点了没反应"，而失败点分散在四层里。
+    // 路由这一层必须留痕，否则分不清"客户端没发"和"宿主拒了"。
+    logger.warn(`[设置路由] 403 拒绝：${String((request as { url?: unknown }).url ?? '?')}`)
     reply(403, { ok: false, error: { code: 'forbidden', message: '这条路由只对本机可信连接开放。' } })
     return
   }
 
   if (request.method !== 'POST') {
+    logger.warn(`[设置路由] 405 非 POST：${String(request.method)}`)
     reply(405, { ok: false, error: { code: 'method-not-allowed', message: '设置路由只接受 POST。' } })
     return
   }
@@ -477,6 +799,11 @@ export async function handleSettingsRequest(req: unknown, res: unknown, deps: Se
   const method = methodOfPath(request.url)
   const handler = method === undefined ? undefined : deps.api[method]
   if (method === undefined || handler === undefined) {
+    // "宿主不认识这个方法"最常见的原因：**宿主还是旧代码**（没重启，或没重建产物）。
+    // 把现有方法名列出来，一眼就能判断是哪一种。
+    logger.warn(
+      `[设置路由] 404 未知方法：${method ?? '（路径不对）'}｜现有：${Object.keys(deps.api).join(', ')}`,
+    )
     reply(404, { ok: false, error: { code: 'unknown-method', message: `没有这个方法：${method ?? '（路径不对）'}` } })
     return
   }
@@ -525,12 +852,12 @@ function fenceWith(connection: ConnectionServiceLike): (req: unknown) => boolean
  * 那种写法会让整个 entry 硬等一个可能永远不出现的服务（loader 会把它判成永久 pending，
  * 整个插件不激活）。动态注入只是"它出现了就叫醒我"，不出现也不影响聊天。
  */
-export function registerSettingsBridge(ctx: MindContext): void {
+export function registerSettingsBridge(ctx: MindContext, persona?: PersonaBridgeLike, actions?: SettingsActionsLike): { face: () => SettingsFace | undefined } {
   // 初始就按"没有设置服务"说：宿主真有这个服务时，`inject` 会**同步**叫醒回调并把它清掉；
   // 一直是这句话，就等于它确实没出现。宁可让极短的未就绪窗口读到这句话，
   // 也不要给一句"就绪中"——用户点开设置页看到的是它，而那一刻的状态才是他要知道的。
   const bridge: SettingsBridgeState = { reason: MISSING_SETTINGS_REASON }
-  const api = createSettingsApi(() => bridge)
+  const api = createSettingsApi(() => bridge, persona, actions)
 
   // ① 设置服务：接通读写面 + 关掉宿主的自动表单
   ctx.inject?.(['settings'], (scope) => {
@@ -552,11 +879,100 @@ export function registerSettingsBridge(ctx: MindContext): void {
     if (match === undefined) {
       // 把**现有**命名空间列出来：下次认不出时，日志里就有"到底有什么"这一手证据，
       // 不用再靠猜（这条是踩出来的——上一轮日志里只有一句"还没出现"，什么也判不出来）。
-      const seen = describeList(settings).map((entry) => (typeof entry.ns === 'string' ? entry.ns : '?'))
+      //
+      // 2026-12-02 加强：只列 ns 还不够。真机这次遇到的是"一个都没认出来"，
+      // 而可能是三种完全不同的原因，光看 ns 分不出：
+      //   ① describe() 返回空数组       → 服务本身没起来
+      //   ② 有别人的条目、没有我们的     → 我们的 Config 没被投影成表单
+      //   ③ 有我们的条目、但 ns 写法没想到 → 候选表该补
+      // 所以把条数、每条的 `ns`、`autoGenerate`、以及"像不像我们（键名命中几个）"都打出来。
+      const descriptors = describeList(settings)
+      const seen = descriptors.map((entry) => {
+        const ns = typeof entry.ns === 'string' ? entry.ns : '?'
+        const auto = entry.autoGenerate === false ? 'auto=false' : 'auto=true'
+        const probe = probeHitCount(entry)
+        return probe > 0 ? `${ns}(${auto},命中${probe})` : `${ns}(${auto})`
+      })
       warn(
         ctx,
-        `[dsh-mind] 设置服务里还没出现「心念」这一条记录（现有命名空间：${seen.length === 0 ? '一个都没有' : seen.join('、')}）：设置页会如实说明暂时存不进去`,
+        `[dsh-mind] 设置服务里没有「心念」这一条（hint=${hint ?? '无'}｜describe 共 ${descriptors.length} 条` +
+          (probeHitCountAmong(descriptors) > 0 ? '｜**有条目命中键名，是 ns 没对上**' : '｜**没有任何条目命中键名**') +
+          `）${seen.length === 0 ? '：一个都没有' : `：${seen.join('、')}`}`,
       )
+      // 2026-12-04：同时写进**插件自己的**日志文件。
+      //
+      // 上面那条 `warn` 走的是宿主 logger，而真机上宿主日志**不一定落盘**
+      // （这台机器 `~/.dsh/logs/` 下只有另一个插件的文件，本插件一行都没进去）。
+      // 于是"设置页存不进去"这个问题查了三轮都没有证据——用户只看到页面红字，
+      // 日志里什么都没有。诊断信息必须写到一个**我们能确定存在**的地方。
+      logger.warn(
+        `设置服务里没有「心念」这一条（hint=${hint ?? '无'}｜describe 共 ${descriptors.length} 条｜` +
+          `命中键名的条目 ${probeHitCountAmong(descriptors)} 条）${seen.length === 0 ? '：一个都没有' : `：${seen.join('、')}`}`,
+      )
+      // 原始形状也留一份（截断）：`ns` 之外的字段名可能才是线索，
+      // 比如宿主是不是把值放在 `value` 以外的键上。
+      try {
+        const shape = descriptors.slice(0, 8).map((entry) => ({
+          ns: entry.ns,
+          keys: Object.keys(entry as Record<string, unknown>),
+          autoGenerate: entry.autoGenerate,
+        }))
+        logger.warn(`设置条目形状：${JSON.stringify(shape).slice(0, 1200)}`)
+      } catch {
+        /* 形状都拿不到就算了，别让诊断本身抛错 */
+      }
+      // 2026-12-04 追加：查"我们这条为什么没进 describe"。
+      //
+      // `describe()` 的判据是（宿主源码）：
+      //   schema(entry) → entry.fiber?.runtime?.Config 且有 toJSON
+      //   entry.fiber.state === FiberState.ACTIVE
+      //   volatileForm(schema) !== undefined
+      // 另外 `configEditor.entries()` 还会先过滤：父条目必须是 include 树、且 id 唯一。
+      // 我们这条到底卡在哪一环，这三行日志能一次说清（不然只能来回猜、来回重启）。
+      try {
+        const loader = loaderOf(ctx)
+        const mine = [...(loader?.entries?.() ?? [])].filter((entry) => {
+          const name = entry?.options?.name
+          return typeof name === 'string' && MIND_PACKAGE_NAMES.includes(name as (typeof MIND_PACKAGE_NAMES)[number])
+        })
+        const probe = mine.map((entry) => {
+          const fiber = entry.fiber as
+            | {
+                state?: unknown
+                runtime?: {
+                  Config?: {
+                    toJSON?: unknown
+                    meta?: { volatile?: unknown }
+                    type?: unknown
+                    dict?: Record<string, { meta?: { volatile?: unknown } }>
+                  }
+                }
+              }
+            | undefined
+          const cfg = fiber?.runtime?.Config
+          // 复刻宿主的 `volatileForm()` 判据（`dsh-settings/lib/types/schema.ts`）：
+          //   根有 meta.volatile → 通过
+          //   否则 type === 'object' 且 dict 里**至少一个**子字段 meta.volatile → 通过
+          // 这三项一打出来，"到底卡在 volatile 还是卡在 fiber.state"就分得清了。
+          const children = cfg?.dict === undefined ? [] : Object.values(cfg.dict)
+          const volatileKids = children.filter((child) => child?.meta?.volatile === true).length
+          return {
+            id: entry.options?.id,
+            parentId: entry.parent?.tree?.ctx?.fiber?.entry?.id,
+            disabled: entry.disabled === true,
+            fiberState: fiber?.state,
+            hasRuntime: fiber?.runtime !== undefined,
+            hasConfig: typeof cfg?.toJSON === 'function',
+            configRootVolatile: cfg?.meta?.volatile === true,
+            configType: cfg?.type,
+            configFields: children.length,
+            volatileFields: volatileKids,
+          }
+        })
+        logger.warn(`我们这条在 loader 里的样子：${JSON.stringify(probe).slice(0, 1400)}`)
+      } catch (error) {
+        logger.warn(`查我们这条的 loader 状态时出错：${error instanceof Error ? error.message : String(error)}`)
+      }
     } else {
       warn(ctx, `[dsh-mind] 设置命名空间已接上：${match.ns}（按${match.via === 'id' ? '条目 id' : '键名指纹'}认出）`)
     }
@@ -616,4 +1032,8 @@ export function registerSettingsBridge(ctx: MindContext): void {
   const inject = ctx.inject
   if (typeof inject === 'function') inject.call(ctx, ['webServer', 'connection'], mount)
   else mount(ctx)
+
+  // 交出一个只读的 face 取用口：`resetConfig` 需要拿到当前 revision
+  // （设置服务用 revision 做乐观锁，不带的话宿主可能拒掉这次重置）。
+  return { face: () => bridge.face }
 }

@@ -21,8 +21,9 @@ import test from 'node:test'
 const HOME = mkdtempSync(path.join(tmpdir(), 'dsh-mind-home-'))
 process.env.DSH_HOME = HOME
 
-const { apply, name, inject, safeKey, saveSession, saveShort, loadGlobal, loadShort, loadPersonaState, globalMemoryFile, shortFile, readZstdLines, sessionMemoryFile } =
+const { apply, name, inject, safeKey, saveSession, loadSession, loadGlobal, loadShort, loadPersonaState, globalMemoryFile, readZstdLines, sessionMemoryFile, writeZstdLines } =
   await import('../lib/index.js')
+const { LEGACY_SESSION } = await import('dsh-mind-core')
 const { emptyState } = await import('dsh-mind-core')
 
 /** 假宿主。 */
@@ -144,68 +145,23 @@ function stirUp(host, session) {
   feed(host, session, 'tool/result', { callId: 'c-f2', message: { isError: true } })
 }
 
-test('主动开口：默认关 —— 连监听都不挂，一次都不会开口', async () => {
-  const host = makeHost()
-  await apply(host.ctx, { proactive: false })
-  const { session, agent } = birth(host, 's-pro-off')
-  stirUp(host, session)
-
-  host.emit('agent/turn-stopping', { agent, turn: 1, signal: { aborted: false } })
-  await sleep(5)
-  assert.equal(host.followups.length, 0, '没开开关就开口了')
-})
-
-test('主动开口：开了之后，心里有事 + 情绪在 + 冷却已过 → 自己起一个回合；冷却内不再说', async () => {
-  const host = makeHost()
-  await apply(host.ctx, { proactive: true })
-  const { session, agent } = birth(host, 's-pro-on')
-  stirUp(host, session)
-
-  host.emit('agent/turn-stopping', { agent, turn: 1, signal: { aborted: false } })
-  await sleep(10)
-  assert.equal(host.followups.length, 1, '该开口时没开口')
-
-  // 唤醒消息的形状：真机不带这条消息会报 `Cannot read properties of undefined (reading 'id')`
-  const message = host.followups[0]
-  assert.ok(message && message.id, 'followup 必须收到一条带 id 的消息')
-  assert.equal(message.role, 'user')
-  assert.equal(message.source.kind, 'plugin:dsh-mind', '来源标记要能一眼看出是插件自己叫醒的')
-  assert.equal(message.content[0].type, 'text')
-  assert.ok(message.content[0].text.length > 0, '唤醒消息不能是空的')
-  assert.ok(
-    host.logs.some((line) => (Array.isArray(line) ? line.join(' ') : String(line)).includes('[proactive] 主动开口')),
-    '开口必须在自己的日志里留一行（用户要求：只记日志，不进对话）',
-  )
-
-  // 紧接着再来一次：冷却（45 分钟）应该挡住
-  host.emit('agent/turn-stopping', { agent, turn: 2, signal: { aborted: false } })
-  await sleep(10)
-  assert.equal(host.followups.length, 1, '冷却没到却又说了一句')
-})
-
-test('主动开口：被用户打断的那一轮不说话', async () => {
-  const host = makeHost()
-  await apply(host.ctx, { proactive: true })
-  const { session, agent } = birth(host, 's-pro-abort')
-  stirUp(host, session)
-
-  host.emit('agent/turn-stopping', { agent, turn: 1, signal: { aborted: true } })
-  await sleep(10)
-  assert.equal(host.followups.length, 0, '被打断时不该主动开口')
-})
-
 test('接线：投影、人设段、实况段、工具、命令都挂上了', async () => {
   const host = makeHost()
-  await apply(host.ctx, { debugLog: false })
+  await apply(host.ctx, { memoryEnabled: true, debugLog: false })
   assert.equal(name, 'dsh-mind')
   assert.deepEqual(inject, ['systemPrompt', 'sessionProjections'])
   assert.ok(host.registry.get('mind'), '投影要注册')
   assert.equal(host.registry.get('mind').key, 'mind')
-  assert.equal(host.registry.get('mind').stateVersion, 3, 'v3 多了 session（未分组会话的来源）')
+  // 3 → 4（2026-11-29）：思想层与动作日志删掉，`MindState` 的键少了两个。
+  // 4 → 5（2026-12-01）：表达层删掉（少一个 `express`），且 `persona.selfPortrait`
+  //   换成 `persona.document`（`PersonaDoc`）。
+  // stateVersion 必须跟着走：不升的话旧状态会被当成"形状没变"继续 hydrate，
+  // 于是 every event 都在一个缺字段的对象上折叠——那种错是静默的。
+  assert.equal(host.registry.get('mind').stateVersion, 5, 'v5 删掉了 express，并换了 persona 的形状')
   assert.equal(host.contexts.length, 1, '实况段注册一次')
   birth(host)
   assert.equal(host.sections.length, 1, '人设段按 agent 注册')
-  assert.equal(host.tools.length, 3, 'inner_note（写思想）、recall_memory（查长期记忆）、forget_memory（划掉某条）都要挂上')
+  assert.equal(host.tools.length, 3, 'inner_note（写人设/记忆）、recall_memory（查记忆）、forget_memory（划掉某条）都要挂上')
   assert.deepEqual(host.tools.map((tool) => tool.name).sort(), [
     'forget_memory',
     'inner_note',
@@ -215,9 +171,13 @@ test('接线：投影、人设段、实况段、工具、命令都挂上了', as
   assert.equal(host.commands[0].name, 'mind')
 })
 
-test('实况段：工具连续失败后，请求末尾出现情绪词', async () => {
+// 2026-12-01 改：这条原来断言"连续失败后请求末尾出现负向情绪词（挫败/烦躁）"。
+// **那个断言错在哪**：情绪词是**描述**，删掉它模型说的话不会变——而这次改动正是把
+// 描述全部撤出提示词。守的东西没变（"状态要影响这一轮怎么说"），换了形态：
+// 现在断言的是**档位句**——连续失败要把它推向"紧一点"。
+test('实况段：工具连续失败后，请求末尾给出"紧一点"（情绪只用来算档位）', async () => {
   const host = makeHost()
-  await apply(host.ctx, {})
+  await apply(host.ctx, { memoryEnabled: true,})
   const { session, agent } = birth(host)
 
   feed(host, session, 'turn/start', { turn: 1 })
@@ -228,18 +188,20 @@ test('实况段：工具连续失败后，请求末尾出现情绪词', async ()
   feed(host, session, 'tool/result', { name: 'bash', error: { name: 'ExitError' } })
 
   const text = host.contexts[0].text({ agent })
-  assert.match(text, /【此刻/, '实况段要有明确边界（真跑里没有边界时，模型会把状态行接在自己回复后面）')
-  assert.ok(/挫败|烦躁/.test(text), `连续失败后要有负向情绪词，实际：${text}`)
+  assert.match(text, /【这一轮】/, '实况段要有明确边界（真跑里没有边界时，模型会把状态行接在自己回复后面）')
+  assert.match(text, /紧一点/, `连续失败要推向"紧一点"，实际：${text}`)
+  // 反向锁：情绪词一个都不许回来
+  assert.ok(!/挫败|烦躁|焦虑|主要是|合起来/.test(text), `实况段里不许再有情绪描述，实际：${text}`)
 })
 
 test('人设段：在系统提示词里，且记忆一个字都不进去（会毁前缀缓存，也违背"不注入"）', async () => {
   const host = makeHost()
-  await apply(host.ctx, {})
+  await apply(host.ctx, { memoryEnabled: true,})
   const { session } = birth(host, 's1', 'E:/code/thought')
   const state = host.states.get(session.id)
-  // 2026-11-25：短期层删了，这里改成往**跨会话库**里塞一条——
+  // 2026-11-26：没有"层"了，记忆只有一张表 `entries`。
   // 要守的规矩没变：记忆一条都不许进提示词。
-  state.memory.global.push({
+  state.memory.entries.push({
     id: 'm1',
     kind: 'fact',
     text: '用户的工作区在 E 盘',
@@ -248,7 +210,6 @@ test('人设段：在系统提示词里，且记忆一个字都不进去（会�
     createdAt: nextTime(),
     lastAt: nextTime(),
     because: '用户说的',
-    scope: 'workspace',
     ws: 'E:/code/thought',
     sessionId: 's1',
   })
@@ -269,33 +230,57 @@ test('人设段：在系统提示词里，且记忆一个字都不进去（会�
   assert.match(realtime, /【记忆】/, '但要让它知道"有地方可查"——没这条它一次都不会去查')
 })
 
-test('inner_note：工具调用折成思想，下一轮实况段能看见', async () => {
+
+// 2026-11-29 重写：原来这条测的是「inner_note 折成思想」——思想层整个删了。
+// 同一个工具调用现在只剩两件正经事：写人格文档、记一条记忆。就测这两件。
+//
+// 2026-12-01 再改：参数名 `selfPortrait` → `persona`，字段 `persona.selfPortrait` → `persona.document`。
+// **原来的断言错在哪**：它断言的是"一段自述"，而现在写进去的是"一份人格文档"
+// （带 source 与 evidence，正文按小节组织、换行不再被压平）。
+// 旧断言只对"一句话"成立，对结构化文档不成立——所以这里同时补了"换行要保住"这一条，
+// 因为那正是这次改动要解决的第一个问题（旧 `applyNote` 会 `.replace(/\s+/g,' ')`）。
+test('inner_note：人格进人设、记住的进记忆，两样都不进注入正文', async () => {
   const host = makeHost()
-  await apply(host.ctx, {})
+  await apply(host.ctx, { memoryEnabled: true, debugLog: false })
   const { session, agent } = birth(host)
   feed(host, session, 'turn/start', { turn: 1 })
 
-  const args = JSON.stringify({
-    workingJudgment: '先去核对文档，不猜 API',
-    tension: 0.4,
-    metaCheck: '我刚才在凭印象写，不可靠',
+  const DOC = [
+    '## 我怎么说话',
+    '- 开口就说结论。"行"、"这个不行"都是我的开头。',
+  ].join('\n')
+
+  feed(host, session, 'tool/call', {
+    name: 'inner_note',
+    arguments: JSON.stringify({
+      persona: DOC,
+      remember: '这个项目的测试要跑全量',
+      rememberKind: 'agreement',
+    }),
   })
-  feed(host, session, 'tool/call', { name: 'inner_note', arguments: args })
 
   const state = host.states.get(session.id)
-  assert.equal(state.thought.judgment, '先去核对文档，不猜 API')
-  assert.equal(state.thought.metaCheck, '我刚才在凭印象写，不可靠')
-  assert.ok(state.thought.tension > 0.3)
-  assert.equal(state.thought.noteCount, 1)
+  // ① 人格落在人设里，正文**多行保持原样**（压平过一次的话这条会挂）
+  assert.equal(state.persona.document?.text, DOC)
+  assert.ok(state.persona.document?.text.includes('\n'), '换行必须保住——人格靠小节分结构')
+  // 它自己写的那份，来源标 self
+  assert.equal(state.persona.document?.source, 'self')
+  // ② 记忆落在记忆表里，并且归这一段
+  assert.equal(state.memory.entries.length, 1)
+  assert.equal(state.memory.entries[0].text, '这个项目的测试要跑全量')
+  assert.equal(state.memory.entries[0].sessionId, state.session)
 
   const realtime = host.contexts[0].text({ agent })
-  assert.match(realtime, /我的判断：先去核对文档，不猜 API/)
-  assert.match(realtime, /自查：我刚才在凭印象写，不可靠/)
+  // ③ 人格**进**注入，但进的是**人设段**（系统提示词），不是请求末尾的实况段。
+  assert.match(host.sections[0].text(), /开口就说结论/)
+  // ④ 记忆正文**不进**注入——这是用户定死的规矩（实况段只有数量索引，没有人设段以外的东西）
+  assert.ok(!realtime.includes('这个项目的测试要跑全量'), '记忆正文不许进注入')
 })
+
 
 test('无关的高频事件必须原样返回同一个引用（否则每一步都白干活）', async () => {
   const host = makeHost()
-  await apply(host.ctx, {})
+  await apply(host.ctx, { memoryEnabled: true,})
   const { session } = birth(host)
   const before = host.states.get(session.id)
   const { after } = feed(host, session, 'assistant/stream', { frame: {} })
@@ -304,7 +289,7 @@ test('无关的高频事件必须原样返回同一个引用（否则每一步�
 
 test('状态 schema 不吞字段：emptyState 解析后与原来深相等', async () => {
   const host = makeHost()
-  await apply(host.ctx, {})
+  await apply(host.ctx, { memoryEnabled: true,})
   const definition = host.registry.get('mind')
   const state = emptyState(undefined, clock)
   const parsed = definition.stateSchema.parse(state)
@@ -313,7 +298,7 @@ test('状态 schema 不吞字段：emptyState 解析后与原来深相等', asyn
 
 test('/mind 只读：面板能出，且不动状态', async () => {
   const host = makeHost()
-  await apply(host.ctx, {})
+  await apply(host.ctx, { memoryEnabled: true,})
   const { session, agent } = birth(host)
   feed(host, session, 'turn/start', { turn: 1 })
   feed(host, session, 'user/message', { text: '谢谢，这个思路对' })
@@ -336,7 +321,7 @@ test('/mind 只读：面板能出，且不动状态', async () => {
 
 test('/mind rollback：没有快照就如实说没有，并给出用法', async () => {
   const host = makeHost()
-  await apply(host.ctx, {})
+  await apply(host.ctx, { memoryEnabled: true,})
   const { session, agent } = birth(host, 's-rollback')
   feed(host, session, 'turn/start', { turn: 1 })
 
@@ -358,7 +343,7 @@ test('人设内核文件：首次运行生成模板，写进去的内核能进�
   writeFileSync(file, ['名字: 小和', '价值观:', '  - 诚实: 0.9', '边界:', '  - 不做破坏性操作'].join('\n'), 'utf8')
 
   const host = makeHost()
-  await apply(host.ctx, { personaPath: file, stateDir: dir })
+  await apply(host.ctx, { memoryEnabled: true, personaPath: file, stateDir: dir })
   const { session } = birth(host, 's-persona')
 
   const text = host.sections[0].text()
@@ -371,7 +356,7 @@ test('人设内核文件：首次运行生成模板，写进去的内核能进�
 test('存档写回：跨会话的人设与统计落到 stateDir 的 v3 快照里', async () => {
   const dir = mkdtempSync(path.join(tmpdir(), 'dsh-mind-save-'))
   const host = makeHost()
-  await apply(host.ctx, { stateDir: dir, personaPath: path.join(dir, 'persona.md') })
+  await apply(host.ctx, { memoryEnabled: true, stateDir: dir, personaPath: path.join(dir, 'persona.md') })
   const { session } = birth(host, 's2')
 
   feed(host, session, 'turn/start', { turn: 1 })
@@ -397,7 +382,7 @@ const textOf = (result) => (typeof result === 'string' ? result : String(result?
 test('记忆管理：/mind remember 逐条说明凭什么记着，/mind forget 划掉后不会长回来', async () => {
   const dir = mkdtempSync(path.join(tmpdir(), 'dsh-mind-forget-'))
   const host = makeHost()
-  await apply(host.ctx, { stateDir: dir, personaPath: path.join(dir, 'persona.md') })
+  await apply(host.ctx, { memoryEnabled: true, stateDir: dir, personaPath: path.join(dir, 'persona.md') })
   const { session, agent } = birth(host, 's-forget', 'E:/code/thought')
   const cmd = (rawInput) => textOf(host.commands[0].handler({ agent, rawInput }))
 
@@ -431,14 +416,17 @@ test('记忆管理：/mind remember 逐条说明凭什么记着，/mind forget �
   // 关键：新会话接管档案时要按名单过滤，否则下次落盘它又长回来
   const second = birth(host, 's-forget-2')
   const adopted = host.states.get(second.session.id)
-  assert.ok(!adopted.memory.global.some((e) => /pnpm/.test(e.text)), '被划掉的条目不许再被接管')
+  assert.ok(!adopted.memory.entries.some((e) => /pnpm/.test(e.text)), '被划掉的条目不许再被接管')
   assert.ok(adopted.memory.forgotten.length >= 1, '遗忘名单要跟着档案走')
 })
 
 test('forget_memory 工具：折叠时删掉（可重放），并对不上时什么都不删', async () => {
   const host = makeHost()
-  await apply(host.ctx, {})
-  // 有工作区才落进短期池（没选工作区的会话写下的东西进它自己的日记）
+  // 独立 stateDir：`loadArchive` 会读**所有**会话的记忆文件（跨会话检索要它），
+  // 所以共用目录时，前一条测试写下的条目会以"别处的记忆"身份出现在这里，
+  // 让下面每一步的条数都多 1。这条测的是本会话内的删除，得从一张白纸开始。
+  const dir = mkdtempSync(path.join(tmpdir(), 'dsh-mind-forget-tool-'))
+  await apply(host.ctx, { memoryEnabled: true, stateDir: dir, personaPath: path.join(dir, 'persona.md') })
   const { session } = birth(host, 's-forget-tool', 'E:/code/thought')
 
   feed(host, session, 'turn/start', { turn: 1 })
@@ -449,9 +437,9 @@ test('forget_memory 工具：折叠时删掉（可重放），并对不上时什
     // 而 agreement 会在收束时被**搬进**跨会话库（升格＝搬走，不留副本）。
     arguments: JSON.stringify({ remember: '这个项目用 pnpm，不要用 npm', rememberKind: 'lesson' }),
   })
-  assert.equal(host.states.get(session.id).memory.global.length, 1, '它写下的这一条立刻进短期池')
+  assert.equal(host.states.get(session.id).memory.entries.length, 1, '它写下的这一条立刻进短期池')
   feed(host, session, 'turn/end', { turn: 1, reason: 'completed' })
-  assert.equal(host.states.get(session.id).memory.global.length, 1, '收束之后照样在（不够固化门槛）')
+  assert.equal(host.states.get(session.id).memory.entries.length, 1, '收束之后照样在（不够固化门槛）')
 
   // 先来一条对不上的：什么都没删
   feed(host, session, 'tool/call', {
@@ -459,7 +447,7 @@ test('forget_memory 工具：折叠时删掉（可重放），并对不上时什
     callId: 'c-miss',
     arguments: JSON.stringify({ text: '完全不相干的一句话' }),
   })
-  assert.equal(host.states.get(session.id).memory.global.length, 1, '对不上就该什么都不删')
+  assert.equal(host.states.get(session.id).memory.entries.length, 1, '对不上就该什么都不删')
 
   // 再用原文片段指认：删掉，并记进名单
   feed(host, session, 'tool/call', {
@@ -468,7 +456,7 @@ test('forget_memory 工具：折叠时删掉（可重放），并对不上时什
     arguments: JSON.stringify({ text: '这个项目用 pnpm' }),
   })
   const after = host.states.get(session.id)
-  assert.equal(after.memory.global.length, 0, '折叠时删掉')
+  assert.equal(after.memory.entries.length, 0, '折叠时删掉')
   assert.equal(after.memory.forgotten.length, 1, '名单里记一笔')
 })
 
@@ -506,11 +494,11 @@ test('reset-once 标记：下次启动从空档案开始，且只清一次', asy
   writeFileSync(path.join(dir, 'reset-once'), 'test\n', 'utf8')
 
   const host = makeHost()
-  await apply(host.ctx, { stateDir: dir, personaPath: path.join(dir, 'persona.md') })
+  await apply(host.ctx, { memoryEnabled: true, stateDir: dir, personaPath: path.join(dir, 'persona.md') })
 
-  // v3 的"清空"是在每一层追加一份**空快照**，读取只认最后一行
+  // v3 的"清空"是在每个会话追加一份**空快照**，读取只认最后一行
   assert.equal(loadGlobal(dir).entries.length, 0, '标记在，就该按空存档起步')
-  assert.equal(loadShort(dir, '').entries.length, 0, '短期那几份也一样清掉')
+  // 2026-11-26：短期层删掉之后没有"那几份短期文件"要清了，这一条随之删除。
   assert.ok(existsSync(path.join(dir, 'archive', 'state.v1.json')), '旧 state.json 退休进 archive/')
   assert.equal(existsSync(path.join(dir, 'reset-once')), false, '标记是一次性的：吃完就删')
 })
@@ -560,57 +548,79 @@ test('迁移调用点：apply() 真的把 v1 档案拆到新布局（标记与�
   )
 
   const host = makeHost()
-  await apply(host.ctx, { stateDir: dir, personaPath: path.join(dir, 'persona.md') })
+  await apply(host.ctx, { memoryEnabled: true, stateDir: dir, personaPath: path.join(dir, 'persona.md') })
 
   // 这条测的是**调用点**。以前这里把档案的 JSON 文本当成 stateDir 传进 migrateV1，
   // 于是标记与文件全落到一个乱路径、写入静默失败，日志却报「迁移成功」——
   // `test/migrate.test.mjs` 测的是函数本身（传的是真目录），所以漏了整条链路。
   assert.ok(existsSync(path.join(dir, 'migrated-to-v3')), '迁移标记要出现，否则每次启动都重跑')
-  assert.ok(existsSync(globalMemoryFile(dir)), '全局库快照文件要出现')
-  assert.ok(existsSync(shortFile(dir, 'E:/code/thought')), '短期要按工作区分桶落地')
-  assert.equal(loadGlobal(dir).entries.length, 1, '那条约定要真的拆过去')
+  // 2026-11-26：不再有 `global/memory.jsonl.zst` 与 `short/<工作区>.jsonl.zst`——
+  // 记忆按会话落到 `sessions/<会话 id>/memory.jsonl.zst`。老档案里那条没有会话归属的
+  // 条目归「早先的」会话，所以这里断言的是 legacy 那个会话目录有没有落地。
+  assert.ok(
+    existsSync(path.join(dir, 'sessions', 'legacy', 'memory.jsonl.zst')),
+    '归不到会话的老条目要落进 legacy 会话目录',
+  )
+  // `global/` 那份现在只是"升级前的遗留文件"，迁移之后不再写它，
+  // 所以"拆过去了没有"要看 legacy 会话目录，不能再读那个文件。
+  const carried = JSON.parse(readZstdLines(path.join(dir, 'sessions', 'legacy', 'memory.jsonl.zst')).lines.at(-1))
+  // 两条都进 legacy：`l-1` 是老的长期库（没有会话归属），`s-1` 是老的短期层
+  // （按工作区存的，同样不知道是哪一段对话说的）。**一条都不许丢。**
+  assert.deepEqual(
+    carried.entries.map((entry) => entry.id).sort(),
+    ['l-1', 's-1'],
+    '老档案里的两条都要真的拆过去',
+  )
+  assert.equal(loadSession(dir, LEGACY_SESSION).entries.length, 2, 'legacy 会话要读得回来')
   assert.deepEqual(loadPersonaState(dir).forgotten, ['忘掉的那条'], '遗忘名单必须跟着走')
   assert.ok(existsSync(path.join(dir, 'archive', 'state.v1.json')), '旧 state.json 改名进 archive/')
 })
 
-test('老短期文件跨会话：盘上那些会被搬进跨会话库（不许丢），并标成已消化', async () => {
+test('老短期文件（盘上遗留的 short/）里的话不许丢：收进「早先的」那个会话', async () => {
   const dir = mkdtempSync(path.join(tmpdir(), 'dsh-mind-short-'))
   mkdirSync(dir, { recursive: true })
   const ws = 'E:/code/thought'
-  // 写一份**老版本**留下的短期文件（那一层 2026-11-25 删掉了，但盘上还有）
-  saveShort(
-    dir,
-    ws,
-    [
-      {
-        id: 'short-1',
-        kind: 'lesson',
-        text: '不许为了让测试变绿而放宽断言',
-        importance: 0.9,
-        hits: 0,
-        createdAt: 1,
-        lastAt: 1,
-        because: '我自己记下的',
-        origin: 'self',
-        scope: 'workspace',
-        ws,
-      },
-    ],
-    1_700_000_000_000,
-    { reason: 'manual' },
+  // 写一份**老版本**留下的短期文件（那一层 2026-11-25 删掉了，但盘上还有）。
+  // 2026-11-26：`saveShort` 这个写法本身也删了，所以这里直接按老布局手写文件——
+  // 这正是"升级上来的用户，盘上躺着老文件"的真实形状。
+  const shortDir = path.join(dir, 'short')
+  mkdirSync(shortDir, { recursive: true })
+  assert.equal(
+    writeZstdLines(path.join(shortDir, `${safeKey(ws)}.jsonl.zst`), [
+      JSON.stringify({
+        version: 3,
+        at: 1_700_000_000_000,
+        reason: 'manual',
+        entries: [
+          {
+            id: 'short-1',
+            kind: 'lesson',
+            text: '不许为了让测试变绿而放宽断言',
+            importance: 0.9,
+            hits: 0,
+            createdAt: 1,
+            lastAt: 1,
+            because: '我自己记下的',
+            origin: 'self',
+            ws,
+          },
+        ],
+      }),
+    ]),
+    true,
   )
 
   const host = makeHost()
-  await apply(host.ctx, { stateDir: dir, personaPath: path.join(dir, 'persona.md') })
+  await apply(host.ctx, { memoryEnabled: true, stateDir: dir, personaPath: path.join(dir, 'persona.md') })
   const { session } = birth(host, 's-short', ws)
 
   const state = host.states.get(session.id)
-  // 用户攒了半年的东西不该因为我删了一层就静默消失——搬进库里。
-  assert.equal(state.memory.global.length, 1, '老短期条目要搬进跨会话库')
-  assert.equal(state.memory.global[0].text, '不许为了让测试变绿而放宽断言')
-  // 搬过来的这批**不是"这一段长出来的材料"**：不标已消化，收尾兜底就会拿别的会话的旧账
-  // 替这一段代笔——旧日记里"还没解决什么：[seq 433] 你这个包结构…"就是这么写出来的。
-  assert.deepEqual(state.memory.digested, ['short-1'], '搬进来的老条目要标成已消化')
+  // 用户攒了半年的东西不该因为我删了一层就静默消失——
+  // 但它也不知道自己是哪一段对话说的（老短期层是按工作区存的），
+  // 所以只能进「早先的」那个会话，不能冒充是这一段说的。
+  const carried = state.memory.entries.find((e) => e.text === '不许为了让测试变绿而放宽断言')
+  assert.ok(carried, '老短期条目要进记忆，不许丢')
+  assert.equal(carried.sessionId, LEGACY_SESSION, '它归「早先的」，不是这一段')
 })
 
 // ── 清库（v2.4）：三层全清、人设保留，而且划掉的不会被正在跑的会话写回来 ──────────
@@ -630,7 +640,7 @@ const lastEntries = (file) => {
 test('清库命令：/mind reset-memory 清记忆两层，人设与统计保留', async () => {
   const dir = mkdtempSync(path.join(tmpdir(), 'dsh-mind-resetmem-'))
   const host = makeHost()
-  await apply(host.ctx, { stateDir: dir, personaPath: path.join(dir, 'persona.md') })
+  await apply(host.ctx, { memoryEnabled: true, stateDir: dir, personaPath: path.join(dir, 'persona.md') })
   const { session, agent } = birth(host, 's-reset', 'E:/code/thought')
   const cmd = (rawInput) => textOf(host.commands[0].handler({ agent, rawInput }))
 
@@ -649,11 +659,13 @@ test('清库命令：/mind reset-memory 清记忆两层，人设与统计保留'
   })
   feed(host, session, 'turn/end', { turn: 1, reason: 'completed' })
   await sleep(1500) // 等去抖落盘
-  assert.ok(loadGlobal(dir).entries.length >= 1, '先得有一条跨会话记忆，才谈得上清')
+  // 2026-11-26：记忆按会话落到 `sessions/<会话 id>/memory.jsonl.zst`，
+  // 不再有 `global/memory.jsonl.zst` 那份"跨会话库"。所以"盘上有几条"要看会话文件。
+  assert.ok(loadSession(dir, session.id).entries.length >= 1, '先得有一条落盘的记忆，才谈得上清')
   const live = host.states.get(session.id)
   // 2026-11-25：短期层删掉之后，两条都**直接进跨会话库**（没有"升格"这一步了）
-  assert.equal(live.memory.global.length, 2, '两条都在库里')
-  const lessonId = live.memory.global.find((e) => e.kind === 'lesson').id
+  assert.equal(live.memory.entries.length, 2, '两条都在库里')
+  const lessonId = live.memory.entries.find((e) => e.kind === 'lesson').id
   const personaBefore = loadPersonaState(dir)
   assert.ok(personaBefore.forgotten.length === 0, '清之前名单是空的')
 
@@ -663,7 +675,6 @@ test('清库命令：/mind reset-memory 清记忆两层，人设与统计保留'
 
   assert.equal(loadGlobal(dir).entries.length, 0, '跨会话库要清空')
   // 短期层不落盘了（2026-11-25 删掉），所以盘上没有"手边"这份要清；老文件由 clearShort 兜底
-  assert.deepEqual(lastEntries(shortFile(dir, 'E:/code/thought')), [], '老短期文件也要清掉（不留残渣）')
   const personaAfter = loadPersonaState(dir)
   assert.ok(personaAfter.forgotten.length >= 1, '清掉的 id 要进遗忘名单（这是"不会长回来"的保证）')
   assert.ok(personaAfter.persona !== null && personaAfter.stats !== null, '人设与统计原样保留')
@@ -674,17 +685,17 @@ test('清库命令：/mind reset-memory 清记忆两层，人设与统计保留'
 
   // 活状态也要照名单过滤：清完之后**下一个事件**起，面板与注入里就不该再看得见它们。
   feed(host, session, 'turn/start', { turn: 2 })
-  assert.equal(host.states.get(session.id).memory.global.length, 0, '活状态得当场自愈（不然用户看到的就是"命令没生效"）')
+  assert.equal(host.states.get(session.id).memory.entries.length, 0, '活状态得当场自愈（不然用户看到的就是"命令没生效"）')
   feed(host, session, 'turn/end', { turn: 2, reason: 'completed' })
   await sleep(1500)
-  assert.deepEqual(lastEntries(shortFile(dir, 'E:/code/thought')), [], '接着落一次盘，盘上也不许长回来')
-  assert.equal(loadGlobal(dir).entries.length, 0, '跨会话库也不许长回来')
+  // 只有一个落点了：下一次落盘再写这个会话的文件，那批 id 在名单上，写不回来。
+  assert.deepEqual(loadSession(dir, session.id).entries, [], '接着落一次盘，盘上也不许长回来')
 })
 
 test('清完之后，会话的**下一次落盘**不许把记忆写回来（名单比对写回更权威）', async () => {
   const dir = mkdtempSync(path.join(tmpdir(), 'dsh-mind-resetback-'))
   const host = makeHost()
-  await apply(host.ctx, { stateDir: dir, personaPath: path.join(dir, 'persona.md') })
+  await apply(host.ctx, { memoryEnabled: true, stateDir: dir, personaPath: path.join(dir, 'persona.md') })
   const { session, agent } = birth(host, 's-back', 'E:/code/thought')
   const cmd = (rawInput) => textOf(host.commands[0].handler({ agent, rawInput }))
 
@@ -697,9 +708,8 @@ test('清完之后，会话的**下一次落盘**不许把记忆写回来（名�
   feed(host, session, 'turn/end', { turn: 1, reason: 'completed' })
   await sleep(1500)
   // 升格搬走之后，这条住在跨会话库里（手边已经没有了）
-  assert.equal(loadGlobal(dir).entries.length, 1, '清之前库里确实有一条（否则这个测试是空转）')
+  assert.equal(loadSession(dir, session.id).entries.length, 1, '清之前盘上确实有一条（否则这个测试是空转）')
   cmd('reset-memory')
-  assert.deepEqual(lastEntries(shortFile(dir, 'E:/code/thought')), [], '命令当场就该把盘面清掉')
 
   // 关键回归：活状态里那条还在（命令改不了它），所以**下一次落盘**才是真考验。
   // 2026-11-13 真机现场：清完面板依旧是 3 条，一查盘面也被写回来了——因为写盘时用的是
@@ -708,14 +718,13 @@ test('清完之后，会话的**下一次落盘**不许把记忆写回来（名�
   feed(host, session, 'turn/start', { turn: 2 })
   feed(host, session, 'turn/end', { turn: 2, reason: 'completed' })
   await sleep(1500)
-  assert.deepEqual(lastEntries(shortFile(dir, 'E:/code/thought')), [], '手边不许被会话写回来')
-  assert.equal(loadGlobal(dir).entries.length, 0, '跨会话库也不许长回来')
+  assert.equal(loadSession(dir, session.id).entries.length, 0, '盘上也不许长回来')
 })
 
 test('手工 /mind forget 之后，会话落盘既不许覆盖名单也不许把它写回来', async () => {
   const dir = mkdtempSync(path.join(tmpdir(), 'dsh-mind-forget-keep-'))
   const host = makeHost()
-  await apply(host.ctx, { stateDir: dir, personaPath: path.join(dir, 'persona.md') })
+  await apply(host.ctx, { memoryEnabled: true, stateDir: dir, personaPath: path.join(dir, 'persona.md') })
   const { session, agent } = birth(host, 's-keep', 'E:/code/thought')
   const cmd = (rawInput) => textOf(host.commands[0].handler({ agent, rawInput }))
 
@@ -731,7 +740,7 @@ test('手工 /mind forget 之后，会话落盘既不许覆盖名单也不许把
   assert.match(cmd('forget 1'), /已划掉/, '先划掉一条')
   const kept = loadPersonaState(dir).forgotten.length
   assert.ok(kept >= 1, '划掉之后名单里要有它')
-  assert.equal(loadGlobal(dir).entries.length, 0, '命令当场就该把跨会话库里的它拿掉')
+  assert.equal(loadSession(dir, session.id).entries.length, 0, '被划掉的那份不许被写回')
 
   feed(host, session, 'turn/start', { turn: 2 })
   feed(host, session, 'turn/end', { turn: 2, reason: 'completed' })
@@ -740,16 +749,14 @@ test('手工 /mind forget 之后，会话落盘既不许覆盖名单也不许把
     loadPersonaState(dir).forgotten.length >= kept,
     '会话落盘不许把宿主侧的名单覆盖掉（覆盖了的话，重启后那条会复活）',
   )
-  assert.equal(loadGlobal(dir).entries.length, 0, '被划掉的库里那份不许被写回，也不许被重新固化回来')
-  // 手边本来就是空的：这条早就**搬进**库里了（升格＝搬走，不留副本）
-  assert.deepEqual(lastEntries(shortFile(dir, 'E:/code/thought')), [], '手边没有副本')
+  assert.equal(loadSession(dir, session.id).entries.length, 0, '被划掉的那份不许被写回来')
 })
 
 /** 会话日记那一层也要能清（清库三层里它最容易被漏掉）。 */
 test('清库把会话日记也清了，连它的 summary.md 一起重生成', async () => {
   const dir = mkdtempSync(path.join(tmpdir(), 'dsh-mind-resetdiary-'))
   const host = makeHost()
-  await apply(host.ctx, { stateDir: dir, personaPath: path.join(dir, 'persona.md') })
+  await apply(host.ctx, { memoryEnabled: true, stateDir: dir, personaPath: path.join(dir, 'persona.md') })
   const { agent } = birth(host, 's-diary')
 
   // 预置一份"旧会话日记"：不依赖去抖落盘的时机，测的就是"清那一层"
@@ -773,11 +780,11 @@ test('清库把会话日记也清了，连它的 summary.md 一起重生成', as
     { reason: 'manual' },
   )
   const diary = sessionMemoryFile(dir, 's-diary')
-  assert.equal(lastEntries(diary).length, 1, '先得有一份日记在那儿，才谈得上清')
+  assert.equal(lastEntries(diary).length, 1, '先得有一份记忆在那儿，才谈得上清')
 
   const cmd = (rawInput) => textOf(host.commands[0].handler({ agent, rawInput }))
   const out = cmd('reset-memory')
-  assert.match(out, /会话日记清了 1 份/, `要如实报清了几份，实际：${out}`)
+  assert.match(out, /会话记忆文件清了 1 份/, `要如实报清了几份，实际：${out}`)
   assert.deepEqual(lastEntries(diary), [], '会话日记也要清空（不然它是最脏的一层）')
 })
 
@@ -786,7 +793,7 @@ test('清库把会话日记也清了，连它的 summary.md 一起重生成', as
 test('show：两层各自成段、序号可用；裸 clear 只列条数不真清', async () => {
   const dir = mkdtempSync(path.join(tmpdir(), 'dsh-mind-show-'))
   const host = makeHost()
-  await apply(host.ctx, { stateDir: dir, personaPath: path.join(dir, 'persona.md') })
+  await apply(host.ctx, { memoryEnabled: true, stateDir: dir, personaPath: path.join(dir, 'persona.md') })
   const { session, agent } = birth(host, 's-show', 'E:/code/thought')
   const cmd = (rawInput) => textOf(host.commands[0].handler({ agent, rawInput }))
 
@@ -809,23 +816,27 @@ test('show：两层各自成段、序号可用；裸 clear 只列条数不真清
   const shortView = cmd('show short')
   assert.match(shortView, /短期记忆那一层已经删掉了/, `要如实说这一层没了：${shortView}`)
 
-  const globalView = cmd('show global')
-  assert.match(globalView, /# 跨会话库/)
-  assert.match(globalView, /pnpm/, '约定该在库里')
-  assert.match(globalView, /大文件/, 'lesson 也直接进库（不再先留在手边）')
-  assert.match(globalView, /forget global/, '要告诉人怎么划掉这一条')
+  // 2026-11-26：记忆写在哪个会话就归哪个会话。这两条是**这个会话**写的，
+  // 所以它们在「这一段」，不在「别处」——这正是改型要的效果（不再有那么一个公共库）。
+  const hereView = cmd('show here')
+  assert.match(hereView, /# 这一段/)
+  assert.match(hereView, /pnpm/, '约定在这一段里')
+  assert.match(hereView, /大文件/, 'lesson 也在')
+  const elsewhereView = cmd('show elsewhere')
+  assert.ok(!elsewhereView.includes('pnpm'), '别处不该有这一段写的东西')
+  assert.match(hereView, /forget here/, '要告诉人怎么划掉这一条')
 
   const allView = cmd('show')
-  for (const title of ['# 本会话日记', '# 跨会话库']) {
-    assert.ok(allView.includes(title), `不带层名要两层都列：缺 ${title}`)
+  for (const title of ['# 这一段', '# 别处']) {
+    assert.ok(allView.includes(title), `不带范围名要两处都列：缺 ${title}`)
   }
   assert.ok(!allView.includes('# 手边'), '手边这一档不该再出现')
 
   const bare = cmd('clear')
   assert.match(bare, /用法：\/mind clear/)
-  assert.match(bare, /跨会话库 2 条/, '裸 clear 要如实报当前有几条')
-  assert.equal(loadGlobal(dir).entries.length, 2, '裸 clear 不许真清库')
-  assert.equal(host.states.get(session.id).memory.global.length, 2, '裸 clear 不动活状态')
+  assert.match(bare, /这一段 2 条/, '裸 clear 要如实报当前有几条')
+  assert.equal(loadSession(dir, session.id).entries.length, 2, '裸 clear 不许真清')
+  assert.equal(host.states.get(session.id).memory.entries.length, 2, '裸 clear 不动活状态')
 })
 
 // 2026-11-25：「clear short」整块删掉——短期层不存在了，这条命令现在会回一句
@@ -834,7 +845,7 @@ test('show：两层各自成段、序号可用；裸 clear 只列条数不真清
 test('clear global：只清跨会话库，本会话日记不动', async () => {
   const dir = mkdtempSync(path.join(tmpdir(), 'dsh-mind-clearglobal-'))
   const host = makeHost()
-  await apply(host.ctx, { stateDir: dir, personaPath: path.join(dir, 'persona.md') })
+  await apply(host.ctx, { memoryEnabled: true, stateDir: dir, personaPath: path.join(dir, 'persona.md') })
   const { session, agent } = birth(host, 's-cg', 'E:/code/thought')
   const cmd = (rawInput) => textOf(host.commands[0].handler({ agent, rawInput }))
 
@@ -847,12 +858,12 @@ test('clear global：只清跨会话库，本会话日记不动', async () => {
   feed(host, session, 'turn/end', { turn: 1, reason: 'completed' })
   await sleep(1500)
 
-  const out = cmd('clear global')
-  assert.match(out, /已清掉 跨会话库：1 条/, `实际：${out}`)
-  assert.equal(loadGlobal(dir).entries.length, 0, '库空了')
+  const out = cmd('clear here')
+  assert.match(out, /已清掉这一段：1 条/, `实际：${out}`)
+  assert.equal(loadSession(dir, session.id).entries.length, 0, '那个会话的文件空了')
   // 活状态由日志派生、命令改不了它——名单在**下一个事件**起生效（这条本来就有文档说明）
   feed(host, session, 'turn/start', { turn: 2 })
-  assert.equal(host.states.get(session.id).memory.global.length, 0, '下一个事件起活状态也干净了')
+  assert.equal(host.states.get(session.id).memory.entries.length, 0, '下一个事件起活状态也干净了')
 })
 
 // 2026-11-25：「forget short 1」整块删掉。短期层不存在了，`forget short …`
@@ -862,7 +873,7 @@ test('clear global：只清跨会话库，本会话日记不动', async () => {
 test('清掉的东西进回收站，能捞回来并当场复活；真删是另一回事', async () => {
   const dir = mkdtempSync(path.join(tmpdir(), 'dsh-mind-trashloop-'))
   const host = makeHost()
-  await apply(host.ctx, { stateDir: dir, personaPath: path.join(dir, 'persona.md') })
+  await apply(host.ctx, { memoryEnabled: true, stateDir: dir, personaPath: path.join(dir, 'persona.md') })
   const { session, agent } = birth(host, 's-trash', 'E:/code/thought')
   const cmd = (rawInput) => textOf(host.commands[0].handler({ agent, rawInput }))
 
@@ -876,11 +887,11 @@ test('清掉的东西进回收站，能捞回来并当场复活；真删是另�
   feed(host, session, 'turn/end', { turn: 1, reason: 'completed' })
   await sleep(1500)
 
-  assert.match(cmd('clear global'), /已清掉/)
+  assert.match(cmd('clear here'), /已清掉/)
   const listed = cmd('show trash')
   assert.match(listed, /# 回收站（\d+ 条/, `清单要列出来：${listed}`)
   assert.match(listed, /pnpm/, '正文要留在回收站里（这就是假删）')
-  assert.match(listed, /跨会话库/, '要写明它原来在哪一层')
+  assert.match(listed, /会话|早先的原因|原层/, '要写明它原来在哪儿')
   assert.match(listed, /为什么/, '要写明为什么掉的')
 
   // 捞回来：写回库 + 撤销遗忘 + 下一个事件补回活状态
@@ -889,17 +900,17 @@ test('清掉的东西进回收站，能捞回来并当场复活；真删是另�
   feed(host, session, 'turn/end', { turn: 2, reason: 'completed' })
   await sleep(1500)
   assert.ok(
-    host.states.get(session.id).memory.global.some((e) => e.text.includes('pnpm')),
+    host.states.get(session.id).memory.entries.some((e) => e.text.includes('pnpm')),
     '恢复之后活状态里要真的有它（面板与查询立刻可见）',
   )
   assert.equal(
-    loadGlobal(dir).entries.filter((e) => e.text.includes('pnpm')).length,
+    loadSession(dir, session.id).entries.filter((e) => e.text.includes('pnpm')).length,
     1,
     '盘上也写回去了',
   )
 
   // 再清一次，这回真删
-  cmd('clear global')
+  cmd('clear here')
   assert.match(cmd('purge 1'), /已真删/, '真删要如实说不可逆')
   assert.equal(
     cmd('show trash').includes('pnpm'),
@@ -911,7 +922,7 @@ test('清掉的东西进回收站，能捞回来并当场复活；真删是另�
 test('模型自己划掉的（工具走日志）也会进回收站——捕获只看"落盘时消失了"', async () => {
   const dir = mkdtempSync(path.join(tmpdir(), 'dsh-mind-trashlog-'))
   const host = makeHost()
-  await apply(host.ctx, { stateDir: dir, personaPath: path.join(dir, 'persona.md') })
+  await apply(host.ctx, { memoryEnabled: true, stateDir: dir, personaPath: path.join(dir, 'persona.md') })
   const { session, agent } = birth(host, 's-trashlog', 'E:/code/thought')
   const cmd = (rawInput) => textOf(host.commands[0].handler({ agent, rawInput }))
 
@@ -925,7 +936,7 @@ test('模型自己划掉的（工具走日志）也会进回收站——捕获�
   feed(host, session, 'turn/end', { turn: 1, reason: 'completed' })
   await sleep(1500)
 
-  const id = host.states.get(session.id).memory.global[0].id
+  const id = host.states.get(session.id).memory.entries[0].id
   feed(host, session, 'tool/call', {
     name: 'forget_memory',
     callId: 'cf',
@@ -941,7 +952,7 @@ test('模型自己划掉的（工具走日志）也会进回收站——捕获�
 test('撤销遗忘 + 捞回来：划错了能完整撤回', async () => {
   const dir = mkdtempSync(path.join(tmpdir(), 'dsh-mind-unforget-'))
   const host = makeHost()
-  await apply(host.ctx, { stateDir: dir, personaPath: path.join(dir, 'persona.md') })
+  await apply(host.ctx, { memoryEnabled: true, stateDir: dir, personaPath: path.join(dir, 'persona.md') })
   const { session, agent } = birth(host, 's-unforget', 'E:/code/thought')
   const cmd = (rawInput) => textOf(host.commands[0].handler({ agent, rawInput }))
 
@@ -955,7 +966,7 @@ test('撤销遗忘 + 捞回来：划错了能完整撤回', async () => {
   feed(host, session, 'turn/end', { turn: 1, reason: 'completed' })
   await sleep(1500)
 
-  assert.match(cmd('forget global 1'), /已划掉（跨会话库）/)
+  assert.match(cmd('forget here 1'), /已划掉（这一段）/)
   assert.match(cmd('show forgotten'), /遗忘名单/, '划掉之后名单里能看到')
   assert.match(cmd('unforget 1'), /已从遗忘名单里撤掉/)
   assert.match(
@@ -970,7 +981,7 @@ test('撤销遗忘 + 捞回来：划错了能完整撤回', async () => {
   feed(host, session, 'turn/end', { turn: 2, reason: 'completed' })
   await sleep(1500)
   assert.ok(
-    host.states.get(session.id).memory.global.some((e) => e.text.includes('pnpm')),
+    host.states.get(session.id).memory.entries.some((e) => e.text.includes('pnpm')),
     '撤销遗忘 + 捞回来之后，它真的回到库里了',
   )
 })

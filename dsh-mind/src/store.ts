@@ -20,21 +20,15 @@
  *
  * 每个文件最多留 `SNAPSHOT_KEEP` 行，超了裁掉最老的再整份重写——静默裁，不额外记一行。
  */
-import { appendFileSync } from 'node:fs'
 import {
-  actionsFile,
-  ensureDirFor,
   fileExists,
   globalMemoryFile,
   globalPersonaFile,
-  globalSummaryFile,
   listSessionIds,
-  listShortFiles,
   readText,
   readZstdLines,
   sessionMemoryFile,
   sessionSummaryFile,
-  shortFile,
   trashFile,
   writeTextAtomic,
   writeZstdLines,
@@ -44,81 +38,23 @@ import {
   STORE_VERSION,
   parseSnapshotLine,
   parseStoredEntry,
-  renderGlobalSummary,
   renderSessionSummary,
   wrapSnapshot,
   type SnapshotReason,
   type StoredEntry,
-  type StoredScope,
   type StoredSnapshot,
 } from './entries.js'
-import { bm25Scores, type ActionRecord, type MemoryEntry } from 'dsh-mind-core'
+import { LEGACY_SESSION, bm25Scores, type MemoryEntry } from 'dsh-mind-core'
 
-/* ───────────────────── 动作日志（不可变，纯追加） ───────────────────── */
-
-/**
- * 把动作日志追加进 `global/actions.jsonl`，返回真正写了几条。
- *
- * 跟别的层不一样，这里**是纯追加**：动作日志记的是"这件事发生过"，不可变。
- * 其它层用"顺序快照 + 读最后一行"来实现可修订，那是因为它们记的是**当前认知**；
- * 认知会变，事实不会。
- *
- * 去重按 id：落盘会被去抖地调很多次，同一个 id 不能写两遍。
- * 读全文取 id 集合是可以接受的——几百条、几十 KB 量级，而且写盘本来就只在去抖窗口之后。
- */
-export function appendActions(raw: string, records: readonly ActionRecord[]): number {
-  if (records.length === 0) return 0
-  const file = actionsFile(raw)
-  const known = new Set<string>()
-  for (const line of (readText(file) ?? '').split('\n')) {
-    const trimmed = line.trim()
-    if (trimmed === '') continue
-    try {
-      const parsed = JSON.parse(trimmed) as { id?: unknown }
-      if (typeof parsed.id === 'string') known.add(parsed.id)
-    } catch {
-      // 坏行跳过：一行读不动不该毁掉整份日志
-    }
-  }
-  const fresh = records.filter((record) => !known.has(record.id))
-  if (fresh.length === 0) return 0
-  const body = fresh.map((record) => JSON.stringify(record)).join('\n')
-  try {
-    // 追加而不是重写：纯追加文件不需要原子替换，也不需要读旧内容再拼。
-    // 但父目录得先有——`global/` 在全新安装时还不存在。
-    ensureDirFor(file)
-    appendFileSync(file, `${body}\n`, 'utf8')
-    return fresh.length
-  } catch {
-    // 写不进去（目录不存在 / 没权限）不该挡住聊天：动作日志丢了不如对话丢了严重
-    return 0
-  }
-}
-
-/** 读出全部动作日志（`recall_memory` 用；按时间升序）。 */
-export function loadActions(raw: string): ActionRecord[] {
-  const out: ActionRecord[] = []
-  for (const line of (readText(actionsFile(raw)) ?? '').split('\n')) {
-    const trimmed = line.trim()
-    if (trimmed === '') continue
-    try {
-      const parsed = JSON.parse(trimmed) as Partial<ActionRecord>
-      if (
-        typeof parsed.id === 'string' &&
-        typeof parsed.what === 'string' &&
-        typeof parsed.why === 'string' &&
-        typeof parsed.verify === 'string' &&
-        typeof parsed.impact === 'string' &&
-        typeof parsed.at === 'number'
-      ) {
-        out.push(parsed as ActionRecord)
-      }
-    } catch {
-      // 坏行跳过
-    }
-  }
-  return out.sort((a, b) => a.at - b.at)
-}
+// 动作日志（`appendActions` / `loadActions`）已删（2026-11-29）。
+//
+// 它写的是 `global/actions.jsonl`：一个**跨会话共享、纯追加**的"我做过什么"清单。
+// 删它的理由跟"一条记忆不许有两个家"是同一条——同一段经历在这里有一份、
+// 在 `sessions/<id>/memory.jsonl.zst` 里又有一份，谁也不知道该信哪一个。
+// 而且它记的四要素（改了什么 / 为什么 / 怎么验的 / 影响面）本来就是**记忆**该装的东西，
+// 只是换了个格式再存一遍。
+//
+// 盘上老文件不删（那是用户的数据），只是不再读写。
 
 /**
  * 能落盘的条目：结构上兼容 core 的 `MemoryEntry`（v2 的它自带 `scope`/`seq`，
@@ -139,8 +75,6 @@ export interface WritableEntry {
   sessionId?: string
   /** 这条是从会话日志的第几条事件来的（能追到出处）。 */
   seq?: number
-  /** 归属层（回收站按它决定"恢复回哪一层"）。 */
-  scope?: MemoryEntry['scope']
 }
 
 /** 一次写入的来由：为什么会有这一份新快照。 */
@@ -150,8 +84,8 @@ export interface SnapshotWriteOptions {
   seq?: number
 }
 
-/** 把运行时的条目转成磁盘形状。`where` 只对工作区记忆有意义。 */
-export function toStored(entry: WritableEntry, scope: StoredScope, extra?: { where?: string; legacy?: boolean }): StoredEntry {
+/** 把运行时的条目转成磁盘形状。`where` 是人看的一行出处，不参与检索。 */
+export function toStored(entry: WritableEntry, extra?: { where?: string; legacy?: boolean }): StoredEntry {
   const stored: StoredEntry = {
     id: entry.id,
     kind: entry.kind,
@@ -161,21 +95,22 @@ export function toStored(entry: WritableEntry, scope: StoredScope, extra?: { whe
     createdAt: entry.createdAt,
     lastAt: entry.lastAt,
     origin: entry.origin === 'self' || entry.origin === 'digest' ? entry.origin : 'heard',
-    scope,
+    // 一条记忆必有家。调用方没给（老数据 / 兜底拼的一段没有会话 id）就归 `legacy`：
+    // 丢掉等于用户的记忆凭空消失，给个诚实的落脚点比丢掉强。
+    sessionId: entry.sessionId !== undefined && entry.sessionId !== '' ? entry.sessionId : LEGACY_SESSION,
     // 磁盘上的正文里"为什么记它"是记忆的一部分；运行时这边允许没写，落盘时补空串。
     because: entry.because ?? '',
   }
   if (typeof entry.ws === 'string' && entry.ws !== '') stored.ws = entry.ws
-  if (entry.sessionId !== undefined && entry.sessionId !== '') stored.sessionId = entry.sessionId
   if (typeof entry.seq === 'number' && Number.isFinite(entry.seq)) stored.seq = entry.seq
   if (extra?.where !== undefined) stored.where = extra.where
   if (extra?.legacy === true) stored.legacy = true
   return stored
 }
 
-/** 工作区记忆：留一份在全局文件里，但明写出处（人看的一行字）。 */
+/** 工作区记忆：条目本身带 `ws`，另明写出处（人看的一行字）。 */
 export function asWorkspaceEntry(entry: WritableEntry, workspaceKey: string): StoredEntry {
-  return toStored({ ...entry, ws: workspaceKey }, 'workspace', { where: workspaceKey })
+  return toStored({ ...entry, ws: workspaceKey }, { where: workspaceKey })
 }
 
 // ---------------------------------------------------------------- 快照的读写
@@ -194,14 +129,14 @@ interface SnapshotRead {
  * 丢掉的数量：文件在但解压不出来算 1（整份丢了，但我们不知道里面本来有几条）；
  * 最后一行坏了、或行里有坏条目，按坏行/坏条数算。**任何情况都不抛**。
  */
-function readLastSnapshot(file: string, scope: StoredScope, owner?: string): SnapshotRead {
+function readLastSnapshot(file: string, owner?: string): SnapshotRead {
   const read = readZstdLines(file)
   // 读不动就当没有：文件不在是常态，解压不出来按"丢了一份"报数
   const lines = read.error === undefined ? read.lines : []
   const empty = read.error === 'unreadable' ? 1 : 0
   const last = lines.at(-1)
   if (last === undefined) return { entries: [], dropped: empty, snapshot: null, lines }
-  const parsed = parseSnapshotLine(last, scope, owner)
+  const parsed = parseSnapshotLine(last, owner)
   if (parsed.snapshot === null) return { entries: [], dropped: parsed.dropped + empty, snapshot: null, lines }
   return { entries: parsed.snapshot.entries, dropped: parsed.dropped, snapshot: parsed.snapshot, lines }
 }
@@ -231,24 +166,24 @@ function writeSnapshot(file: string, snapshot: StoredSnapshot, previous: Snapsho
 
 // ---------------------------------------------------------------- 全局
 
+/**
+ * `global/memory.jsonl.zst` 现在只是一份**待迁移的老文件**（2026-11-26 改型）。
+ *
+ * 记忆只认会话之后，"跨会话库"这个落脚点就不存在了：那些条目没有会话归属，
+ * 迁移时全部归到 `legacy` 会话（见 `migrate.ts`），之后这个文件不再读写。
+ *
+ * 保留这个读取入口是为了**升级时不丢东西**：老用户升上来，那些"关于人"的记忆
+ * 还在这个文件里，迁移要能读出来。
+ */
 export function loadGlobal(raw: string): { entries: StoredEntry[]; dropped: number } {
-  const { entries, dropped } = readLastSnapshot(globalMemoryFile(raw), 'global')
+  const { entries, dropped } = readLastSnapshot(globalMemoryFile(raw), LEGACY_SESSION)
   return { entries, dropped }
-}
-
-/** 全局记忆是全量语义：把当前这份完整写成一行的新快照（顺手把简介也重写，别让两份对不上）。 */
-export function saveGlobal(raw: string, entries: StoredEntry[], now: number, opts: SnapshotWriteOptions): boolean {
-  const file = globalMemoryFile(raw)
-  const previous = readLastSnapshot(file, 'global')
-  const ok = writeSnapshot(file, wrapSnapshot('global', entries, now, { reason: opts.reason, seq: opts.seq }), previous)
-  writeTextAtomic(globalSummaryFile(raw), renderGlobalSummary(entries, now))
-  return ok
 }
 
 // ---------------------------------------------------------------- 会话
 
 export function loadSession(raw: string, sessionId: string): { entries: StoredEntry[]; dropped: number } {
-  const { entries, dropped } = readLastSnapshot(sessionMemoryFile(raw, sessionId), 'session', sessionId)
+  const { entries, dropped } = readLastSnapshot(sessionMemoryFile(raw, sessionId), sessionId)
   return { entries, dropped }
 }
 
@@ -330,50 +265,25 @@ export function saveSession(
   opts: SnapshotWriteOptions,
 ): boolean {
   const file = sessionMemoryFile(raw, sessionId)
-  const previous = readLastSnapshot(file, 'session', sessionId)
-  const snapshot = wrapSnapshot('session', entries, now, { reason: opts.reason, seq: opts.seq, owner: sessionId })
+  const previous = readLastSnapshot(file, sessionId)
+  const snapshot = wrapSnapshot(entries, now, { reason: opts.reason, seq: opts.seq, owner: sessionId })
   const ok = writeSnapshot(file, snapshot, previous)
   writeTextAtomic(sessionSummaryFile(raw, sessionId), renderSessionSummary(entries, now, sessionId))
   return ok
 }
 
-// ---------------------------------------------------------------- 短期
-
-export function loadShort(raw: string, workspaceKey: string): { entries: StoredEntry[]; dropped: number } {
-  // 短期层本身就是"按工作区一份"，所以条目 scope 一律 workspace
-  const { entries, dropped } = readLastSnapshot(shortFile(raw, workspaceKey), 'workspace', workspaceKey === '' ? undefined : workspaceKey)
-  return { entries, dropped }
-}
-
-/** 短期记忆是全量语义：写一整份当前内容。 */
-export function saveShort(
-  raw: string,
-  workspaceKey: string,
-  entries: StoredEntry[],
-  now: number,
-  opts: SnapshotWriteOptions,
-): boolean {
-  const file = shortFile(raw, workspaceKey)
-  const owner = workspaceKey === '' ? undefined : workspaceKey
-  const previous = readLastSnapshot(file, 'workspace', owner)
-  return writeSnapshot(file, wrapSnapshot('workspace', entries, now, { reason: opts.reason, seq: opts.seq, owner }), previous)
-}
+// ---------------------------------------------------------------- 会话
 
 /**
- * 把所有短期文件清空（各追加一份空快照），返回清了几份。
+ * 短期层（`loadShort` / `saveShort` / `clearShort`）已整个删掉（2026-11-26）。
  *
- * 为什么按**文件**清而不是按工作区键清：文件名是工作区键的哈希（见 `safeKey`），反推不回来。
- * 这是 `/mind reset` 与 `reset-once` 的一部分——"记忆从空开始"不能只清全局层，
- * 不然下一个会话又从 `short/` 里把手边的事捡回来。
+ * 它按工作区存一份、每次说话全量注入，而记忆改成了只认会话：
+ * 工作区 1:N 会话，会话 1:N 记忆。那一层在树里没有位置。
+ *
+ * 盘上老版本的 `short/<工作区键>.jsonl.zst` 还在（没删用户的数据），
+ * 但**不再读写**——里面每一条都在 `migrateToV3` 时按会话归位了，
+ * 归不到的一律进 `legacy` 会话（见 `memory.ts` 的 `LEGACY_SESSION`）。
  */
-export function clearShort(raw: string, now: number): number {
-  let cleared = 0
-  for (const file of listShortFiles(raw)) {
-    const previous = readLastSnapshot(file, 'workspace')
-    if (writeSnapshot(file, wrapSnapshot('workspace', [], now, { reason: 'manual' }), previous)) cleared += 1
-  }
-  return cleared
-}
 
 /**
  * 把所有会话日记清空（各追加一份空快照），返回清了几份。
@@ -419,7 +329,6 @@ export function collectMemoryIds(raw: string): string[] {
     }
   }
   take(globalMemoryFile(raw))
-  for (const file of listShortFiles(raw)) take(file)
   for (const sessionId of listSessionIds(raw)) take(sessionMemoryFile(raw, sessionId))
   return [...ids]
 }
@@ -438,8 +347,8 @@ export function collectMemoryIds(raw: string): string[] {
  */
 export interface TrashedEntry extends StoredEntry {
   trashedAt: number
-  /** 从哪一层消失的（展示用；条目自己的 `scope` 才是权威）。 */
-  trashedFrom: StoredScope
+  /** 从哪个会话消失的（`sessionId` 才是权威，这一份只是"删的那一刻"的快照）。 */
+  trashedFrom: string
   /** 为什么被删（人话，`show trash` 直接印出来）。 */
   trashedReason: string
   /** 恢复过的时间；有它就不在"等恢复"之列，也不会被重复恢复。 */
@@ -462,14 +371,13 @@ export function loadTrash(raw: string): TrashedEntry[] {
     for (const item of parsed.entries) {
       if (item === null || typeof item !== 'object') continue
       const o = item as Record<string, unknown>
-      const scope: StoredScope =
-        o['scope'] === 'workspace' || o['scope'] === 'session' ? (o['scope'] as StoredScope) : 'global'
-      const base = parseStoredEntry(item, scope, typeof o['sessionId'] === 'string' ? o['sessionId'] : undefined)
+      const base = parseStoredEntry(item, typeof o['sessionId'] === 'string' ? o['sessionId'] : undefined)
       if (base === null) continue
-      const from: StoredScope =
-        o['trashedFrom'] === 'workspace' || o['trashedFrom'] === 'session' || o['trashedFrom'] === 'global'
-          ? (o['trashedFrom'] as StoredScope)
-          : base.scope
+      // 回收站里"从哪儿删的"现在是**会话 id**。老档案里那个字段写的是层名
+      // （`global` / `workspace` / `session`），认不出来就退回条目自己的会话——
+      // 反正 `sessionId` 才是权威，这一份只在展示"从哪消失"时用。
+      const fromRaw = typeof o['trashedFrom'] === 'string' ? o['trashedFrom'] : ''
+      const from = fromRaw === 'global' || fromRaw === 'workspace' || fromRaw === 'session' ? base.sessionId : fromRaw !== '' ? fromRaw : base.sessionId
       out.push({
         ...base,
         trashedAt: typeof o['trashedAt'] === 'number' ? o['trashedAt'] : 0,
@@ -538,11 +446,11 @@ export function trashGone(
   const fresh: TrashedEntry[] = []
   for (const entry of gone) {
     if (known.has(entry.id)) continue
-    const scope: StoredScope = entry.scope ?? 'global'
+    const stored = toStored(entry)
     fresh.push({
-      ...toStored(entry, scope),
+      ...stored,
       trashedAt: at,
-      trashedFrom: scope,
+      trashedFrom: stored.sessionId,
       trashedReason: reason,
     })
   }

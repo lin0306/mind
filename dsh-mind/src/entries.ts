@@ -16,19 +16,19 @@
 // - "上一次没做完、这一次做完了"可以直接在新快照里改掉或删掉旧条目，
 //   而旧快照仍留在文件里可追溯（但**不参与读取**）；
 // - 行里带着 `at` / `reason`（必要时还有 `seq`）——后来的人能看出它是哪一次写的。
-import { KIND_LABEL, type MemoryEntry } from 'dsh-mind-core'
-
-/** 三种记忆的归属层。与会话/工作区无关的规矩是 `global`。 */
-export const SCOPES = ['global', 'workspace', 'session'] as const
-export type StoredScope = (typeof SCOPES)[number]
+import { KIND_LABEL, LEGACY_SESSION, type MemoryEntry } from 'dsh-mind-core'
 
 /**
  * 磁盘上的一条记忆。
  *
- * 与 core 的 `MemoryEntry` 的差别只有三处，都是"落地才需要"的：
- * - `scope`：它属于哪一层（core 里由三份状态分开承载，文件里必须自带这个字段）；
- * - `where`：工作区记忆的出处（人看的一行字，不参与检索）；
- * - `legacy`：老档案（v1 之前记的），如实标"当年没记归属"，不替历史编。
+ * 2026-11-26 改型之后，它与 core 的 `MemoryEntry` 的差别只剩「落地才需要」的三处：
+ * - `where`：写给人看的出处一行字（不参与检索）；
+ * - `legacy`：老档案（v1 之前记的），如实标"当年没记归属"，不替历史编；
+ * - `scene`：这一条是从哪个会话文件读出来的（见下面的说明）。
+ *
+ * **没有 `scope` 了**。早先它是"这条属于哪一层"（global / workspace / session），
+ * 而现在一条记忆只属于一个会话——归属就是 `sessionId`，文件在 `sessions/<id>/` 下，
+ * 位置本身就是答案，不需要第三个字段再说一遍（说三遍必然有一天说岔）。
  */
 export interface StoredEntry {
   id: string
@@ -41,9 +41,10 @@ export interface StoredEntry {
   /** 为什么记它。core 里是必填（"为什么"是记忆的一部分），文件里也当必填：缺了读成空串。 */
   because: string
   origin: 'self' | 'heard' | 'digest'
-  scope: StoredScope
+  /** 工作区键。空 = 那个会话不属于任何工作区（不是"全局"，那种东西已经没有了）。 */
   ws?: string
-  sessionId?: string
+  /** 这条记忆的家：属于哪个会话。老文件可能没写，读取时用文件所属的会话补上。 */
+  sessionId: string
   seq?: number
   where?: string
   legacy?: boolean
@@ -68,14 +69,15 @@ export type SnapshotReason = (typeof SNAPSHOT_REASONS)[number]
 /**
  * 一份记忆快照：`.jsonl.zst` 里的**一行**。
  *
- * `entries` 是这一层**当时**的全部条目（全量，不是增量）。
- * `seq` 写"这一行覆盖到会话日志的第几个事件"，只有会话层知道时才带上。
+ * `entries` 是那个会话**当时**的全部条目（全量，不是增量）。
+ * `seq` 写"这一行覆盖到会话日志的第几个事件"，知道时才带上。
+ *
+ * 没有 `scope`：一个文件就是一个会话的记忆，`owner` 是会话 id。
  */
 export interface StoredSnapshot {
   version: 3
-  scope: StoredScope
-  /** 这个文件属于谁：global 无、workspace 是工作区键、session 是会话 id。 */
-  owner?: string
+  /** 这个文件属于哪个会话。 */
+  owner: string
   at: number
   seq?: number
   reason: SnapshotReason
@@ -89,7 +91,6 @@ export interface StoredSnapshot {
  */
 export interface StoredFile {
   version: 2
-  scope: StoredScope
   owner?: string
   updatedAt: number
   entries: StoredEntry[]
@@ -100,10 +101,6 @@ const KINDS = ['fact', 'agreement', 'preference', 'lesson'] as const
 
 function isKind(value: unknown): value is MemoryEntry['kind'] {
   return typeof value === 'string' && (KINDS as readonly string[]).includes(value)
-}
-
-function isScope(value: unknown): value is StoredScope {
-  return typeof value === 'string' && (SCOPES as readonly string[]).includes(value)
 }
 
 function isReason(value: unknown): value is SnapshotReason {
@@ -125,7 +122,7 @@ function str(value: unknown): string {
  * 读不懂的（没有正文、种类不认识）返回 `null` 让调用方丢掉并报数——
  * 一条正文缺失的记忆留着也没有意义，胡乱补一个 kind 等于编造。
  */
-export function parseStoredEntry(raw: unknown, scope: StoredScope, owner?: string): StoredEntry | null {
+export function parseStoredEntry(raw: unknown, owner?: string): StoredEntry | null {
   if (raw === null || typeof raw !== 'object') return null
   const o = raw as Record<string, unknown>
 
@@ -135,7 +132,13 @@ export function parseStoredEntry(raw: unknown, scope: StoredScope, owner?: strin
   if (!isKind(o['kind'])) return null
 
   const ws = typeof o['ws'] === 'string' && o['ws'] !== '' ? o['ws'] : undefined
-  const sessionId = typeof o['sessionId'] === 'string' && o['sessionId'] !== '' ? o['sessionId'] : undefined
+  // 这条记忆的家。三种来源，优先级从高到低：
+  //   ① 条目自己写的 `sessionId`（新格式一定有）；
+  //   ② 它所在文件属于哪个会话（老文件没写这个字段，位置就是答案）；
+  //   ③ 都没有 → 归到 `legacy` 会话（"早先的"），而不是丢掉。
+  // 为什么要有 ③：丢掉就是用户的记忆凭空消失。给个诚实的落脚点，面板上写清"早先的"。
+  const own = typeof o['sessionId'] === 'string' ? o['sessionId'].trim() : ''
+  const sessionId = own !== '' ? own : owner !== undefined && owner !== '' ? owner : LEGACY_SESSION
   const entry: StoredEntry = {
     id,
     kind: o['kind'],
@@ -145,18 +148,13 @@ export function parseStoredEntry(raw: unknown, scope: StoredScope, owner?: strin
     createdAt: num(o['createdAt'], 0),
     lastAt: num(o['lastAt'], num(o['createdAt'], 0)),
     origin: o['origin'] === 'self' || o['origin'] === 'digest' ? o['origin'] : 'heard',
-    // 归属以**条目自己写的**为准：全局文件里住着带出处的**工作区**条目（§22.8），
-    // 只按文件那一层的 scope 读，工作区条目就会被当成"关于全局"的，计数与分组全错。
-    // 自己没写（老文件）才退回文件那一层。
-    scope: isScope(o['scope']) ? o['scope'] : scope,
+    sessionId,
     // 缺了就空串，不写 undefined：`because` 在 core 里是必填，这里留个洞的话，
     // 每个消费点都得自己处理"有没有这个字段"，迟早有一处漏掉。
     because: str(o['because']).trim(),
   }
-  // 归属信息只在真的知道时才写：老档案没有 ws 就是没有，不许补一个空串
+  // 工作区只在真的知道时才写：老档案没有 ws 就是没有，不许补一个空串
   if (ws !== undefined) entry.ws = ws
-  if (sessionId !== undefined) entry.sessionId = sessionId
-  else if (scope === 'session' && owner !== undefined) entry.sessionId = owner
   if (typeof o['seq'] === 'number' && Number.isFinite(o['seq'])) entry.seq = o['seq']
   const where = str(o['where']).trim()
   if (where !== '') entry.where = where
@@ -173,7 +171,6 @@ export function parseStoredEntry(raw: unknown, scope: StoredScope, owner?: strin
  */
 export function parseSnapshotLine(
   raw: string,
-  scope: StoredScope,
   owner?: string,
 ): { snapshot: StoredSnapshot | null; dropped: number } {
   let parsed: unknown
@@ -189,20 +186,20 @@ export function parseSnapshotLine(
   const entries: StoredEntry[] = []
   let dropped = 0
   for (const item of o['entries']) {
-    const entry = parseStoredEntry(item, scope, owner)
+    const entry = parseStoredEntry(item, owner)
     if (entry === null) dropped += 1
     else entries.push(entry)
   }
 
   const snapshot: StoredSnapshot = {
     version: STORE_VERSION,
-    scope,
+    // 文件属于哪个会话：调用方说了算（它就是文件路径那一级），行里没写也不影响。
+    owner: owner !== undefined && owner !== '' ? owner : LEGACY_SESSION,
     at: num(o['at'], 0),
     // 理由读不懂时不编一个"记得住的"：退回 `manual`，因为人工/程序性写入是不需要额外解释的那一类。
     reason: isReason(o['reason']) ? o['reason'] : 'manual',
     entries,
   }
-  if (owner !== undefined && owner !== '') snapshot.owner = owner
   if (typeof o['seq'] === 'number' && Number.isFinite(o['seq'])) snapshot.seq = o['seq']
   return { snapshot, dropped }
 }
@@ -214,20 +211,24 @@ export function parseSnapshotLine(
  * 不必让每个调用点自己再算一遍。
  */
 export function wrapSnapshot(
-  scope: StoredScope,
   entries: StoredEntry[],
   now: number,
-  opts: { reason: SnapshotReason; owner?: string; seq?: number },
+  opts: { reason: SnapshotReason; owner: string; seq?: number },
 ): StoredSnapshot {
-  const snapshot: StoredSnapshot = { version: STORE_VERSION, scope, at: now, reason: opts.reason, entries }
-  if (opts.owner !== undefined && opts.owner !== '') snapshot.owner = opts.owner
+  const snapshot: StoredSnapshot = {
+    version: STORE_VERSION,
+    owner: opts.owner,
+    at: now,
+    reason: opts.reason,
+    entries,
+  }
   const seq = opts.seq ?? entries.reduce((max, entry) => (entry.seq !== undefined && entry.seq > max ? entry.seq : max), 0)
   if (seq > 0) snapshot.seq = seq
   return snapshot
 }
 
 /** 读一份**老布局**（v2 的 `.json`）的内容：容忍"只有数组"的写法，返回条目与丢掉的数量。 */
-export function parseStoredFile(raw: unknown, scope: StoredScope, owner?: string): { entries: StoredEntry[]; dropped: number } {
+export function parseStoredFile(raw: unknown, owner?: string): { entries: StoredEntry[]; dropped: number } {
   const list = Array.isArray(raw)
     ? { entries: raw as unknown[] }
     : raw !== null && typeof raw === 'object'
@@ -239,7 +240,7 @@ export function parseStoredFile(raw: unknown, scope: StoredScope, owner?: string
   const entries: StoredEntry[] = []
   let dropped = 0
   for (const item of rawEntries) {
-    const parsed = parseStoredEntry(item, scope, owner)
+    const parsed = parseStoredEntry(item, owner)
     if (parsed === null) dropped += 1
     else entries.push(parsed)
   }

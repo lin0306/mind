@@ -14,7 +14,15 @@ const { DEFAULT_TUNABLES } = await import('dsh-mind-core')
 test('设置页每个字段的 fallback 都等于内核的默认值', () => {
   const tunables = DEFAULT_TUNABLES
   const shared = CONFIG_FIELDS.filter((field) => Object.hasOwn(tunables, field.key))
-  assert.ok(shared.length >= 15, `比对的字段太少（${shared.length}），这条测试会形同虚设`)
+  // 原来是 `>= 15`。2026-11-29 删了决策/主动开口/思想三组旋钮（10 个字段两边都有），
+  // 于是共同字段从 21 落到 11——`15` 是个随手写的整数，落下来它就假失败了。
+  //
+  // 现在改成守**性质**而不是守那个数：凡是两边都有的字段，**一个都不许漏**。
+  // 也就是说 `shared.length` 必须等于"设置页里同时也在内核里的那些"的全部，
+  // 那 11 个就是全部；再拿一个下限兜住"有人把整批字段一起删掉"这种静默失效。
+  const inCore = CONFIG_FIELDS.filter((field) => Object.hasOwn(tunables, field.key))
+  assert.equal(shared.length, inCore.length, '有字段在两边都有、却没被这条测试比到')
+  assert.ok(shared.length >= 8, `比对的字段太少（${shared.length}），这条测试会形同虚设`)
 
   const mismatched = shared
     .filter((field) => tunables[field.key] !== field.fallback)

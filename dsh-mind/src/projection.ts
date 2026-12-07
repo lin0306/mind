@@ -16,12 +16,13 @@ import {
   describeEmotions,
   describeMemory,
   describePersona,
-  describeThought,
   dominantEmotion,
   emptyState,
+  LEGACY_SESSION,
   memoryCounts,
   normalizeState,
   allWords,
+  tensionOf,
   wordOf,
   type MemoryEntry,
   type MemoryState,
@@ -49,10 +50,16 @@ export const PROJECTION_KEY = 'mind'
  * v3：多了 `session`（会话 id）。同样的坑：不升版本，缓存里那份状态没有这个键，
  * 未分组会话写下的记忆就永远标不出出处。
  */
-export const STATE_VERSION = 3
+export const STATE_VERSION = 5
 
-/** 会话状态里**必须**存在的顶层键（zod 降级 shim 与自检都用它）。 */
-export const STATE_KEYS = ['affect', 'thought', 'persona', 'memory', 'express', 'character', 'actions', 'workspace', 'session', 'progress', 'pulses', 'folded', 'updatedAt'] as const
+/**
+ * 会话状态里**必须**存在的顶层键（zod 降级 shim 与自检都用它）。
+ *
+ * 2026-11-29 去掉了 `thought` 与 `actions`：思想层整个砍掉、动作日志不做了。
+ * 老会话的状态里还会有这两个键——`normalizeState` 不认它们，直接忽略，
+ * 所以升级不需要迁移脚本，也不会因为"多了两个键"报错。
+ */
+export const STATE_KEYS = ['affect', 'persona', 'memory', 'character', 'workspace', 'session', 'progress', 'pulses', 'folded', 'updatedAt'] as const
 
 /** zod 是否可用（诊断输出要如实报告）。 */
 export const hasZod = (() => {
@@ -82,7 +89,6 @@ export function buildStateSchema(): unknown {
     if (anyNode === undefined || numberNode === undefined) return fallbackSchema()
     return z['object']?.({
       affect: anyNode,
-      thought: anyNode,
       persona: anyNode,
       memory: anyNode,
       // 工作区键是字符串（空串 = 未知），用 string 节点而不是 any：
@@ -91,13 +97,11 @@ export function buildStateSchema(): unknown {
       // 会话 id 同样是字符串（空串 = 拿不到头）。它只用来标"这条记忆是哪个会话写的"
       session: z['string']?.() ?? anyNode,
       progress: anyNode,
-      // 表达层：情境转变记录。**必须声明**，否则 zod 会把它剥掉——
-      // 剥掉的表现是"注入里永远没有味道"，而且静默无声（这个坑踩过两次）。
-      express: anyNode,
+      // 表达层（`express`）2026-12-01 整层不做，所以这里**不声明**它。
+      // zod 会剥掉未声明的键——这一次是**故意的**：老会话状态里那份 episodes
+      // 本来就没用了，剥掉正好，而且不会报错（`normalizeState` 也不认它）。
       // 性格（从行为算的五维，带证据条数）
       character: anyNode,
-      // 动作日志（做过什么）：**不可变、纯追加**，跟上面那些可修订的层分开
-      actions: z['array']?.(anyNode) ?? anyNode,
       pulses: z['array']?.(anyNode) ?? anyNode,
       folded: numberNode,
       updatedAt: numberNode,
@@ -154,17 +158,18 @@ export function buildViewSchema(): unknown {
         text: z['string']?.(),
         emotions: arrayNode,
         emotionWords: arrayNode,
-        tension: z['number']?.(),
-        thoughtAt: z['number']?.(),
-        nextAction: anyNode,
-        intent: anyNode,
-        blocker: anyNode,
-        selfPortrait: anyNode,
-        expressEpisodes: arrayNode,
+        // 2026-11-29：`tension` / `thoughtAt` / `nextAction` / `intent` / `blocker` /
+        // `actions` 跟着思想层与动作日志一起删了。
+        // 2026-12-01：`selfPortrait` → `document`（字段换来换去，`view` 与 `viewSchema`
+        // **必须成对**，漏一处就是"面板永远看不见"而插件表面一切正常）。
+        document: anyNode,
+        // `expressEpisodes` 已删（2026-12-01）：表达层整层不做，客户端也没渲染过它。
         character: arrayNode,
-        actions: arrayNode,
         folded: z['number']?.(),
         mood: anyNode,
+        // 2026-12-02 新增：这一轮的档位（`tight` / `normal` / `loose`）。
+        // 用 string 节点而不是 any：它是三个固定值之一，形状必须可预期。
+        tension: z['string']?.() ?? anyNode,
         voice: anyNode,
         voiceTraits: arrayNode,
         sessionMemory: arrayNode,
@@ -220,44 +225,31 @@ export interface MindView {
    * 客户端不许自己硬编码这份顺序——那是一份会和内核词表漂移的第二真相。
    */
   emotionWords: string[]
-  tension: number
   /**
-   * 它**最近一次**写下内心记录的时间（0 = 这个会话里从没写过）。
+   * 人格文档（`inner_note` 的 `persona` 参数 / `/mind init` 生成 / 用户手改）。
    *
-   * 为什么要给时间：`state.thought` 里的判断/自查/好奇是"最近一次"而不是"这一轮"——
-   * 它可能好几天没调 `inner_note` 了，面板若写"它这一轮的内心记录"就是在骗人
-   * （用户盯着一条两天前的记录问过）。有了这个时间戳，面板才能如实说"最近一次"。
+   * 面板要显示"它怎么看自己"、这份写于何时、以及**是谁写的**（`source`）——
+   * 最后一项不是装饰：`user` 意味着模型改不动它，面板得说清这一点，
+   * 否则用户改完之后发现它又变回去了，会以为设置没生效。
+   *
+   * 没写过就是 null——此时注入侧走六轴兜底，面板如实说"还没写过"。
+   *
+   * 2026-12-01：字段由 `selfPortrait` 换成 `document`（`SelfPortrait` → `PersonaDoc`，
+   * 多了 `source` 与 `evidence`，并且正文不再被压平成一行）。
    */
-  thoughtAt: number
-  /** 下一步要做什么（行动卡）。没写过就是 null。 */
-  nextAction: string | null
-  /** 在做什么（行动卡第一行）。没写过就是 null。 */
-  intent: string | null
-  /** 卡在哪（人话）。没卡着就是 null。 */
-  blocker: string | null
+  document: {
+    text: string
+    at: number
+    source: 'self' | 'generated' | 'user'
+    evidence: string[]
+  } | null
   /**
-   * 它自己写的人设自述（`inner_note` 的 `selfPortrait` 参数）。
+   * 最近发生过哪些情境转变 —— **已删**（2026-12-01，表达层整层不做）。
    *
-   * 面板要显示"它怎么看自己"以及这份自述写于何时（过时了要标出来）；
-   * 没写过就是 null——此时注入侧走规则兜底，面板如实说"还没写过"。
+   * 它曾经给面板画"它什么时候被允许说一句人话"的时间线，而面板从来没画过。
    */
-  selfPortrait: { text: string; at: number } | null
-  /**
-   * 最近发生过哪些情境转变（表达层用，面板给"此刻"那一栏画时间线）。
-   *
-   * 它只记**发生过的**（卡住 / 刚搞定 / 给了个硬活 / 某情绪涨起来），不记"现在是不是"——
-   * 后者由当前状态现算。给面板是为了让你看见"它什么时候被允许说一句人话"。
-   */
-  expressEpisodes: { kind: string; at: number; word?: string }[]
   /** 性格五维：数值 + 证据条数（证据不足时面板显示"证据不足"，注入里也不出现）。 */
   character: { key: string; label: string; value: number; evidence: number }[]
-  /**
-   * 动作日志（做过什么）：**给面板画时间线用的镜像**。
-   *
-   * 注意它**不进注入**——长期的东西一律不注入，只能靠 `recall_memory` 工具查。
-   * 这里给面板，是为了让你能看见"它到底记了什么"。
-   */
-  actions: { id: string; what: string; why: string; verify: string; impact: string; at: number }[]
   /** 本会话折叠过多少事件。 */
   folded: number
   /**
@@ -267,6 +259,13 @@ export interface MindView {
    * 结构化这一套只给面板画图。两套都从同一个 state 出来，不会打架。
    */
   mood: { valence: number; arousal: number; dominance: number }
+  /**
+   * 这一轮的弦绷多紧（`tight` / `normal` / `loose`）。
+   *
+   * 它是**注入里那句话的来源**，所以面板显示的和真发出去的必然一致（同一个 `tensionOf`）。
+   * 情绪读数回答不了"它现在会怎么跟我说话"，这个能。
+   */
+  tension: 'tight' | 'normal' | 'loose'
   /** 说话习惯四轴（0–1，出厂 0.5）+ 允许漂移的半径。 */
   voice: {
     brevity: number
@@ -317,35 +316,29 @@ export interface MemoryView {
    */
   origin: 'self' | 'heard' | 'digest'
   /**
-   * 这条记忆属于谁：本项目 / 未标注 / 全局（关于你） / 其他项目。
-   * 面板靠它把"当前想法"分成两组——全局那组要做到项目无关，本项目的这组只在本项目里出现。
+   * 这条记忆属于**哪里**：`here` = 这一段（当前会话），`elsewhere` = 别处（别的会话）。
    *
-   * `unknown` 是"这条记下来的时候，插件还不会记工作区"：老档案里只有 `ws: undefined`。
-   * 它现在是全项目可见的（那就等于全局），但**不能就写成全局**——用户一眼就看出来
-   * "这明明是我在这个项目里说的，怎么算全局的"。没标注就说没标注。
-   *
-   * `ungrouped` 是"写下的时候，那个会话没选工作区"（`ws: null`）。它跟 `unknown` 分开：
-   * unknown 是插件没本事记，ungrouped 是当时确实不在任何项目里。可见范围也不同——
-   * ungrouped 只在同样没选工作区的会话里看得见，进了具体项目就不显示。
+   * 就这两档。早先有 `unknown` / `ungrouped` / `global` / `other` 五档，
+   * 那是分层年代留下的——层没了，这条记忆属于谁只剩"是不是我这一段"这一个问题。
    */
-  scope: 'here' | 'unknown' | 'ungrouped' | 'global' | 'other'
+  scope: 'here' | 'elsewhere'
 }
 
-/** 长期记忆的一组（一个工作区一组）。 */
+/**
+ * 记忆视图里的一个**家**：一个会话一组。
+ *
+ * 2026-11-26 改型：早先这里按工作区分组（本项目 / 未标注 / 全局 / 其他项目四档），
+ * 因为记忆那时分成好几层、每层还有自己的工作区归属。树长好之后这些都不需要了：
+ * 一条记忆属于一个会话，会话属于一个工作区——**分组就是会话本身**。
+ */
 export interface MemoryGroupView {
-  scope: 'here' | 'unknown' | 'ungrouped' | 'global' | 'other'
+  /** `here` = 这一段（当前会话）；`elsewhere` = 别处（别的会话）。 */
+  scope: 'here' | 'elsewhere'
+  /** 会话 id（也是排序依据，保证结果稳定可复现）。 */
   key: string
   label: string
   count: number
   entries: MemoryView[]
-  /**
-   * 未分组会话的组：这条记忆是哪个会话写下的。
-   *
-   * 只在这一档有值。为什么要有：没选工作区的会话，光有"未分组"这个标签，
-   * 用户还是分不清哪几条是刚才那个会话里说的——得能拿 id 去查会话标题。
-   * 条目来自已经删掉的会话时这里就是 undefined，面板不能编一个标题出来。
-   */
-  sessionId?: string
 }
 
 /** 视图缓存：**同一个状态引用必须复用同一个视图引用**。 */
@@ -388,7 +381,7 @@ function ensureNormalized(state: unknown, t: MindTunables): MindState {
 }
 
 /** 把一条记忆压成视图模型（面板只画，不再自己措辞）。 */
-function toMemoryView(entry: MemoryEntry, here: string): MemoryView {
+function toMemoryView(entry: MemoryEntry, currentSession: string): MemoryView {
   return {
     kind: entry.kind,
     label: KIND_LABEL[entry.kind as keyof typeof KIND_LABEL] ?? entry.kind,
@@ -397,124 +390,57 @@ function toMemoryView(entry: MemoryEntry, here: string): MemoryView {
     at: entry.lastAt > 0 ? entry.lastAt : entry.createdAt,
     because: entry.because ?? '',
     origin: entry.origin === 'self' || entry.origin === 'digest' ? entry.origin : 'heard',
-    // 三档来源不同，不能混：`undefined` 是当年还没有工作区这个字段（老档案），
-    // `null` 是当时确实不在任何项目里，`''` 才是显式的"跨项目"。
-    scope:
-      entry.ws === undefined
-        ? 'unknown'
-        : entry.ws === null
-          ? 'ungrouped'
-          : scopeOfWorkspace(entry.ws, here),
+    // 只有一件事要判断：这条是不是**这一段**说的。
+    // 早先还要分"未标注 / 未分组 / 全局 / 其他项目"四档，那是分层年代的问题；
+    // 现在一条记忆属于一个会话，拿会话 id 一比就够了。
+    scope: entry.sessionId === currentSession ? 'here' : 'elsewhere',
   }
 }
 
 /**
- * 没有 `ws` 的记忆（老档案）在分组表里用的哨兵键。
+ * 按**会话**把这些记忆分组——一个家一组。
  *
- * 为什么要哨兵：`ws: ''`（显式全局）和 `ws: undefined`（当年不会记）**必须分开**，
- * 否则两种东西会被塞进同一组，用户看到的仍然是"我项目里说的话跑到全局去了"。
- * 用 `\u0000` 开头是为了它不可能和任何真实路径撞上。
+ * 2026-11-26：取代了早先的 `groupByWorkspace`。记忆的形状是树
+ * （工作区 1:N 会话，会话 1:N 记忆），所以分组要按树上的那一级来：
+ * 一个会话一组，组标题就是会话 id 的短名（客户端会拿它去查会话标题）。
  */
-const UNLABELED = '\u0000unlabeled'
-
-/**
- * 未分组会话（`ws: null`）在分组表里的哨兵键，用于**不知道是哪个会话**写下的老条目。
- *
- * 和 `UNLABELED` 分两组：老档案是**当年还没这个字段**，未分组是**当时确实不在项目里**。
- * 两者的可见范围也不同——老档案哪儿都看得见，未分组的进了具体项目就不显示。
- * 知道会话 id 的那些不用这个键，见 `SESSION_PREFIX`。
- */
-const UNGROUPED = '\u0000ungrouped'
-
-/**
- * 某个未分组会话写下的记忆，在分组表里用的键前缀。
- *
- * 未分组会话**每个会话各成一组**：同一句"这个项目用 pnpm"从一个没选工作区的会话里说出来，
- * 跟另一个会话里说过的不是一回事；混成一组，面板就没法标出"这是哪个会话说的"。
- * `\u0000` 开头保证它撞不上真实路径。
- */
-const SESSION_PREFIX = '\u0000session:'
-
-/** 这一组属于谁：本项目 / 全局 / 其他项目。 */
-function scopeOfWorkspace(key: string, here: string): 'here' | 'global' | 'other' {
-  if (key === '') return 'global'
-  if (here !== '' && key === here) return 'here'
-  return 'other'
-}
-
-/** 组标题：措辞只在这里出现一次，客户端拿到就直接画。 */
-function groupLabel(scope: MemoryGroupView['scope'], key: string, sessionId?: string): string {
-  // 两档都叫"未标注"，但来源不同，别让它们挤成一个标题：
-  // 老档案是当年还没有工作区这个字段；未分组会话是当时确实不在任何项目里。
-  if (scope === 'unknown') {
-    return key === UNLABELED ? '未标注（早于工作区绑定）' : '未标注'
-  }
-  // 未分组的组头由客户端去查会话标题（标题只有宿主会话列表里有），
-  // 这里只给"没有标题时用"的兜底：知道是哪个会话 vs 连会话都不知道（老记录）。
-  if (scope === 'ungrouped') return sessionId === undefined ? '未分组会话（旧记录）' : '未分组会话'
-  if (scope === 'global') return '全局（关于你，跨项目）'
-  if (scope === 'here') return key
-  return `其他项目 · ${key}`
-}
-
-/** 排序：本项目 → 未标注 → 全局 → 其他项目（同档按条数多的在前，再按路径稳定排序）。 */
-function compareGroups(a: MemoryGroupView, b: MemoryGroupView): number {
-  const rank: Record<MemoryGroupView['scope'], number> = { here: 0, unknown: 1, ungrouped: 2, global: 3, other: 4 }
-  if (rank[a.scope] !== rank[b.scope]) return rank[a.scope] - rank[b.scope]
-  if (a.count !== b.count) return b.count - a.count
-  return a.key < b.key ? -1 : a.key > b.key ? 1 : 0
-}
-
-/** 每组最多带几条明细：面板是"看一眼"，不是浏览全库。 */
-const GROUP_DETAIL_LIMIT = 12
-
-/**
- * 按工作区把一批记忆分组（长期库与手边那批共用这一段）。
- *
- * 为什么手边也要分组：短记忆跟着档案跨会话活下来，别的项目里说过的话也可能躺在这里。
- * 以前只写「这个项目的 6 条」，用户没法知道是哪个项目——分组标题直接把路径写出来。
- */
-function groupByWorkspace(entries: MemoryEntry[], here: string, limit: number): MemoryGroupView[] {
+function groupBySession(entries: MemoryEntry[], currentSession: string, limit: number): MemoryGroupView[] {
   const groups = new Map<string, MemoryView[]>()
   for (const entry of entries) {
-    // 四段落脚点各成一组：具体项目、某个未分组会话（写了 sessionId）、
-    // 不知道哪个会话的未分组老条目、老档案（当年还没有工作区字段）。
-    const key =
-      typeof entry.ws === 'string'
-        ? entry.ws
-        : entry.ws === null
-          ? typeof entry.sessionId === 'string' && entry.sessionId !== ''
-            ? SESSION_PREFIX + entry.sessionId
-            : UNGROUPED
-          : UNLABELED
-    const list = groups.get(key)
-    const view = toMemoryView(entry, here)
-    if (list === undefined) groups.set(key, [view])
+    const view = toMemoryView(entry, currentSession)
+    const list = groups.get(entry.sessionId)
+    if (list === undefined) groups.set(entry.sessionId, [view])
     else list.push(view)
   }
   return [...groups.entries()]
-    .map(([key, views]) => {
-      const bySession = key.startsWith(SESSION_PREFIX)
-      const sessionId = bySession ? key.slice(SESSION_PREFIX.length) : undefined
-      const scope: MemoryGroupView['scope'] =
-        key === UNLABELED
-          ? 'unknown'
-          : bySession || key === UNGROUPED
-            ? 'ungrouped'
-            : scopeOfWorkspace(key, here)
-      return {
-        scope,
-        // 哨兵键不外泄：路径组的 key 就是路径，会话组放会话 id（排序也要靠它稳定），
-        // 老档案组清空（它没有路径可写）。
-        key: key === UNLABELED ? '' : bySession ? (sessionId ?? '') : key,
-        label: groupLabel(scope, key, sessionId),
-        count: views.length,
-        entries: views.slice(0, limit),
-        ...(sessionId === undefined ? {} : { sessionId }),
-      }
+    .map(([sessionId, views]) => ({
+      scope: sessionId === currentSession ? ('here' as const) : ('elsewhere' as const),
+      key: sessionId,
+      // 组标题在客户端补（会话标题只有宿主知道）。这里给一个**看得出是哪一段**的短名：
+      // 会话 id 形如 `session-4a9596a3-…`，取中间那 8 位就够区分，且不会把长 id 铺满一行。
+      label: sessionId === LEGACY_SESSION ? '早先的' : shortSession(sessionId),
+      count: views.length,
+      entries: views.slice(0, limit),
+    }))
+    .sort((a, b) => {
+      // 这一段永远排第一；其余按条数多的在前，再按 id 稳定排序。
+      if (a.scope !== b.scope) return a.scope === 'here' ? -1 : 1
+      if (a.count !== b.count) return b.count - a.count
+      return a.key < b.key ? -1 : a.key > b.key ? 1 : 0
     })
-    .sort(compareGroups)
 }
+
+/** 会话 id 的短名（面板上那一行标题用）。`session-4a9596a3-xxxx` → `4a9596a3`。 */
+function shortSession(sessionId: string): string {
+  const parts = sessionId.split('-').filter((part) => part !== '')
+  // 形如 `session-<hash>-<时间>`：取第二段（那段就是宿主给的短哈希）。
+  if (parts.length >= 2 && parts[1] !== undefined && parts[1] !== '') return parts[1]
+  return sessionId.slice(0, 8)
+}
+
+
+/** 每组最多带几条明细：面板是"看一眼"，不是浏览全库。 */
+const GROUP_DETAIL_LIMIT = 12
 
 function makeView(state: MindState, t: MindTunables): MindView {
   const emotions = state.affect.emotions.map((trace) => {
@@ -532,62 +458,59 @@ function makeView(state: MindState, t: MindTunables): MindView {
   })
   const dominant = dominantEmotion(state.affect)
   const long = describeMemory(state.memory)
-  const counts = memoryCounts(state.memory, state.workspace)
+  const counts = memoryCounts(state.memory, state.workspace, state.session)
 
-  const thoughtLines = describeThought(state.thought)
-
-  // 短期层已删（2026-11-24）：这里不再有"手边 · xxx"那几行。
+  // 记忆只有两句话要说：这一段有多少、别处有多少。
+  // 早先这里是三段（本会话日记 / 跨会话库 / 分层概览）——用户看过一次就问
+  // "这个记忆在展示上又被分成几块，设计上过于复杂了"。树只有两级，展示就只该有两行。
   const memoryLines: string[] = []
-  if (state.memory.session.length > 0) memoryLines.push(`本会话日记 ${state.memory.session.length} 条（只增不改）`)
-  if (counts.here + counts.global + counts.other > 0) {
-    memoryLines.push(
-      `跨会话库 · 本工作区 ${counts.here} 条｜全局 ${counts.global} 条` +
-        (counts.other > 0 ? `｜其他工作区 ${counts.other} 条` : ''),
-    )
+  if (counts.here > 0) memoryLines.push(`这一段 ${counts.here} 条（只增不改）`)
+  const elsewhere = counts.sameWs + counts.other + counts.unknown
+  if (elsewhere > 0) {
+    const bits: string[] = []
+    if (counts.sameWs > 0) bits.push(`同项目别的会话 ${counts.sameWs}`)
+    if (counts.other > 0) bits.push(`别的项目 ${counts.other}`)
+    if (counts.unknown > 0) bits.push(`早先没标会话 ${counts.unknown}`)
+    memoryLines.push(`别处 ${elsewhere} 条（${bits.join('｜')}）`)
   }
   memoryLines.push(...long)
 
+  // 2026-11-29：原来这里有「思想」一节，跟着思想层一起删了。
+  // 剩下三节正好对应面板的两页：此刻（情绪）、人设、记忆。
   const sections = [
     { title: '此刻', lines: [describeEmotions(state.affect)] },
-    { title: '思想', lines: thoughtLines.length > 0 ? thoughtLines : ['此刻没有写下什么（它只在真有事时才调 inner_note）'] },
     { title: '人设', lines: describePersona(state.persona, t) },
     { title: '记忆', lines: memoryLines },
   ]
 
-  // ── 结构化那一套：面板要画饼 / 画条 / 按项目分组，另外给一份 ──
-  //
-  // 短期层 2026-11-24 删掉：`shortMemory` / `shortGroups` 一并消失，
-  // 面板上那两张卡也不存在了（「状态」页只有情绪、内心记录、性格；
-  // 「记忆」页只有动作日志、长期库、日记）。
+  // ── 结构化那一套：面板要画饼 / 按会话分组，另外给一份 ──
 
-  // 跨会话库**按工作区分组**：本项目 / 未标注 / 全局 / 其他项目。
-  // 四组都列出来，因为这是"弱绑定"的全部意义——记忆跟着工作区走，但你能看见别处有什么。
-  const longGroups = groupByWorkspace(state.memory.global, state.workspace, GROUP_DETAIL_LIMIT)
-  // 本会话日记：只增不改，按时间正序给最近若干条（面板只画，不再分组）。
-  const sessionMemory = state.memory.session
+  // 记忆**按会话分组**：这一段一组，别的每个会话一组。
+  // 这是树本身的形状——工作区 1:N 会话，会话 1:N 记忆，所以分组就是会话那一级。
+  const longGroups = groupBySession(state.memory.entries, state.session, GROUP_DETAIL_LIMIT)
+  // 这一段自己的条目（面板上单独一块，不用从 groups 里再捞）。
+  const sessionMemory = state.memory.entries
+    .filter((entry) => entry.sessionId === state.session)
     .slice(-GROUP_DETAIL_LIMIT)
-    .map((entry) => toMemoryView(entry, state.workspace))
+    .map((entry) => toMemoryView(entry, state.session))
 
   const kindCounts = new Map<string, number>()
-  for (const entry of state.memory.global) kindCounts.set(entry.kind, (kindCounts.get(entry.kind) ?? 0) + 1)
+  for (const entry of state.memory.entries) kindCounts.set(entry.kind, (kindCounts.get(entry.kind) ?? 0) + 1)
   const memoryKinds = [...kindCounts.entries()]
     .map(([kind, count]) => ({ kind, label: KIND_LABEL[kind as keyof typeof KIND_LABEL] ?? kind, count }))
     .sort((a, b) => b.count - a.count)
 
   return {
-    summary: `${describeEmotions(state.affect)}｜张力 ${state.thought.tension.toFixed(2)}`,
+    summary: describeEmotions(state.affect),
     emotion: dominant === null ? null : dominant.word,
     sections: sections.filter((section) => section.lines.length > 0),
     text: state.affect.emotions.length > 0 ? '有情绪在' : '平静',
     emotions,
     emotionWords: allWords(),
-    tension: Number(state.thought.tension.toFixed(3)),
-    thoughtAt: state.thought.updatedAt,
-    nextAction: state.thought.nextAction,
-    intent: state.thought.intent,
-    blocker: state.thought.blocker,
-    selfPortrait: state.thought.selfPortrait,
-    expressEpisodes: state.express.episodes,
+    // 人格文档现在住在人设里（2026-12-01 由 `selfPortrait` 换过来）；面板上它在「人设」页。
+    document: state.persona.document,
+    // 表达层（`expressEpisodes`）已整层删除（2026-12-01）：它只记"刚才卡住过/刚搞定过"，
+    // 客户端从来没渲染过它，注入也不再用它。死数据不值得占 schema。
     // 性格：摊平成数组给面板画条；`label` 走 core 的 `AXIS_LABEL`，措辞只有一处真相
     character: (Object.keys(state.character) as (keyof typeof state.character)[]).map((key) => ({
       key,
@@ -595,13 +518,20 @@ function makeView(state: MindState, t: MindTunables): MindView {
       value: Number(state.character[key].value.toFixed(3)),
       evidence: state.character[key].evidence,
     })),
-    actions: state.actions,
     folded: state.folded,
     mood: {
       valence: Number(state.affect.mood.valence.toFixed(3)),
       arousal: Number(state.affect.mood.arousal.toFixed(3)),
       dominance: Number(state.affect.mood.dominance.toFixed(3)),
     },
+    /**
+     * 这一轮的弦绷多紧（`tight` / `normal` / `loose`）。
+     *
+     * 面板显示它是为了回答用户一定会问的那个问题："它现在到底会怎么跟我说话？"
+     * 情绪读数（效价 0.42 之类）回答不了这个，档位能——它正是注入里那一句话的来源。
+     * **口径只有一处**：同一个 `tensionOf`，面板显示的和真发出去的必然一致。
+     */
+    tension: tensionOf(state.affect),
     voice: {
       brevity: Number(state.persona.voice.brevity.toFixed(3)),
       warmth: Number(state.persona.voice.warmth.toFixed(3)),
@@ -648,6 +578,28 @@ export async function registerProjection(
      * 同样要守引用纪律：没补任何东西时返回**同一个对象**。
      */
     revive?: (memory: MemoryState) => MemoryState
+    /**
+     * 把**刚生成/刚被用户改过的人格文档**接进活状态（2026-12-01）。
+     *
+     * 为什么需要：`adoptPersist` 只在投影 `init` 跑一次，所以档案里改了人格，
+     * **运行中的会话看不到**。而人格是用户主动触发生成的（`/mind init` 或设置页），
+     * 他敲完就要看见效果——等下一个会话等于告诉他"没成功"。
+     *
+     * 手法与 `revive` 完全相同：磁盘影响状态，但同输入同输出，可回放这条纪律不受损。
+     * 同样要守引用纪律：没有东西要接管时返回**同一个对象**。
+     */
+    adoptPersona?: (persona: MindState['persona']) => MindState['persona']
+    /**
+     * 「开启记忆」开关（2026-11-26）。返回 false 时**每个事件之后都把记忆清空**。
+     *
+     * 为什么做成"事后清空"而不是"写入前拦截"：写入有四五条路（它自己写、收尾兜底、
+     * 召回加固、恢复、迁移），逐条判必然漏一处——这个项目里"少写一层就静默失效"
+     * 出过三次。清空只有一处，漏不掉。
+     *
+     * 代价是：关掉时折叠会先造出条目再抹掉，白做一点功。可以接受——那条路本来就轻，
+     * 而正确比省这点开销重要。
+     */
+    memoryEnabled?: () => boolean
   },
 ): Promise<ProjectionHandle | Disposable | undefined> {
   const definition: ProjectionDefinition = {
@@ -696,7 +648,24 @@ export async function registerProjection(
         // 顺序不能反：反了的话，刚恢复的条目会在同一步里又被名单吃掉。
         if (deps.pruneForgotten !== undefined) memory = deps.pruneForgotten(memory)
         if (deps.revive !== undefined) memory = deps.revive(memory)
+        // 「开启记忆」关着：清空。放在最后一步，所以上面几条写入路都管住了。
+        if (deps.memoryEnabled !== undefined && !deps.memoryEnabled()) {
+          if (memory.entries.length > 0) memory = { ...memory, entries: [] }
+        }
         if (memory !== before) next = { ...(applied as MindState), memory }
+
+        // 人格文档：刚生成/刚被用户改过的那份，要在**下一个事件**就进活状态。
+        //
+        // 为什么必须有这一步：`adoptPersist` 只在 `init` 跑一次，所以档案里改了人格，
+        // 运行中的会话看不到——用户敲完 `/mind init` 得等下一个会话才生效，
+        // 他会以为坏了。手法与 `revive` 完全相同（磁盘影响状态，但同输入同输出，可回放不受损）。
+        if (deps.adoptPersona !== undefined) {
+          const livePersona = (next as MindState).persona
+          const adopted = deps.adoptPersona(livePersona)
+          // 引用纪律：没接管时要返回**同一个对象**，否则每个事件都换引用、
+          // 注册表的 `Object.is` 闸门被打掉，下游全部重算。
+          if (adopted !== livePersona) next = { ...(next as MindState), persona: adopted }
+        }
       }
       if (next !== null && typeof next === 'object') normalizedStates.add(next)
       return next

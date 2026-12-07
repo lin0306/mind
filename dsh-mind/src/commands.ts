@@ -15,6 +15,7 @@ import {
   describePersona,
   renderPanel,
   renderWhy,
+  type MemoryEntry,
   type MindPersist,
   type MindState,
   type MindStats,
@@ -92,6 +93,38 @@ export interface CommandDeps {
    * 所以得有个地方能先看看有哪些。只读，不改任何文件。
    */
   sessions(): string
+  /**
+   * 把**这一轮真实会发出去的**两段提示词原样打出来（人设段 + 实况段）。
+   *
+   * ## 为什么这条命令是必须的，不是"调试方便"
+   *
+   * 判断"注入有没有生效"的手段，人只有一种：感觉。而"感觉没效果"有三种原因，
+   * **修法完全不同**：
+   *
+   * ① 文本压根没进去（拿不到状态 / 段没注册上 / 被 enabled 关了）
+   * ② 进去了，但形态不对（是"描述"而不是"指令"）
+   * ③ 形态也对，但被别的东西压住（比如自己写的"不要复述它"）
+   *
+   * 分不出是哪一种，就只能在原地改、再猜一轮。这个项目已经这样绕过一次了。
+   */
+  promptPreview(state: MindState | undefined): string
+  /**
+   * 把它自己问出来：弹一张提问卡，答完之后生成一份"我是谁"。
+   *
+   * ## 为什么它可以返回 Promise（这里有一个必须写下来的核实结论）
+   *
+   * 宿主的 `CommandDefinition.handler` 签名是
+   * `(invocation) => CommandResult | Promise<CommandResult>` —— **允许 Promise**。
+   * 而 `commands.execute` 的描述里还有一句决定性的：
+   * 「Both are direct log-only appends — **no turn wraps them**」，
+   * 也就是命令**不持有回合锁**。
+   *
+   * 所以这里可以一路 `await` 到底（问用户 → 调模型 → 写档案），
+   * 不需要 `setImmediate` 绕栈——那个"在回合回调里嵌套调模型会死等"的坑够不着。
+   *
+   * @param tail `/mind init` 后面跟的那半个词（`reset` 表示重写已有的人格）
+   */
+  initPersona(agent: unknown, signal: AbortSignal, tail: string): Promise<string>
 }
 
 const USAGE = [
@@ -103,6 +136,9 @@ const USAGE = [
   '　/mind log　　　　  插件自己记的日志（宿主日志在 headless 下看不见）',
   '　/mind config　　　 配置与降级自检',
   '　/mind sessions　　  有哪些会话记忆、各写了些什么（跨会话读取前先看这个）',
+  '　/mind prompt　　　  打印这一轮真的发出去的两段提示词（人设段 / 实况段）和字数',
+  '　/mind init　　　　  **安装后跑一次**：体检当前配置，问几个问题，写出第一份人格',
+  '　/mind init reset　  重写人格（已有经历之后跑这个，能从真实记忆里提炼）',
   '　/mind show [session|global|all|forgotten|trash]　看某一层（不带层名＝两层一起看）',
   '　/mind clear <session|global|all>　清某一层（裸写只列各层条数，不真清；清＝假删，进回收站）',
   '　/mind restore <序号|all> [层]　从回收站捞回来（默认回原层；可指定 global 换层）',
@@ -115,22 +151,31 @@ const USAGE = [
   '　/mind reset-archive　清空跨会话档案（人设自我认知 + 长期记忆），并留下一枚标记：**重启 DSH 后**才彻底干净',
 ].join('\n')
 
-/** `/mind show|clear|forget|restore` 认的层名。 */
-// `short` 仍在联合类型里：它已经不存在了，但**留着这个成员**是为了让"用户说 short"
-// 能被认出来并回一句实话（`SHORT_GONE`），而不是当成拼错的层名。
-export type MemoryLayerArg = 'short' | 'session' | 'global' | 'all' | 'forgotten' | 'trash'
+/**
+ * `/mind show|clear|forget|restore` 认的范围。
+ *
+ * 2026-11-26 改型：没有"层"了——记忆是一棵树（工作区 1:N 会话，会话 1:N 记忆），
+ * 所以只剩两个范围：`here` 这一段、`elsewhere` 别处。
+ *
+ * `short` 仍在联合类型里：它已经不存在了，但**留着这个成员**是为了让"用户说 short"
+ * 能被认出来并回一句实话（`SHORT_GONE`），而不是当成拼错的范围名。
+ */
+export type MemoryLayerArg = 'short' | 'here' | 'elsewhere' | 'all' | 'forgotten' | 'trash'
 
 /**
- * 把用户写的层名翻成内部层名；认不出返回 `''`（调用方给用法）。
+ * 把用户写的范围名翻成内部的；认不出返回 `''`（调用方给用法）。
  *
- * 2026-11-24：`short` 这一层删掉了，所以层名只剩 session / global。
- * `short` 和它的中文别名仍然**认**（返回 `''` 会变成"用法错误"，老用户的肌肉记忆会撞墙），
- * 但会明确告诉他已经没有这一层了——见 `SHORT_GONE`。
+ * 老的 `session` / `global` 仍然**认**：它们现在分别是 `here` 与 `elsewhere` 的同义词。
+ * 不改的话，用户按老习惯打 `/mind show global` 会撞上"用法错误"，而他要看的东西其实还在。
  */
 export function parseLayer(arg: string): MemoryLayerArg | '' {
   const key = arg.trim().toLowerCase()
-  if (key === 'session' || key === '会话' || key === '本会话' || key === '日记') return 'session'
-  if (key === 'global' || key === '跨会话' || key === '库') return 'global'
+  if (key === 'here' || key === 'session' || key === '会话' || key === '本会话' || key === '日记' || key === '这一段') {
+    return 'here'
+  }
+  if (key === 'elsewhere' || key === 'global' || key === '跨会话' || key === '库' || key === '别处') {
+    return 'elsewhere'
+  }
   if (key === 'all' || key === '全部') return 'all'
   if (key === 'forgotten' || key === '遗忘' || key === '名单') return 'forgotten'
   if (key === 'trash' || key === '回收站') return 'trash'
@@ -145,14 +190,13 @@ export function isShortLayer(arg: string): boolean {
 
 export const SHORT_GONE =
   '短期记忆那一层已经删掉了（上下文本身就是短期记忆，再存一份只会读到过时的旧结论）。' +
-  '现在只有两层：本会话日记 `/mind show session`、跨会话库 `/mind show global`。'
+  '现在只有两处：这一段 `/mind show here`、别处 `/mind show elsewhere`。'
 
 /**
- * `show`：把某一层摊开给人看。**序号与 `forget <层> <序号>` 对齐**（各层各自从 1 开始）。
+ * `show`：把记忆摊开给人看。**序号与 `forget <范围> <序号>` 对齐**（各范围各自从 1 开始）。
  *
- * 手边与本会话日记取**活状态**（那才是"此刻真的装着什么"），跨会话库取**档案**
- * （它不注入，活状态里只有接管时带进来的那批）。这就是 `/mind remember` 的原样，
- * 只是多了一个"层"的维度。
+ * 2026-11-26 改型：没有层了，只有两个范围——这一段 / 别处。
+ * 所以这里不再需要"从活状态还是档案里取"的区分：两者都是同一张表的不同过滤。
  */
 function showMemory(
   arg: string,
@@ -164,18 +208,29 @@ function showMemory(
   const layer = parseLayer(arg)
   if (arg !== '' && layer === '') {
     return [
-      '用法：/mind show [session|global|all|forgotten]',
+      '用法：/mind show [here|elsewhere|all|forgotten]',
       '',
-      '　· session　本会话日记（这一段写过什么，只增不改）',
-      '　· global　　跨会话库（不注入，只有主动查才看得见）',
+      '　· here　　　这一段（当前会话写过什么，只增不改）',
+      '　· elsewhere　别处（别的会话的记忆）',
       '　· forgotten　遗忘名单（划过什么、凭据）',
-      '　不带层名 = 两层一起看。',
+      '　不带范围 = 两处一起看。',
     ].join('\n')
   }
-  // 短期层已删（2026-11-24）：只剩本会话日记与跨会话库。
-  const session = state?.memory.session ?? persist.memory.session
-  const global = persist.memory.global
-  const hint = '划掉某一条：`/mind forget <层> <序号>`（例：`/mind forget global 2`）。'
+  // 两边的权威不一样，别混：
+  //   · **这一段**以活状态为准——它由会话日志折叠出来，是"此刻真的记着什么"；
+  //   · **别处**以档案为准（`deps.persist()` 已经现读了盘上所有会话文件）——
+  //     活状态里根本没有别的会话的条目，只看它的话"别处"永远是空的。
+  // 2026-11-26 就是这么坏的：`/mind show elsewhere` 明明有货也报空，
+  // 因为这里原来写的是 `state?.memory ?? persist.memory`——有活状态就完全无视了盘。
+  const me = state?.session ?? ''
+  const liveMemory = state?.memory
+  const here = (liveMemory ?? persist.memory).entries.filter((entry) => entry.sessionId === me)
+  const seen = new Set(here.map((entry) => entry.id))
+  const elsewhere = persist.memory.entries.filter(
+    (entry) => entry.sessionId !== me && !seen.has(entry.id),
+  )
+  const memory = { ...(liveMemory ?? persist.memory), entries: [...here, ...elsewhere] }
+  const hint = '划掉某一条：`/mind forget <范围> <序号>`（例：`/mind forget here 2`）。'
 
   if (layer === 'forgotten') {
     const ids = [...new Set([...forgotten, ...persist.memory.forgotten])]
@@ -183,9 +238,9 @@ function showMemory(
       return ['# 遗忘名单是空的', '', '划过的东西会记在这儿——不再被查出来，也不会被重新接管回来。'].join('\n')
     }
     const rows = ids.map((id) => {
-      const found = [...session, ...global].find((entry) => entry.id === id)
+      const found = memory.entries.find((entry) => entry.id === id)
       return found === undefined
-        ? `　· ${id}（原件已经不在两层里）`
+        ? `　· ${id}（原件已经不在记忆里）`
         : `　· [${KIND_LABEL[found.kind]}] ${found.text}　${id}`
     })
     return [
@@ -197,7 +252,7 @@ function showMemory(
     ].join('\n')
   }
 
-  const list = (title: string, entries: MindState['memory']['session'], extra?: string): string[] => {
+  const list = (title: string, entries: readonly MemoryEntry[], extra?: string): string[] => {
     if (entries.length === 0) return [`# ${title}`, '', '空的。']
     return [
       `# ${title}（${entries.length} 条，序号用于 /mind forget）`,
@@ -211,20 +266,22 @@ function showMemory(
 
   const all = arg === '' || layer === 'all'
   const parts: string[] = []
-  if (all || layer === 'session') {
+  if (all || layer === 'here') {
     parts.push(
       ...list(
-        '本会话日记（这一段写过什么；只增不改）',
-        session,
-        '别的会话的日记：先 `/mind sessions` 看有哪些，再让模型用 `recall_memory`（scope="all"）去查。',
+        '这一段（当前会话写过什么；只增不改）',
+        here,
+        me === ''
+          ? '拿不到当前会话 id，所以"这一段"是空的。'
+          : '别的会话的记忆：`/mind show elsewhere`，或者让模型用 `recall_memory` 带 scope="workspace" 去查。',
       ),
     )
   }
-  if (all || layer === 'global') {
-    parts.push(...list('跨会话库（不注入，只有主动查才看得见）', global))
+  if (all || layer === 'elsewhere') {
+    parts.push(...list('别处（别的会话的记忆）', elsewhere))
   }
   if (all) {
-    parts.push('', '只看某一层：`/mind show session|global`；清某一层：`/mind clear <层>`。')
+    parts.push('', '只看一处：`/mind show here|elsewhere`；清一处：`/mind clear <范围>`。')
   }
   return parts.join('\n')
 }
@@ -233,11 +290,11 @@ function showMemory(
 export function mindCommand(deps: CommandDeps): CommandSpec {
   return {
     name: 'mind',
-    description: '查看 dsh-mind 的状态：情绪 / 思想 / 人设 / 记忆（只读，不改变状态）',
+    description: '心念：初始化（init）、看它此刻的状态与人格、管它记得的事（多数是只读）',
     input: {
-      hint: '[show | clear | restore | unforget | purge | forget | why | persona | history | log | config | reset-memory | reset-archive]',
+      hint: '[init | prompt | show | clear | restore | unforget | purge | forget | why | persona | history | log | config | reset-memory | reset-archive]',
     },
-    handler: (invocation: CommandInvocation): string => {
+    handler: (invocation: CommandInvocation): string | Promise<string> => {
       const raw = typeof invocation.rawInput === 'string' ? invocation.rawInput.trim() : ''
       const session = invocation.agent?.session
       const state = deps.stateOfSession(session)
@@ -297,6 +354,20 @@ export function mindCommand(deps: CommandDeps): CommandSpec {
         return deps.sessions()
       }
 
+      // 「现在到底发出去的是什么」——判"注入有没有效果"的唯一凭据。
+      // 放在 `sessions` 后面、`log` 前面：它俩都是"看一眼"性质的命令。
+      if (raw === 'prompt' || raw === '注入') {
+        return deps.promptPreview(state)
+      }
+
+      // 把它自己问出来。**这条是唯一会等用户输入的**，所以它是 async 的。
+      if (raw === 'init' || raw.startsWith('init ') || raw === '初始化') {
+        const tail = raw.startsWith('init ') ? raw.slice('init'.length).trim() : ''
+        // 宿主一定会给 signal；测试里的假 invocation 可能不给，那就造一个永不中止的，
+        // 而不是让这条命令因为缺一个字段就不可用。
+        return deps.initPersona(invocation.agent, invocation.signal ?? new AbortController().signal, tail)
+      }
+
       if (raw === 'log') {
         const lines = deps.logTail(30)
         return lines.length === 0 ? '插件还没有记任何日志。' : ['# dsh-mind 自己的日志', '', ...lines].join('\n')
@@ -352,13 +423,13 @@ export function mindCommand(deps: CommandDeps): CommandSpec {
 
       if (raw.startsWith('forget')) {
         const arg = raw.slice('forget'.length).trim()
-        // `forget global 3` / `forget session 三` —— 层名可选；不带层时
-        // 纯数字按跨会话库（兼容老习惯），片段则两层里找唯一命中的那条。
+        // `forget here 3` / `forget elsewhere 三` —— 范围名可选；不带时
+        // 纯数字按"别处"（兼容老习惯），片段则整张表里找唯一命中的那条。
         const [head, ...rest] = arg.split(/\s+/)
-        // 说"手边"的人会撞上已删的层：回一句实话，而不是当成拼错的层名。
+        // 说"手边"的人会撞上已删的那一层：回一句实话，而不是当成拼错的范围名。
         if (isShortLayer(head ?? '')) return SHORT_GONE
         const layer = parseLayer(head ?? '')
-        if (layer === 'session' || layer === 'global') {
+        if (layer === 'here' || layer === 'elsewhere') {
           return deps.forget(rest.join(' ').trim(), layer, state)
         }
         return deps.forget(arg, undefined, state)

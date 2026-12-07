@@ -52,7 +52,7 @@ function entry(over) {
 
 /** 造一个会话：一份条目快照 + 一份自定义简介（saveSession 会先写简介，这里覆盖成想测的样子）。 */
 function seedSession(dir, id, summary, text = '一条无关的日记') {
-  saveSession(dir, id, [toStored(entry({ id: `${id}-e1`, text, sessionId: id }), 'session')], NOW, { reason: 'manual' })
+  saveSession(dir, id, [toStored(entry({ id: `${id}-e1`, text, sessionId: id }))], NOW, { reason: 'manual' })
   writeTextAtomic(sessionSummaryFile(dir, id), `# 会话记忆简介 · ${id}\n\n${summary}\n`)
 }
 

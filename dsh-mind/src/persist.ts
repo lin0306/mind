@@ -29,9 +29,11 @@ import {
   type MindPersist,
   type MindState,
   type MindStats,
+  type MemoryEntry,
 } from 'dsh-mind-core'
 import { dshHome } from './host.js'
-import { loadGlobal, loadPersonaState } from './store.js'
+import { listSessionIds } from './layout.js'
+import { loadGlobal, loadPersonaState, loadSession } from './store.js'
 
 /**
  * 档案目录：`$DSH_HOME/dsh-mind/`。
@@ -62,9 +64,9 @@ export function personaFile(raw: string): string {
  * 把 v3 的几份文件拼回一份档案。任何异常都当成"全新的"处理——
  * **不许因为某份文件坏了挡住聊天**。
  *
- * 拼的时候只带回**跨会话要带走的**：全局层 + 人设/基线/统计/遗忘名单。
- * - 短期层不在这里汇总：它按工作区一份，由 `adoptShort` 按当前工作区去读（汇总反而会串味）；
- * - 会话日记更不汇总：那是某一段对话自己的流水账，读它要看会话 id。
+ * 2026-11-26 改型：记忆只有一棵树（工作区 1:N 会话，会话 1:N 记忆），
+ * 所以这里要带回的是**全部会话的条目**，一张平表。
+ * 每条自己带 `sessionId` 与 `ws`，读的时候不用猜它在哪一层。
  */
 export function loadArchive(raw: string, now: number): { persist: MindPersist; note: string } {
   const state = loadPersonaState(raw)
@@ -79,15 +81,27 @@ export function loadArchive(raw: string, now: number): { persist: MindPersist; n
         },
     now,
   )
+  // 老版本的 `global/memory.jsonl.zst`：迁移之后它是"没有会话归属的那批"的家，
+  // 仍然要读（迁移只跑一次，但第一跑之前它可能就有东西）。
   const global = loadGlobal(raw)
+  // 每个有目录的会话各一份：这是记忆的主干。
+  const entries: MemoryEntry[] = [...global.entries]
+  for (const sessionId of listSessionIds(raw)) {
+    try {
+      for (const entry of loadSession(raw, sessionId).entries) entries.push(entry)
+    } catch {
+      // 读不动就跳过这一段：宁可少给几条，也不要毁掉整次接管。
+    }
+  }
   const persist: MindPersist = {
     ...base,
-    // 全局层直接用手里的条目，不再过一遍 `normalizeMemory`：`where` / `legacy` 这类
-    // "只对磁盘有意义"的字段要原样活着穿过这一层——摘要里那行"当年没记归属"就是靠它写的。
-    memory: { ...base.memory, global: global.entries, session: [] },
+    memory: { ...base.memory, entries },
     savedAt: now,
   }
-  const bits = [state === undefined ? '首次运行，还没有存档' : '已读存档', `跨会话库 ${global.entries.length} 条`]
+  const bits = [
+    state === undefined ? '首次运行，还没有存档' : '已读存档',
+    `记忆 ${entries.length} 条（分在 ${listSessionIds(raw).length} 个会话里）`,
+  ]
   if (global.dropped > 0) bits.push(`另有 ${global.dropped} 条读不懂被丢掉`)
   return { persist, note: bits.join('｜') }
 }
@@ -106,11 +120,8 @@ export function extract(state: MindState, stats: MindStats, now: number): MindPe
 export function signature(persist: MindPersist): string {
   return JSON.stringify({
     persona: persist.persona,
-    // 三层都要算：少了哪一层，那一层的变化就写不进盘（会话日记那一层最容易漏）。
-    memory: {
-      session: persist.memory.session,
-      global: persist.memory.global,
-    },
+    // 记忆是一张表，整张都要算：少算了哪一段，那一段的变化就写不进盘。
+    memory: persist.memory.entries,
     stats: persist.stats,
   })
 }

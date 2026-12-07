@@ -19,6 +19,7 @@
 import {
   SEGMENT_LIMITS,
   memoryCounts,
+  personaEchoLine,
   renderPersonaSection,
   renderRealtimeSection,
   type MemoryState,
@@ -44,8 +45,7 @@ export const REALTIME_ORDER = 133
  * 把手边记忆挪到请求末尾（见 `realtimeText`）。
  */
 const NO_MEMORY: MemoryState = {
-  session: [],
-  global: [],
+  entries: [],
   pendingSignals: 0,
   forgotten: [],
   updatedAt: 0,
@@ -56,25 +56,61 @@ export interface InjectDeps {
   tunables(): MindTunables
   stateOfSession(session: unknown): MindState | undefined
   /**
-   * 允不允许流露情绪（设置里的「允许外露情绪」）。
+   * `allowFlavor` 已删（2026-12-01）。
    *
-   * 2026-11-23 从"死配置"接上：以前这个开关在设置页列着，但**没有任何代码读它**，
-   * 用户拨了以为起作用，其实什么都没发生。现在关掉就等于"别演，直接说事"。
-   * 缺省（老调用方不传）按允许处理，保持原有行为。
+   * 它控制的是旧版那句情绪味道（"这条走不通""总算通了，真不容易"），
+   * 而整块味道已经不进提示词——那个效果依赖"你现在烦躁"这种描述，正是被删掉的东西。
+   * 设置页上的「允许流露情绪」开关因此没有消费者，一起摘掉了。
    */
-  allowFlavor?(): boolean
+  /**
+   * 「开启记忆」开着吗（2026-11-26）。缺省按**开**处理，保持老调用方行为。
+   *
+   * 关着的时候注入里连那行数量索引都不给：说"你有 5 条记忆可查"而实际一条都记不下，
+   * 模型会去查、查不到，然后开始怀疑自己记错了——比干脆不提更糟。
+   */
+  memoryOn?(): boolean
+  /**
+   * 这两段此刻该不该注入（2026-12-07）。
+   *
+   * ## 为什么要在 `text()` 里问，而不是注册时判一次
+   *
+   * `text()` 是**每次请求**都调的，而注册只在 `apply()` 跑一次。
+   * 用户中途关掉「注入实况段」，如果只在注册时判，那注册早就完成了——
+   * 这一轮照样往提示词里塞，而且**没有任何报错**。
+   *
+   * 所以"要不要注入"必须在渲染那一刻问一次。返回 `false` 就是这一段整个不出现。
+   */
+  liveOn?(): boolean
+  /** 总控是否开着。关着时两段都不该出现。 */
+  masterOn?(): boolean
+  /** 人设段此刻该不该注入（同 `liveOn`，见上面的说明）。 */
+  personaOn?(): boolean
 }
 
-/** 人设段正文：自述（它自己写的）优先，没写过就按四轴规则兜底。**变化很慢**。 */
+/** 人设段正文：人格文档原文优先，没写过就按六轴规则兜底。**变化很慢**。 */
 export function personaText(state: MindState, t: MindTunables): string {
-  return renderPersonaSection(state.persona, NO_MEMORY, t, state.thought.selfPortrait, state.character)
+  // 人格文档 2026-12-01 取代了 `selfPortrait`（见 core 的 `PersonaDoc`）。
+  // `renderPersonaSection` 内部还会再看一次 `persona.document`，这里显式传是为了
+  // 让调用方能替换（测试与"预览还没落地的那份"都用得上）。
+  return renderPersonaSection(state.persona, NO_MEMORY, t, state.persona.document, state.character)
 }
 
 /**
- * 实况段正文：此刻的情绪、思想、相处，加上手边记着的事。
+ * 每隔这么多**步**补一句"我还是那个我"（2026-12-04）。
+ *
+ * 25 是取的折中：一次长对话通常在 40~200 步，25 步意味着每个长对话会出现
+ * 2~8 次回声，每次约 25 字——总代价几百字，但足够让风格不漂。
+ *
+ * 为什么不做成配置项：这是个"该不该有"的机制，不是一个需要用户调的旋钮。
+ * 调错了（比如调成 1）等于每步都重复人格，纯浪费。
+ */
+export const PERSONA_ECHO_STEPS = 25
+
+/**
+ * 实况段正文：这一轮怎么调 + 记忆的数量索引 + （到点时）该总结了。
  *
  * 没有素材时返回空串——**这一段的正确表现形式就是不存在**，
- * 绝不拿"我现在心情平静"之类的话去把它填满（那会让模型开始朗读情绪）。
+ * 绝不拿"我现在心情平静"之类的话去把它填满。
  *
  * @param personaFallback 拿不到会话、人设段注册不上时的兜底人设文本
  */
@@ -83,13 +119,27 @@ export function realtimeText(
   t: MindTunables,
   now: number,
   personaFallback?: string,
-  /** 「允许外露情绪」：关掉时不给味道。缺省按允许处理。 */
-  allowFlavor = true,
+  /** 「开启记忆」：关掉时连那行数量索引都不给。缺省按开着处理。 */
+  memoryOn = true,
 ): string {
   const parts: string[] = []
   if (personaFallback !== undefined && personaFallback !== '') parts.push(personaFallback)
 
-  const base = renderRealtimeSection(state, now, { flavor: allowFlavor })
+  // 2026-12-01：`allowFlavor` 参数删掉了。它控制的是旧版那句情绪味道
+  // （"这条走不通""总算通了"），而整块味道已经不进提示词——设置页上那个
+  // 「允许流露情绪」开关因此**没有消费者**，一并摘掉了。
+  // 摆一个拨了没反应的旋钮，比没有它更让人以为"是不是我哪里没配对"。
+  //
+  // 2026-12-04：加「人格回声」。按 `progress.steps` 取模决定这一次给不给，
+  // 不需要另存"上次回声是哪一步"——取模本身就是无状态的判定，
+  // 而加一个状态字段要同步改空状态、规范化、投影 schema、版本号四处，不值得。
+  //
+  // 取模的副作用：多个 pre-step 连续触发时只有恰好那一步为真，不会连发。
+  const echo =
+    state.progress.steps > 0 && state.progress.steps % PERSONA_ECHO_STEPS === 0
+      ? personaEchoLine(state.persona.document)
+      : null
+  const base = renderRealtimeSection(state, now, undefined, echo)
   if (base !== '') parts.push(base)
 
   // **让它知道自己有记忆**（这一条最关键）。
@@ -98,17 +148,20 @@ export function realtimeText(
   // 于是**从不调 `recall_memory`**——实测档案里 `stats.recalls` 恒为 0，长期库形同不存在。
   // 只报数量、不列内容：列内容会把提示词尾巴撑大，也违背"不做展示性铺陈"。
   // 位置放在手边记忆**之前**：这一段超长时是从尾巴截断的，而这一行是最不能丢的那条线索。
-  const counts = memoryCounts(state.memory, state.workspace)
-  // `unknown` = 老档案（当年不记工作区）+ 未分组会话写下的（当时不在任何项目里）。
-  // 有就得说一声——否则未分组会话里明明躺着库存，模型以为“我没有记忆可查”，一次也不调 recall_memory。
-  // 本会话日记单独报一句：它就在手边（默认 scope='this' 会连它一起查），不报的话模型以为只有全局库。
-  const sessionCount = state.memory.session.length
-  if (counts.here + counts.global + counts.unknown + sessionCount > 0) {
-    const unlabeled = counts.unknown > 0 ? `、另有 ${counts.unknown} 条没标工作区` : ''
-    const diary = sessionCount > 0 ? `本会话日记 ${sessionCount} 条、` : ''
+  const counts = memoryCounts(state.memory, state.workspace, state.session)
+  // 三段分开报，因为模型要据此决定**往哪个方向再找一脚**：
+  //   `here`    这一段自己说的（直接查就够）
+  //   `sameWs`  同一个项目里的别的会话（带 scope="workspace" 查）
+  //   `other`   别的项目（先看工作区简介再进去）
+  // `unknown` = 老档案（当年不记工作区）——有就得说一声，否则模型以为"我没有记忆可查"。
+  if (counts.total > 0 && memoryOn) {
+    const bits = [`这一段 ${counts.here} 条`]
+    if (counts.sameWs > 0) bits.push(`同项目的别的会话 ${counts.sameWs} 条`)
+    if (counts.other > 0) bits.push(`别的项目 ${counts.other} 条`)
+    if (counts.unknown > 0) bits.push(`早先没标会话的 ${counts.unknown} 条`)
     parts.push(
-      `【记忆】${diary}跨会话库：这个工作区 ${counts.here} 条、关于全局 ${counts.global} 条${unlabeled}`
-        + '（想不起来时用 recall_memory 查；要查别的会话的日记就带上 scope="all"）',
+      `【记忆】${bits.join('、')}`
+        + '（想不起来时用 recall_memory 查；要翻同一个项目里的别的会话就带 scope="workspace"）',
     )
   }
 
@@ -182,6 +235,10 @@ export function registerPersonaSection(
     interpolate: false,
     text: () => {
       try {
+        // 每次渲染都问一次开关（2026-12-07）。注册只跑一次，而用户随时能关；
+        // 只在注册时判，就是"关了还照样注入"，且没有任何报错。
+        if (deps.masterOn?.() === false) return ''
+        if (deps.personaOn?.() === false) return ''
         const state = deps.stateOfSession(session)
         if (state === undefined) return ''
         const text = personaText(state, deps.tunables())
@@ -208,13 +265,16 @@ export function registerRealtimeContext(systemPrompt: SystemPromptService, deps:
     interpolate: false,
     text: (context: PromptRenderContext) => {
       try {
+        // 每次渲染都问一次开关（2026-12-07）：注册只跑一次，而用户随时能关。
+        if (deps.masterOn?.() === false) return ''
+        if (deps.liveOn?.() === false) return ''
         const agent = context.agent
         const state = deps.stateOfSession(agent?.session)
         if (state === undefined) return ''
         const t = deps.tunables()
         // 人设段没挂上就并进尾巴：宁可多占一点尾巴，也不要让"我是谁"缺席
         const fallback = hasPersonaSection(agent) ? undefined : personaText(state, t)
-        const text = realtimeText(state, t, Date.now(), fallback, deps.allowFlavor?.() ?? true)
+        const text = realtimeText(state, t, Date.now(), fallback, deps.memoryOn?.() ?? true)
         logger.debug(
           `[inject] 实况段 ${text.length} 字｜人设段${hasPersonaSection(agent) ? '已在系统提示词' : '并进末尾'}｜${(text.split('\n')[1] ?? text.split('\n')[0] ?? '').slice(0, 40)}`,
         )
