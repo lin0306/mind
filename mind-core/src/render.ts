@@ -134,7 +134,12 @@ export function renderPersonaSection(
   // 自称单独一行，**永远在前**：它来自用户的 `persona.md`（内核），不属于会重生成的人格文档。
   // 2026-12-01 重写时漏过一次，被 `adapter.test.mjs` 的「写的名字要进人设段」抓到——
   // 那不是"多一行"的问题：名字丢了，它就不叫那个名字了。
-  if (persona.kernel.name) lines.push(`自称：${persona.kernel.name}`)
+  //
+  // 2026-12-08：判据补上 `trim()`。原来 `if (persona.kernel.name)` 对纯空格也成立，
+  // 于是注入里会出现一行 `自称：   `——一个空名字。它比不写更糟：模型会当成
+  // "我有名字但名字是空的"，而不是"还没定名字"。这是新加的断言抓出来的。
+  const name = persona.kernel.name.trim()
+  if (name !== '') lines.push(`自称：${name}`)
 
   const hasDoc = document !== null && document.text.trim() !== ''
 

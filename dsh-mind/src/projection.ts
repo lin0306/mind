@@ -16,6 +16,7 @@ import {
   describeEmotions,
   describeMemory,
   describePersona,
+  describeSessionBrief,
   dominantEmotion,
   emptyState,
   LEGACY_SESSION,
@@ -25,6 +26,7 @@ import {
   tensionOf,
   wordOf,
   type MemoryEntry,
+  type SessionBrief,
   type MemoryState,
   type MindState,
   type MindTunables,
@@ -50,7 +52,7 @@ export const PROJECTION_KEY = 'mind'
  * v3：多了 `session`（会话 id）。同样的坑：不升版本，缓存里那份状态没有这个键，
  * 未分组会话写下的记忆就永远标不出出处。
  */
-export const STATE_VERSION = 5
+export const STATE_VERSION = 6
 
 /**
  * 会话状态里**必须**存在的顶层键（zod 降级 shim 与自检都用它）。
@@ -173,6 +175,14 @@ export function buildViewSchema(): unknown {
         voice: anyNode,
         voiceTraits: arrayNode,
         sessionMemory: arrayNode,
+        /**
+         * 这一段的简介（2026-12-10）。
+         *
+         * 用 `anyNode` 而不是 `arrayNode`：它是一个**对象或 null**，不是数组。
+         * 写成 arrayNode 会让 schema 把整个 `brief` 丢掉（`deepEqual` 那条测试抓的就是这个）——
+         * 丢掉之后面板永远显示不出简介，而且不报错。
+         */
+        brief: anyNode,
         longGroups: arrayNode,
         memoryKinds: arrayNode,
       })
@@ -293,6 +303,15 @@ export interface MindView {
    * 面板上混在一起就没法解释"为什么这条不能改、那条会消失"。
    */
   sessionMemory: MemoryView[]
+  /**
+   * **这一段的简介**（2026-12-10）：从这一段已确认的记忆派生的 1-2 句话。
+   *
+   * 面板记忆页的主位是"这一段"，简介就是它开头的第一句——
+   * 让人一眼认出「这段在干什么」，才知道要不要往下翻别处的记忆。
+   *
+   * `null` = 还没有（没记忆 / 记忆都不够重要）。那时**整块不出现**，不填"暂无简介"。
+   */
+  brief: SessionBrief | null
   /** 跨会话库**按工作区分组**（本项目 / 全局 / 其他项目），每组只带前若干条。 */
   longGroups: MemoryGroupView[]
   /** 跨会话库按类型的分布（画饼）。 */
@@ -315,6 +334,15 @@ export interface MemoryView {
    * 三种来源得在界面上一眼分得开，不能长得一样。缺省（老档案）按 `heard` 算，老实交代。
    */
   origin: 'self' | 'heard' | 'digest'
+  /**
+   * 出处：整理成这条记忆的那句原话（2026-12-10）。
+   *
+   * 空串 = 老条目 / 规则拼的，**没有出处**。面板上如实标「早先记的，没有出处」，
+   * 不假装有——装出来的凭证比没有更糟。
+   */
+  quote: string
+  /** 出处失效了（原文被压缩 / 归档 / 清掉了）。这类**不进召回**，只在面板上列出来。 */
+  orphaned: boolean
   /**
    * 这条记忆属于**哪里**：`here` = 这一段（当前会话），`elsewhere` = 别处（别的会话）。
    *
@@ -390,6 +418,9 @@ function toMemoryView(entry: MemoryEntry, currentSession: string): MemoryView {
     at: entry.lastAt > 0 ? entry.lastAt : entry.createdAt,
     because: entry.because ?? '',
     origin: entry.origin === 'self' || entry.origin === 'digest' ? entry.origin : 'heard',
+    // 出处（2026-12-10）：没有就空串，面板据此标"早先记的，没有出处"。
+    quote: typeof entry.quote === 'string' ? entry.quote : '',
+    orphaned: entry.orphaned === true,
     // 只有一件事要判断：这条是不是**这一段**说的。
     // 早先还要分"未标注 / 未分组 / 全局 / 其他项目"四档，那是分层年代的问题；
     // 现在一条记忆属于一个会话，拿会话 id 一比就够了。
@@ -543,6 +574,20 @@ function makeView(state: MindState, t: MindTunables): MindView {
     // 先不删字段，是为了旧宿主读到的是 [] 而不是 undefined。
     voiceTraits: [],
     sessionMemory,
+    /**
+     * 这一段的简介（2026-12-10）。
+     *
+     * **每次视图都重算，不读档案里那份**：视图是"现在能看到的真相"，
+     * 而档案里那份可能是几天前根据 3 条算的、现在已有 8 条。
+     * 面板要显示 `basedOn` / `derivedAt` 让用户看出新不新，
+     * 那个数字必须是**算这句话时**的条数，不是落盘时那份的。
+     *
+     * 代价：每次视图多算一次（纯规则、几条字符串拼接），可以忽略。
+     */
+    brief: describeSessionBrief(
+      state.memory.entries.filter((entry) => entry.sessionId === state.session),
+      Date.now(),
+    ),
     longGroups,
     memoryKinds,
   }
@@ -561,6 +606,13 @@ export async function registerProjection(
     adoptPersist: (state: MindState, now: number) => MindState
     /** 内核递出来的话（它自己不写日志）——没人接就静默丢弃。 */
     note?: (message: string) => void
+    /**
+     * 出处校验（2026-12-10）：这句话真的在这一段对话里出现过吗？
+     *
+     * 由适配层注入并透传给内核的 `applyEvent`——core 不认识宿主，拿不到消息历史。
+     * 没接时内核**放行**（老调用方与测试仍可用），那条路没有闸门，是降级不是默认。
+     */
+    quoteOk?: (quote: string) => boolean
     /**
      * 按遗忘名单处理一份记忆（宿主侧权威：`/mind forget`、`/mind reset-memory` 划掉的）。
      *
@@ -634,6 +686,9 @@ export async function registerProjection(
       const applied = applyEvent(current, event as unknown as SessionEventLike, {
         tunables: t,
         note: deps.note,
+        // 出处校验透传给内核（2026-12-10）：判定「什么是原话」是宿主侧的事，
+        // 但校验发生的时机在折叠里，所以只能把函数递进去。
+        ...(deps.quoteOk === undefined ? {} : { quoteOk: deps.quoteOk }),
         // 会话 id 从状态里读：它是 `init` 从会话头填的，`apply` 看不到会话对象
         sessionId: current.session === '' ? undefined : current.session,
       })

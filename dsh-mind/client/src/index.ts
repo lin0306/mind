@@ -114,6 +114,13 @@ interface MindView {
   memoryKinds: { kind: string; label: string; count: number }[]
   /** 本会话日记：只增不改，最多最近几条（后加；旧宿主不送）。 */
   sessionMemory?: MemoryRowView[]
+  /**
+   * 这一段的简介（2026-12-10，后加）：从这一段确认的记忆派生的 1-2 句话。
+   *
+   * `null` / 缺省 = 还没有简介（没记忆，或记忆都不够重要）。
+   * 那时**整块不出现**——填一句"暂无简介"只是噪声。
+   */
+  brief?: { text: string; derivedAt: number; basedOn: number } | null
 }
 
 /** 一条记忆（文字与标签都由中枢给好，这里只画）。 */
@@ -132,6 +139,10 @@ interface MemoryRowView {
    * 不能把不知道来源的说成"它自己记的"（那是替它冒领）。
    */
   origin?: 'self' | 'heard' | 'digest'
+  /** 出处：整理成这条的那句原话（2026-12-10）。空 / 缺省 = 没有出处（老条目）。 */
+  quote?: string
+  /** 出处失效了（原文被压缩或归档）。这类不进召回，只在面板上列出来。 */
+  orphaned?: boolean
 }
 
 /** 记忆的一组：**一个会话一组**（宿主按会话分；树只有这一级）。 */
@@ -863,7 +874,15 @@ const STALE_HOST = '页面还是旧版本，重启这个会话之后这里才会
 
 /** 一条记忆：类型徽标 + 来源 + 正文 + 凭什么记着。 */
 function MemoryRow(props: { entry: MemoryRowView }): unknown {
-  const entry = props.entry
+  const raw = props.entry
+  /**
+   * 缺字段按"没有"处理（旧宿主不送 `quote` / `orphaned`）。
+   *
+   * 这个文件和宿主不是同一个发布节奏：宿主改了、页面没刷新时，
+   * 拿到的仍是旧视图。缺字段就崩在 `entry.quote.length` 上不值得——
+   * 按"没有出处"画，比整页白屏好得多（`normalizeView` 那条说明是同一回事）。
+   */
+  const entry = { ...raw, quote: raw.quote ?? '', orphaned: raw.orphaned ?? false }
   const meta: unknown[] = []
   // "被翻到"而不是"取回"：后者是内部动词（recall 的直译），给人看不像话
   if (entry.hits > 0) meta.push(h('span', { key: 'hits', style: S.memMeta }, `被翻到 ${entry.hits} 次`))
@@ -883,10 +902,37 @@ function MemoryRow(props: { entry: MemoryRowView }): unknown {
   // 内容没删——鼠标移上去还在。
   const tip = [
     entry.text,
+    entry.quote === '' ? '' : `出处：${entry.quote}`,
+    entry.orphaned ? '出处已经找不到了（原文被压缩或归档）' : '',
     entry.because === '' ? '' : `因为：${entry.because}`,
     ...(entry.hits > 0 ? [`被翻到过 ${entry.hits} 次`] : []),
     ...(dayOf(entry.at) === '' ? [] : [`记于 ${dayOf(entry.at)}`]),
   ].filter((line): line is string => line !== '')
+
+  /**
+   * 出处那一行（2026-12-10）。
+   *
+   * ## 为什么只在**悬停**时给全文
+   *
+   * 出处是**证据**，不是内容。每条都摊开显示会把一屏吃掉，
+   * 而九成时候用户只想知道"它记得什么"。
+   *
+   * ## 但**没有出处要说出来**
+   *
+   * 老条目（v2.x 及以前）和规则拼的 `digest` 都没有原话。老实标一句
+   * 「早先记的，没有出处」，比什么都不说好——至少用户知道这条没法核对。
+   *
+   * ## 孤儿条目要显眼
+   *
+   * 出处失效了（原文被压缩/归档/清掉），这条记忆已经没法核对，
+   * 而且**它不进召回**。标出来，用户才知道为什么它好像"不被用"。
+   */
+  const provenance =
+    entry.orphaned === true
+      ? h('div', { key: 'prov', style: S.memOrphan }, '出处找不到了——原文被压缩或归档，这条不会被翻出来用')
+      : entry.quote === ''
+        ? h('div', { key: 'prov', style: S.memNoQuote }, '早先记的，没有出处')
+        : null
 
   return h(
     'li',
@@ -902,6 +948,7 @@ function MemoryRow(props: { entry: MemoryRowView }): unknown {
       ...meta,
     ),
     h('div', { key: 'text', style: S.memText }, entry.text),
+    provenance,
   )
 }
 
@@ -1489,6 +1536,8 @@ function MindPage(props: { sessionId?: string; ctx?: ClientCtx }): unknown {
     // 总数就算一下（不再为画饼准备颜色）。`memoryKinds` 仍然是中枢给的权威分类，
     // 面板只是这一版不再用它画图——哪天要在「数据」页画种类分布，直接拿它画就行。
     const kindTotal = view.memoryKinds.reduce((sum, item) => sum + item.count, 0)
+    // 这一段的简介（2026-12-10，后加）：旧宿主不送这个字段 → 当作"还没有"。
+    const brief = view.brief ?? null
 
     tabMemory.push(
       h(
@@ -1500,6 +1549,29 @@ function MindPage(props: { sessionId?: string; ctx?: ClientCtx }): unknown {
           { key: 'sub', style: S.sub },
           '一条记忆只属于写下它的那一段对话。这些不会自动带上，它想用会自己去翻。',
         ),
+        /**
+         * 这一段的简介（2026-12-10）。
+         *
+         * 放在最上面，因为它回答的是读者打开这一页的第一个问题：**这段在干什么**。
+         * 没有简介时整块不出现——不填"暂无简介"。
+         *
+         * `basedOn` / `derivedAt` 照实显示：让人知道这句话是"根据几条、什么时候"算的，
+         * 记忆变了才该重算，他也能看出该不该刷新。灰字 + 「自动生成」四个字，
+         * 是为了不让它被当成它说过的话。
+         */
+        brief === null
+          ? null
+          : h(
+              'div',
+              { key: 'brief', style: S.memBrief },
+              h('span', { key: 'tag', style: S.memBriefTag }, '这段在做什么'),
+              h('span', { key: 'text', style: S.memBriefText }, brief.text),
+              h(
+                'span',
+                { key: 'meta', style: S.memBriefMeta },
+                `自动生成 · 根据 ${brief.basedOn} 条 · ${dayOf(brief.derivedAt)}`,
+              ),
+            ),
         // 记忆种类**不画成饼**（2026-11-28）。
         //
         // 原来这里是个环图：每类记忆占多少度。但它回答的问题是"各类各占多少"，
@@ -1871,6 +1943,44 @@ const S: Record<string, Record<string, unknown>> = {
   // 正文**不截断**：这是"它记着的事"，少一个字都可能变意思（用户点名过"怎么还截断了"）。
   // 面板本来就能滚，宁可让一条长一点，也不要让读者猜后半句。
   memText: { wordBreak: 'break-word', lineHeight: 1.6 },
+  /**
+   * 没有出处的一行（2026-12-10）。
+   *
+   * 用**灰色小字**而不是警告色：老条目没有出处是历史事实，不是错误。
+   * 它照常召回、照常有用，只是"这条没法核对"。
+   */
+  memNoQuote: { fontSize: '11px', lineHeight: 1.5, marginTop: '3px', opacity: 0.4 },
+  /**
+   * 出处失效的一行。
+   *
+   * 这个要用**提醒色**：它已经不能用了（不进召回），而用户不知道原因时
+   * 只会觉得"这条记忆没生效"。
+   */
+  memOrphan: {
+    fontSize: '11px',
+    lineHeight: 1.5,
+    marginTop: '3px',
+    color: 'var(--dsw-alias-label-warning, #b26a00)',
+  },
+  /**
+   * 这一段的简介（2026-12-10）。
+   *
+   * 视觉上必须和"记忆条目"区分开：它是**派生**的一句概括，
+   * 不是它记得的一条。所以用浅底 + 左边一道细线，不像条目那样带徽标。
+   */
+  memBrief: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: '3px',
+    margin: '10px 0 14px',
+    padding: '9px 12px',
+    borderRadius: '7px',
+    background: 'var(--dsw-alias-bg-l2, rgba(0, 0, 0, 0.03))',
+    borderLeft: '2px solid var(--dsw-alias-border-l3, rgba(0, 0, 0, 0.16))',
+  },
+  memBriefTag: { fontSize: '11px', fontWeight: 600, opacity: 0.55, letterSpacing: '0.02em' },
+  memBriefText: { fontSize: '13px', lineHeight: 1.65 },
+  memBriefMeta: { fontSize: '10.5px', opacity: 0.4 },
   /**
    * 两行截断（`-webkit-box` 那套）。
    *

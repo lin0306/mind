@@ -90,11 +90,17 @@ export const CONFIG_FIELDS: readonly ConfigField[] = [
   // 用户要的正是这两条：能不能记、能不能跨会话看。
   { key: 'memoryEnabled', kind: 'boolean', fallback: false, label: '开启记忆', description: '关掉就完全不记：不写入、不检索、注入里也不报数。默认关——记忆会长期保存它对你的判断，该由你决定开不开。' },
   { key: 'memoryCrossSession', kind: 'boolean', fallback: true, label: '允许跨会话读取', description: '打开后它能在别的会话的记忆里找东西（`recall_memory` 的 workspace / all 范围）。关掉就只看得到当前这一段。' },
-  // 这两项是**占位**：未分组会话（不属于任何工作区的会话）的记忆还没做，
-  // 所以先把位置与说法留出来，但灰着、锁死在关——不许开启，也不接任何代码逻辑。
-  // 用户 2026-11-26：「未分组的几个配置先设置关闭，并且加说明暂时不支持未分组记忆」。
-  { key: 'memoryUngrouped', kind: 'boolean', fallback: false, disabled: true, label: '未分组会话生成记忆', description: '不属于任何工作区的会话要不要留记忆。**暂时不支持**：这类记忆还没做，开关先关着、且不能打开。' },
-  { key: 'memoryUngroupedCrossSession', kind: 'boolean', fallback: false, disabled: true, label: '未分组记忆允许跨会话读取', description: '未分组会话的记忆能不能被别的会话查到。**暂时不支持**（依赖上一条，那条还没做），开关先关着、且不能打开。' },
+  // 2026-12-10：`memoryUngrouped` / `memoryUngroupedCrossSession` 两个占位开关删了。
+  //
+  // 它们问的问题不成立。原来摆在那里是因为"未分组会话（不属于任何工作区的会话）的记忆还没做"，
+  // 但那条路现在已经通了，而且不靠开关：
+  //
+  //   · 「要不要记」本来就只有 `memoryEnabled` 一个答案。按"有没有工作区"再分一次，
+  //     等于说"没打开项目的会话记忆能力不一样"——用户会觉得插件坏了，不会想到是配置。
+  //   · 未分组会话的记忆 `ws` 为空（工作区未知），那是一个**合法值**，不是另一种记忆。
+  //   · 跨会话读取只有 `memoryCrossSession` 一条：工作区未知的条目照样被它管。
+  //
+  // 删掉两个灰开关，比留着两个"暂时不支持"的说明更诚实。
   { key: 'memoryLongMax', kind: 'number', fallback: 400, min: 10, label: '跨会话库上限', description: '跨会话库（全局记忆）的条数上限。', exposed: false },
   { key: 'recallLimit', kind: 'number', fallback: 5, min: 1, label: '单次取回上限', description: '它去翻一次记忆，最多拿回几条。' },
   // 2026-11-24 新增：这两条原来硬编码在代码里（`EVIDENCE_FLOOR=3` / `ACTIONS_MAX=200`），
@@ -155,7 +161,7 @@ export const CONFIG_GROUPS: readonly ConfigGroup[] = [
     id: 'memory',
     title: '记忆',
     note: '它记得的事只归写下它的那一段对话。**「开启记忆」默认是关的**——不打开它就什么都不记，也不会去查。',
-    keys: ['memoryEnabled', 'memoryCrossSession', 'memorySummarySteps', 'recallLimit', 'memoryUngrouped', 'memoryUngroupedCrossSession'],
+    keys: ['memoryEnabled', 'memoryCrossSession', 'memorySummarySteps', 'recallLimit'],
   },
   // 2026-12-04：`heavyTokens` / `longUserChars` 原本在已经删掉的「信号判定」组里，
   // 于是一直没在页面上出现过——而它们仍在用（决定"这一轮算不算重"）。

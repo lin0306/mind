@@ -663,7 +663,7 @@ test('resolveSettingsNamespace：id 三种写法 + 键名指纹 + 都认不出',
 
 /* ───────────────────────── 字段目录 ───────────────────────── */
 
-test('configCatalog：只列 exposed 的字段（21 个），每个都有中文 label 与说明', () => {
+test('configCatalog：只列 exposed 的字段（19 个），每个都有中文 label 与说明', () => {
   const catalog = configCatalog()
   const exposed = CONFIG_FIELDS.filter((field) => field.exposed !== false)
   assert.equal(catalog.fields.length, exposed.length)
@@ -673,7 +673,9 @@ test('configCatalog：只列 exposed 的字段（21 个），每个都有中文 
   // 21 → 19（2026-11-29）：`proactive` 与 `actionLogMax` 删了——主动开口与动作日志都不做了。
   // 19 → 18（2026-12-01）：`allowExpose`（允许流露情绪）删了——整块情绪味道都不进提示词了，
   // 那个开关没有消费者。
-  assert.equal(catalog.fields.length, 21, '设置页放用户真会调的 21 项（debugLog + 两个信号门槛 2026-12-04 补上）')
+  // 21 → 19（2026-12-10）：`memoryUngrouped` / `memoryUngroupedCrossSession` 两个占位删了——
+  // 「未分组」不是另一种记忆，它就是"工作区未知"，本来就不需要独立开关。
+  assert.equal(catalog.fields.length, 19, '设置页放用户真会调的 19 项')
   // 13 → 12 → 6（2026-11-29）：决策三件套与主动开口三件套随功能一起删，
   // 剩下这 6 项是"内核参数，不是给用户拧的旋钮"（上限 / 门槛 / 路径）。
   assert.ok(CONFIG_FIELDS.length - exposed.length >= 2, '路径类那几项仍在 Config 里，只是不摆到页面上')

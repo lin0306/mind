@@ -148,6 +148,22 @@ test('面板数据链路：wire 里 viewSchema 与 view 成对，且 view 给的
   // 自己签发的视图必须能过自己的 schema：过不了的话，客户端收到的是"解析失败"而不是数据
   assert.deepEqual(definition.wire.viewSchema.parse(view), view)
 
+  /**
+   * 这一段简介必须能过 schema（2026-12-10）。
+   *
+   * 这条是防"schema 把字段悄悄吞掉"的：`brief` 是**对象或 null**，不是数组，
+   * 如果 viewSchema 里写成 `arrayNode`，它会静默丢掉整个字段——
+   * 面板永远显示不出简介，而且没有任何报错。上面那条 deepEqual 会抓到，
+   * 但这条把原因说清楚（不然下次看到失败还得重新推一遍）。
+   */
+  const parsed = definition.wire.viewSchema.parse(view)
+  assert.ok('brief' in parsed, 'brief 不许被 schema 吞掉')
+  assert.equal(
+    JSON.stringify(parsed.brief),
+    JSON.stringify(view.brief),
+    'brief 过一遍 schema 之后必须一模一样（它不是数组，别写成 arrayNode）',
+  )
+
   // 视图缓存：同一个状态引用必须复用同一个视图引用（否则每步都通知客户端重画）
   assert.equal(definition.wire.view(state), view)
 })

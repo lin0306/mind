@@ -29,6 +29,7 @@ import {
   normalizePersist,
   rollbackKernel,
   toPersist,
+  userCorpus,
   type MemoryEntry,
   type MemoryState,
   type MindPersist,
@@ -603,6 +604,23 @@ export async function apply(ctx: MindContext, config?: MindConfig): Promise<void
   let syncToolsRef: (() => void) | undefined
 
   /**
+   * 「最近活跃的那个会话」（2026-12-10）。
+   *
+   * 为什么需要它：投影的 `apply` 是**纯折叠**，拿不到会话对象（这是刻意的，
+   * 状态必须只由日志派生）。而出处校验要读会话日志——那是宿主侧的东西。
+   *
+   * 做法与 `cachedModelSelection` 一致：在 `agent/pre-step` 上顺手记一笔。
+   * 它不是"第二份状态"——它只是"最后碰过哪个会话"的指针，丢了就退回"校验不了就放行"。
+   */
+  let activeSession: { deriveMessages?: () => unknown } | undefined
+  const currentSessionOf = (): { deriveMessages: () => unknown } | undefined => {
+    const session = activeSession
+    return session !== undefined && typeof session.deriveMessages === 'function'
+      ? (session as { deriveMessages: () => unknown })
+      : undefined
+  }
+
+  /**
    * 读一个布尔配置项的**当前值**。
    *
    * 顺序：设置服务里的实时值 → 启动快照。设置服务读不到（旧宿主 / 没接上）时
@@ -706,6 +724,39 @@ export async function apply(ctx: MindContext, config?: MindConfig): Promise<void
     adoptPersist,
     // 内核不写日志，只把"发生了什么"递出来；落点就是 mind.log
     note: (message) => logger.info(message),
+    /**
+     * 出处校验（2026-12-10）：这句话真的在这一段对话里出现过吗？
+     *
+     * ## 为什么在适配层做
+     *
+     * 「什么是原话」是宿主那边的事实，core 拿不到消息历史——
+     * 而它必须仍然与 agent 无关。
+     *
+     * ## 为什么每次都现取，不缓存
+     *
+     * `session.deriveMessages()` 是增量派生的（宿主内部按 generation 推进），
+     * 调用本身就是 O(新增)。缓存反而要维护"缓存到哪了"，那又是一份会漂的真相。
+     *
+     * ## 拿不到会话时**放行**
+     *
+     * 拿不到就没法校验。这时放行而不是拒收：拒收会让"换了个宿主就什么都记不下"，
+     * 而放行至少保留原有行为。代价是那条路没有闸门——所以它记一条日志，
+     * 不能悄悄变成默认。
+     */
+    quoteOk: (quote) => {
+      const session = currentSessionOf()
+      if (session === undefined) {
+        logger.warn('[记忆] 拿不到会话，这一条没法校验出处（放行）')
+        return true
+      }
+      try {
+        const messages = session.deriveMessages() as readonly { role?: unknown; content?: unknown }[]
+        return userCorpus(messages).includes(quote)
+      } catch (error) {
+        logger.warn(`[记忆] 校验出处时出错（放行）：${error instanceof Error ? error.message : String(error)}`)
+        return true
+      }
+    },
     // 活状态也照名单过滤（每个事件之后）：宿主侧划掉的条目要在**本会话里也立刻消失**。
     // 并成一份名单再交给内核的 `withoutForgotten`——名单只有这一处真相。
     // 「开启记忆」：关着时每个事件之后把记忆清空（投影那边一处管住所有写入路）
@@ -859,6 +910,17 @@ export async function apply(ctx: MindContext, config?: MindConfig): Promise<void
         syncToolsRef?.()
       } catch (error) {
         logger.warn(`[tool] 同步工具清单失败：${error instanceof Error ? error.message : String(error)}`)
+      }
+      // 记下"最近碰过的会话"：出处校验要读会话日志，而投影拿不到会话对象。
+      // 这一步本来就是每步都跑的观察点，顺手记一笔不额外花钱。
+      try {
+        const agent = (payload as { agent?: { session?: unknown } } | undefined)?.agent
+        const session = agent?.session as { deriveMessages?: unknown } | undefined
+        if (session !== undefined && typeof session.deriveMessages === 'function') {
+          activeSession = session as { deriveMessages: () => unknown }
+        }
+      } catch {
+        /* 记不下来就退回"校验不了放行"，不影响别的 */
       }
       return next?.()
     }) as (...args: unknown[]) => unknown)

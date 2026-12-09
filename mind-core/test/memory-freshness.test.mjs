@@ -164,3 +164,39 @@ test('实况段：一个数字都不出现（回声也不许带数字）', () =>
   const text = renderRealtimeSection(state, NOW, undefined, '开口直接进事。')
   assert.ok(!/\d/.test(text), `实况段里不许有数字，实际：${text}`)
 })
+
+/* ───────────────── 「自称」为空时不许编 ───────────────── */
+
+const { renderPersonaSection } = core
+
+/** 造一份只差 `name` 的人格状态。 */
+function stateWithName(name, doc) {
+  const base = core.emptyState(NOW, DEFAULT_TUNABLES)
+  return {
+    ...base,
+    persona: {
+      ...base.persona,
+      kernel: { ...base.persona.kernel, name },
+      document: doc,
+    },
+  }
+}
+
+test('自称：没写名字时**整行不出现**，不许填占位', () => {
+  // 参考 dsh-agent-soul 的做法：`ownerName` 空着就整句省略，不猜、不编。
+  // 原来这条只靠实现自觉（`if (persona.kernel.name)`），没有断言守着，
+  // 下次重构很容易变成"填个默认名"——而一个默认名会让人以为它认错人。
+  const doc = docWith('## 我怎么说话\n- 开口直接进事。')
+  for (const empty of ['', '   ', '\n']) {
+    const text = renderPersonaSection(stateWithName(empty, doc).persona, { entries: [], pendingSignals: 0, forgotten: [], updatedAt: 0 }, DEFAULT_TUNABLES)
+    assert.ok(!text.includes('自称'), `名字是 ${JSON.stringify(empty)} 时不许出现「自称」，实际：${text.slice(0, 80)}`)
+  }
+})
+
+test('自称：写了名字就进人设段，而且单独一行在前', () => {
+  const doc = docWith('## 我怎么说话\n- 开口直接进事。')
+  const text = renderPersonaSection(stateWithName('小希', doc).persona, { entries: [], pendingSignals: 0, forgotten: [], updatedAt: 0 }, DEFAULT_TUNABLES)
+  assert.ok(text.includes('自称：小希'), `写了名字必须进人设段，实际：${text.slice(0, 80)}`)
+  // 名字丢了，它就不叫那个名字了——这条 2026-12-01 漏过一次
+  assert.ok(text.startsWith('自称：小希'), '自称永远在最前')
+})

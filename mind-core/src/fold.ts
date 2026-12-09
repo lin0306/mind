@@ -67,6 +67,17 @@ export interface FoldOptions {
    */
   note?: (message: string) => void
   /**
+   * 出处校验：这句话真的在这一段对话里出现过吗？（2026-12-10）
+   *
+   * 由适配层注入——core 不认识宿主，拿不到消息历史。
+   * 没接时**放行**（老调用方与测试仍可用），但那条路没有闸门，是降级不是默认。
+   *
+   * 为什么要做成依赖而不是让 core 自己判断：
+   * 「什么是原话」是宿主那边的事实（会话日志里 `role: 'user'` 的正文），
+   * 而 core 只认最小事件结构。把判定放在适配层，core 才仍然与 agent 无关。
+   */
+  quoteOk?: (quote: string) => boolean
+  /**
    * 「我是哪个会话」。内核不持有会话本身（状态必须是日志的纯函数，会话 id 也不是事件里能折叠出来的东西），
    * 所以由适配层在注册投影时闭包带进来。只用在一处：没选工作区的会话写下的记忆要标上出处，
    * 否则所有未分组会话的条目会混成一组，面板也无从显示"这是哪个会话说的"。
@@ -257,15 +268,26 @@ const MEMORY_KINDS = ['fact', 'agreement', 'preference', 'lesson'] as const
  * 为什么跟 `parseNote` 分开解析同一段 JSON：思想层（`thought.ts`）不该知道记忆的存在，
  * 反过来也一样。两边各挑各的键，谁都不用往对方那里塞类型。
  */
-export function parseRemember(raw: unknown): { kind: MemoryEntry['kind']; text: string } | null {
+export function parseRemember(
+  raw: unknown,
+): { kind: MemoryEntry['kind']; text: string; quote: string } | null {
   const args = toRecord(raw)
   if (args === null) return null
   const text = typeof args['remember'] === 'string' ? args['remember'].replace(/\s+/g, ' ').trim() : ''
   if (!text) return null
   const kind = typeof args['rememberKind'] === 'string' ? args['rememberKind'] : ''
+  /**
+   * 出处（2026-12-10）：**原样保留，不做空白归一**。
+   *
+   * 别的字段都做了 `\s+` → 单空格，因为那是给它自己看的。
+   * 但 `quote` 要拿去和会话原文做子串比对——一归一就永远对不上了。
+   * 这里只裁首尾空白。
+   */
+  const quote = typeof args['rememberQuote'] === 'string' ? args['rememberQuote'].trim() : ''
   return {
     kind: (MEMORY_KINDS as readonly string[]).includes(kind) ? (kind as MemoryEntry['kind']) : 'fact',
     text,
+    quote,
   }
 }
 
@@ -813,6 +835,22 @@ function withMemory(state: MindState, event: SessionEventLike, opts: FoldOptions
           state.progress.summaryDue || state.progress.summaryReason !== null
             ? { ...state.progress, summaryDue: false, summaryReason: null }
             : state.progress
+        /**
+         * 出处校验（2026-12-10）。**拒收比记错好。**
+         *
+         * 校验用 `opts.quoteOk`（适配层注入）——core 不认识宿主，拿不到消息历史。
+         * 适配层没接这个依赖时**放行**（保持老调用方与测试可用）；那条路没有闸门，
+         * 是刻意保留的降级，不是默认行为。
+         *
+         * 注意它排在 `settled` 之后：它确实动笔了，提醒就该收掉，
+         * 哪怕这一条因为出处对不上被拒收——不然它会为了消掉提醒反复重试。
+         */
+        if (opts.quoteOk !== undefined && !opts.quoteOk(remember.quote)) {
+          opts.note?.(
+            `[记忆] 它想记的一条没入库：出处对不上（「${remember.quote.slice(0, 30)}」这一段找不到）`,
+          )
+          return { ...state, progress: settled, updatedAt: event.time }
+        }
         if (sensitive !== null) {
           opts.note?.(`[记忆] 它想记的一条没入库：像${sensitive}`)
           return { ...state, progress: settled, updatedAt: event.time }
@@ -823,6 +861,10 @@ function withMemory(state: MindState, event: SessionEventLike, opts: FoldOptions
           {
             kind: remember.kind,
             text: remember.text,
+            // 出处逐字存：它是这条记忆的凭证，也是将来能重算的素材。
+            // 老调用方没传 quote 时是空串（标 legacy），不是 undefined——
+            // 统一成空串，面板与校验都只用判 `''` 一种情况。
+            quote: remember.quote,
             importance: IMPORTANCE_BY_KIND[remember.kind],
             because: '它自己记下的',
             at: event.time,

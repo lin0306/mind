@@ -65,6 +65,8 @@ export function makeEntry(input: {
   origin?: MemoryEntry['origin']
   /** 写在第几个事件上（可以回到日志）。 */
   seq?: number
+  /** 出处：整理成这条记忆的那句原话，逐字（2026-12-10）。缺省 = 没有出处。 */
+  quote?: string
 }): MemoryEntry {
   const text = clipText(input.text.replace(/\s+/g, ' ').trim(), input.maxChars)
   // 会话 id：**只要给了就留**（2026-11-25 起）。2026-11-26 起它是家的同义词，
@@ -89,6 +91,15 @@ export function makeEntry(input: {
     // 缺省 = "听来的"（自动摘句），所以只在 `self` 时写字段：老条目读出来没有它，
     // 按缺省算就是对的，不需要为历史数据补一遍。
     ...(input.origin === undefined ? {} : { origin: input.origin }),
+    /**
+     * 出处（2026-12-10）。**只有真给了才写字段**。
+     *
+     * 空着就不写，而不是写 `quote: ''`：
+     * - 老档案读出来本来就没有这个键，形状保持一致
+     * - 面板判"有没有出处"用 `isLegacyEntry()`（看 `quote` 是否为空），两种都认
+     * - 少一个字段，归档文件也小一点
+     */
+    ...(typeof input.quote === 'string' && input.quote !== '' ? { quote: input.quote } : {}),
   }
 }
 
@@ -383,6 +394,13 @@ export interface MemoryInput {
   origin?: MemoryEntry['origin']
   /** 写在第几个事件上（可以回到日志）。 */
   seq?: number
+  /**
+   * 出处：整理成这条记忆的那句原话，逐字（2026-12-10）。
+   *
+   * 缺省空串 = 老条目 / 规则兜底拼的 `digest`。那两类**没有出处**，
+   * 面板上如实标出来，不假装有。
+   */
+  quote?: string
 }
 
 /**
@@ -565,12 +583,15 @@ export function recall(
   // 两边都是"不知道是哪一段"，那就该互相对上，而不是谁都筛不出来。
   // 生产里会话 id 一定有（投影从会话头读），这条降级只影响没有会话的裸状态。
   const me = sessionId ?? ''
+  // 孤儿条目（出处失效）**不进召回**（2026-12-10）：它连"从哪来的"都不知道了，
+  // 继续当事实说出去比忘掉更糟。它们只在面板上列出来，由用户决定删还是留。
+  const alive = (entry: MemoryEntry): boolean => entry.orphaned !== true
   const pool: MemoryEntry[] =
     scope === 'all'
-      ? [...others]
+      ? others.filter(alive)
       : scope === 'workspace'
-        ? memory.entries
-        : memory.entries.filter((entry) => entry.sessionId === me)
+        ? memory.entries.filter(alive)
+        : memory.entries.filter((entry) => entry.sessionId === me && alive(entry))
   if (pool.length === 0) return []
 
   const hits: RecallHit[] = []
@@ -767,9 +788,17 @@ export function describeEntry(entry: MemoryEntry, index: number, now: number): s
   const last = entry.lastAt > entry.createdAt ? `，最近 ${agoText(now - entry.lastAt)}` : ''
   const why = entry.because !== '' ? `｜因为：${entry.because}` : ''
   const age = agoText(now - entry.createdAt)
+  // 出处（2026-12-10）：有就附上，让人能自己判断这条对不对。
+  // 老的没有出处，如实说"没标出处"，不假装有。
+  const quote =
+    entry.quote !== undefined && entry.quote.trim() !== ''
+      ? `｜出处：「${entry.quote}」`
+      : entry.origin === 'self'
+        ? '｜没标出处'
+        : ''
   // 正文用 `speakEntry`：用户在这里看到的和模型 recall 时看到的必须是同一句话
   // （2026-12-04）。各写一份必然分叉，而分叉的样子是"它说的和我看到的不一样"。
-  return `${index}. [${KIND_LABEL[entry.kind]}] ${speakEntry(entry, now)}（重要度 ${entry.importance.toFixed(2)}｜${used}${last}｜记于 ${age}）${why}`
+  return `${index}. [${KIND_LABEL[entry.kind]}] ${speakEntry(entry, now)}（重要度 ${entry.importance.toFixed(2)}｜${used}${last}｜记于 ${age}）${why}${quote}`
 }
 
 /**

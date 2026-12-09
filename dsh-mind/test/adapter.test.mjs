@@ -157,7 +157,8 @@ test('接线：投影、人设段、实况段、工具、命令都挂上了', as
   //   换成 `persona.document`（`PersonaDoc`）。
   // stateVersion 必须跟着走：不升的话旧状态会被当成"形状没变"继续 hydrate，
   // 于是 every event 都在一个缺字段的对象上折叠——那种错是静默的。
-  assert.equal(host.registry.get('mind').stateVersion, 5, 'v5 删掉了 express，并换了 persona 的形状')
+  // v6 加了记忆出处（`MemoryEntry.quote`）与这一段简介（`MemoryView.brief`）。
+  assert.equal(host.registry.get('mind').stateVersion, 6, 'v6 加了 quote / orphaned / brief')
   assert.equal(host.contexts.length, 1, '实况段注册一次')
   birth(host)
   assert.equal(host.sections.length, 1, '人设段按 agent 注册')
