@@ -3353,12 +3353,42 @@ function SettingsSection(): unknown {
    *
    * 关键是"不渲染"而不是"渲染成灰的"：灰着的几十行还在占版面，
    * 而"关掉总控制"的意思本来就是这个插件此刻不做事。
-   * 只留一句说明 + 那个开关本身，用户随时能再打开。
+   *
+   * ## 一个死锁（2026-12-11 用户实机撞上）
+   *
+   * 原来这里写的是 `...(masterOn ? groups : [])`——把**所有组**都藏了。
+   * 而「总控制」那个开关本身就在 `master` 组里，于是：
+   *
+   * > 我把总开关关了，怎么就打不开了
+   *
+   * 关了之后开关也没了，页面上再没有任何东西能把它打开。**只能改配置文件才能救回来**，
+   * 而这正是用户最不该被迫做的事。
+   *
+   * 修法：**装「总控制」的那一组永远渲染**，其余组关掉时收起。
+   * 判据看 `keys` 里有没有 `enabled`，而不是写死组名——
+   * 哪天 `enabled` 换到别的组，这里不用跟着改。
    */
   const masterOn =
     snapshot === null
       ? true
       : shownValue(snapshot, { key: 'enabled', kind: 'boolean', fallback: true } as SettingsField) === true
+
+  /**
+   * 总控制关着时还要渲染的组：只有装开关那一个。
+   *
+   * `groups` 是渲染后的节点，和 `snapshot.groups` 一一对应（同一个 map 出来的），
+   * 所以这里按同一个下标筛。**不按 key 反查**——节点上没有 `keys` 可读。
+   */
+  const masterIndexes = new Set(
+    (snapshot?.groups ?? [])
+      .map((group, index) => (group.keys.includes('enabled') ? index : -1))
+      .filter((index) => index >= 0),
+  )
+
+  /** 永远渲染的那几组（正常就一个：装总控制开关的那组）。 */
+  const alwaysShown = groups.filter((_, index) => masterIndexes.has(index))
+  /** 其余组：开着才渲染。 */
+  const behindMaster = groups.filter((_, index) => !masterIndexes.has(index))
 
   const collapsed = masterOn
     ? null
@@ -3475,5 +3505,18 @@ function SettingsSection(): unknown {
         ),
   )
 
-  return h('div', { style: S.setPage }, header, banners, saveBar, h(PersonaBlock, { snapshot }), ...(masterOn ? groups : []), collapsed, footer)
+  return h(
+    'div',
+    { style: S.setPage },
+    header,
+    banners,
+    saveBar,
+    h(PersonaBlock, { snapshot }),
+    // 「总控制」那一组**永远在**（不然关了就没法再打开）；
+    // 其余组只在开着的时候渲染。
+    ...alwaysShown,
+    ...(masterOn ? behindMaster : []),
+    collapsed,
+    footer,
+  )
 }
