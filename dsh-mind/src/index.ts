@@ -2276,11 +2276,11 @@ export async function apply(ctx: MindContext, config?: MindConfig): Promise<void
               if (!ok) return `清记忆失败（写入出错），原文件保留未动：${root}`
               return [
                 `记忆已清空：原有 ${ids.length} 条。`,
-                `**人设、性情基线、相处统计原样保留**（要连它们一起归零，用 \`/mind reset-archive\`）。`,
+                `人设、性情基线、相处统计原样保留（要连它们一起归零，用 /mind reset-archive）。`,
                 `会话记忆文件清了 ${diaries} 份；那批 id 进了遗忘名单（共 ${persist.memory.forgotten.length} 条），不会被重新接管回来。`,
                 '',
-                '刚被划掉的条目在**正在跑的会话**里可能还看得见（它的状态由日志派生，命令改不了它），',
-                '但盘上已经是空的、名单也挡着：重启一次 DSH 就彻底干净了（不需要等重启才能不再写回去）。',
+                '刚被划掉的条目在正在跑的会话里可能还看得见（它的状态由日志派生，命令改不了它），',
+                '但盘上已经是空的、名单也挡着：重启一次 DSH 就彻底干净了。',
               ].join('\n')
             },
             /**

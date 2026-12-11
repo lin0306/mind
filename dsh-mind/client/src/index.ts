@@ -1034,7 +1034,7 @@ function Fold(props: {
  * 评价性的句子一律不写。
  */
 const TIP_NOW = [
-  '环里每一块是一个情绪，**占多大角度＝它有多强**，所有块合起来正好一圈。',
+  '环里每一块是一个情绪，占多大角度就是它有多强，所有块合起来正好一圈。',
   '颜色固定：同一个词永远是同一种颜色。',
   '鼠标放到色块或文字上：它是什么意思、最近因为什么涨起来、这段被点起过几次。',
   '下面四条是心境：效价（难受↔舒服）、唤醒（松↔紧）、支配感、张力。',
@@ -1358,7 +1358,7 @@ function MindPage(props: { sessionId?: string; ctx?: ClientCtx }): unknown {
               h(Tip, {
                 key: 'tip',
                 lines: [
-                  '这五条**不是它自己说的**，是从它实际做的事里数出来的。',
+                  '这五条不是它自己说的，是从它实际做的事里数出来的。',
                   '比如"较真"看的是：说完成之前到底跑没跑测试。',
                   '证据不到 3 条就标"证据不足"——一两次行为定不了性，也不会进注入。',
                 ],
@@ -1397,7 +1397,7 @@ function MindPage(props: { sessionId?: string; ctx?: ClientCtx }): unknown {
                 value: voice.brevity,
                 note: voiceWord(voice.brevity, '偏长', '偏短'),
                 tip: [
-                  `简洁：说话**说多少**。现在是 ${voice.brevity.toFixed(2)}（${voiceWord(voice.brevity, '偏长', '偏短')}）。`,
+                  `简洁：说话说多少。现在是 ${voice.brevity.toFixed(2)}（${voiceWord(voice.brevity, '偏长', '偏短')}）。`,
                   '低（0.3）：背景、权衡、例子都讲一遍；高（0.7）：能一句就一句。',
                   '谁在推它：它自己上一轮说了多少字——超过 1200 字往下压，不到 200 字往上抬。',
                 ],
@@ -1407,7 +1407,7 @@ function MindPage(props: { sessionId?: string; ctx?: ClientCtx }): unknown {
                 value: voice.warmth,
                 note: voiceWord(voice.warmth, '偏冷', '偏暖'),
                 tip: [
-                  `温度：说话**什么口气**。现在是 ${voice.warmth.toFixed(2)}（${voiceWord(voice.warmth, '偏冷', '偏暖')}）。`,
+                  `温度：说话什么口气。现在是 ${voice.warmth.toFixed(2)}（${voiceWord(voice.warmth, '偏冷', '偏暖')}）。`,
                   '低（0.3）：只给事实、不寒暄；高（0.7）：先接住你的情绪再说事。',
                   '谁在推它：你道谢/夸它会暖一点；你驳回或打断它会冷一点。',
                 ],
@@ -1417,7 +1417,7 @@ function MindPage(props: { sessionId?: string; ctx?: ClientCtx }): unknown {
                 value: voice.directness,
                 note: voiceWord(voice.directness, '偏铺垫', '偏直接'),
                 tip: [
-                  `直给：说话**什么顺序**。现在是 ${voice.directness.toFixed(2)}（${voiceWord(voice.directness, '偏铺垫', '偏直接')}）。`,
+                  `直给：说话什么顺序。现在是 ${voice.directness.toFixed(2)}（${voiceWord(voice.directness, '偏铺垫', '偏直接')}）。`,
                   '低（0.3）：先铺垫、再给结论；高（0.7）：结论第一、理由随后。',
                   '谁在推它：被驳回 → 少绕弯直接改；同一件事被重复说 → 上一遍没讲清，得铺垫。',
                 ],
@@ -1428,7 +1428,7 @@ function MindPage(props: { sessionId?: string; ctx?: ClientCtx }): unknown {
                 value: voice.initiative ?? 0.5,
                 note: voiceWord(voice.initiative ?? 0.5, '只答所问', '会多给一层'),
                 tip: [
-                  `主动：说话**给多大范围**。现在是 ${(voice.initiative ?? 0.5).toFixed(2)}（${voiceWord(voice.initiative ?? 0.5, '只答所问', '会多给一层')}）。`,
+                  `主动：说话给多大范围。现在是 ${(voice.initiative ?? 0.5).toFixed(2)}（${voiceWord(voice.initiative ?? 0.5, '只答所问', '会多给一层')}）。`,
                   '低（0.3）：问什么答什么，不多嘴；高（0.7）：会多提一层——提醒、追问、给建议。',
                   '谁在推它：你追问 → 多给一层；你打断 → 说明多嘴了，收着点。',
                 ],
@@ -1441,7 +1441,7 @@ function MindPage(props: { sessionId?: string; ctx?: ClientCtx }): unknown {
                 tip: [
                   `较真：交付就算，还是没验证不算完。现在是 ${(voice.rigor ?? 0.5).toFixed(2)}。`,
                   '低（0.3）：改完就说好了；高（0.7）：非跑一遍不算完。',
-                  '**谁在推它：它自己的行为**——每次跑测试/校验往上抬一点；每次空口说"完成了"往下压一点。',
+                  '谁在推它：它自己的行为——每次跑测试/校验往上抬一点；每次空口说"完成了"往下压一点。',
                   '所以这根轴跟"它说自己多认真"无关，只看它实际验没验。',
                 ],
               },
@@ -1999,7 +1999,7 @@ const S: Record<string, Record<string, unknown>> = {
   // 按钮条靠右：主动作（保存）在最右，破坏性的在它左边。设置面板的通用习惯。
   setBarRight: { display: 'flex', alignItems: 'center', justifyContent: 'flex-end', gap: '10px', flexWrap: 'wrap', marginTop: '14px' },
   /**
-   * 危险操作的**原地确认**（2026-12-10 重做）。
+   * 危险操作的**原地确认**（2026-12-10 重做，2026-12-11 修配色）。
    *
    * ## 原来的做法错在哪
    *
@@ -2012,30 +2012,59 @@ const S: Record<string, Record<string, unknown>> = {
    * > 再点击提示在最底部，这谁知道是怎么样的
    *
    * 问题很清楚：**按钮在中段、提示在页脚，中间隔着好几屏**。
-   * 人点了按钮，眼睛盯着按钮那一块，而反馈出现在他根本看不到的地方。
    *
    * ## 现在的做法
    *
    * 点下去 → **原地**换成一整条确认区（说明 + 两个按钮），位置不变。
    * 这是标准的 inline confirm：反馈永远出现在动作发生的地方。
    *
-   * 不用 `window.confirm`：客户端 `require` 只有 `react`，
-   * 而且桌面壳里它是否可用不该赌——原地展开是纯 DOM，哪儿都能用。
+   * ## 配色（2026-12-11 用户第二次否掉）
+   *
+   * 第一版用了 `--dsw-alias-state-error-secondary` 当底色，结果**整块饱和红**——
+   * 用户原话：「这个二次确认怎么这样」。
+   *
+   * `-secondary` 这个名字听起来像"淡红",实测是**很重的红**。
+   * 所以底色**不碰主题的危险色**，改用中性透明：
+   * 危险只靠**一道细边 + 确认按钮的文字色**表达。
+   *
+   * 这也是 GitHub / VSCode 那类 inline confirm 的做法：
+   * 底色永远是页面底色，红只出现在该红的地方（按钮与边）。
+   * 一整块红会让人以为"已经出事了"，而此刻只是"要不要做"。
    */
   setConfirmBox: {
     display: 'flex',
     flexDirection: 'column',
     gap: '8px',
-    width: '100%',
+    /**
+     * 宽度由**内容**决定，不横跨整页（2026-12-11 用户第三次指出）。
+     *
+     * 第一版写了 `width: '100%'`，于是这一条确认区横跨整个设置页——
+     * 为两个按钮和一个短句铺了一整屏的框，看着很怪。
+     *
+     * 现在：不设 width，靠 `maxWidth` 兜住窄窗口，
+     * 由父容器（`setDangerZone` / `setRowActions`）的 `align-items: flex-end` 右对齐。
+     * 这也是宿主自己那些弹层的做法——确认区贴着触发它的按钮那一侧。
+     */
+    maxWidth: '100%',
     padding: '10px 12px',
     borderRadius: '8px',
-    border: '1px solid var(--dsw-alias-state-error-primary, rgba(192, 57, 43, 0.35))',
-    background: 'var(--dsw-alias-state-error-secondary, rgba(192, 57, 43, 0.06))',
+    // 中性底 + 一次性细边：不要实心红块
+    background: 'transparent',
+    border: '1px solid var(--dsw-alias-border-l2, rgba(0, 0, 0, 0.14))',
+    borderLeft: '2px solid var(--dsw-alias-state-error-primary, #c0392b)',
   },
   setConfirmText: {
     fontSize: '12px',
     lineHeight: 1.6,
-    color: 'var(--dsw-alias-label-secondary, inherit)',
+    // 正常字色：第一版用 secondary，在红底上灰得几乎读不出来
+    color: 'var(--dsw-alias-label-primary, inherit)',
+    /**
+     * 说明文字负责撑出宽度（确认区不设 width 了）。
+     *
+     * `maxWidth: '52ch'` 是上限：句子再长也不拉成一整行——
+     * 一行一百多字读起来比两行累。
+     */
+    maxWidth: '52ch',
   },
   setConfirmBtns: { display: 'flex', justifyContent: 'flex-end', gap: '8px' },
   // 危险按钮（重置 / 清空）：红字描边，不实心——实心红块在设置页里太重，
@@ -2079,6 +2108,16 @@ const S: Record<string, Record<string, unknown>> = {
     marginTop: '34px',
     paddingTop: '18px',
     borderTop: '1px solid var(--dsw-alias-border-l2, rgba(0,0,0,0.14))',
+    /**
+     * 纵向排，子项**右对齐**（2026-12-11）。
+     *
+     * `align-items: flex-end` 是为确认区加的：它现在宽度由内容决定，
+     * 不设这个就会贴在左边，而触发它的「重置」按钮在最右——
+     * 确认区出现在按钮的另一头，眼睛得跑一趟。
+     */
+    display: 'flex',
+    flexDirection: 'column',
+    alignItems: 'flex-end',
   },
   // 组内动作行（例如记忆组末尾的「清空全部记忆」）：右对齐，跟字段行拉开一点。
   setRowActions: { display: 'flex', justifyContent: 'flex-end', marginTop: '12px' },
@@ -2762,6 +2801,24 @@ function SettingsSection(): unknown {
   const [resetArmed, setResetArmed] = react.useState<boolean>(false)
   const [clearArmed, setClearArmed] = react.useState<boolean>(false)
   const [dangerNote, setDangerNote] = react.useState<SettingsNote | null>(null)
+  /**
+   * 「清空全部记忆」的**结果**（2026-12-11）。
+   *
+   * ## 为什么单独一个 state
+   *
+   * 用户原话：
+   *
+   * > 清空记忆必须要翻到底下才能看到
+   *
+   * 「清空」按钮在**记忆组末尾**（页面中段），而结果原来写进 `dangerNote`，
+   * 那是**页脚**——中间隔着好几屏。点了按钮，反馈出现在眼睛看不到的地方。
+   *
+   * 和确认区同一个道理：**反馈必须出现在动作发生的地方**。
+   * 所以清空的结果就地显示在记忆组里，不进页脚。
+   *
+   * 「重置」留在页脚：按钮本来就在页脚，那里就是它该出现的地方。
+   */
+  const [clearResult, setClearResult] = react.useState<SettingsNote | null>(null)
 
   // 挂载时读一次。
   //
@@ -2938,7 +2995,7 @@ function SettingsSection(): unknown {
         setSnapshot(next)
         setNote(null)
         setNote(null)
-        setDangerNote({ kind: 'ok', text: '所有配置已恢复默认值。**记忆与自我介绍没动。**' })
+        setDangerNote({ kind: 'ok', text: '所有配置已恢复默认值。记忆与自我介绍没动。' })
       })
       .catch((error: unknown) => {
         setDangerNote({ kind: 'bad', text: `重置失败：${describeSettingsError(error)}` })
@@ -2949,15 +3006,19 @@ function SettingsSection(): unknown {
   /** 清空全部记忆：**只动记忆**，配置与自我介绍保留。 */
   const doClearMemory = (): void => {
     setBusy(true)
-    setDangerNote({ kind: 'warn', text: '正在清空记忆……' })
+    setClearResult({ kind: 'warn', text: '正在清空记忆……' })
     void callSettings('memory.clear', {})
       .then((next) => {
         setSnapshot(next)
-        const detail = typeof (next as { cleared?: unknown }).cleared === 'string' ? String((next as { cleared?: unknown }).cleared) : ''
-        setDangerNote({ kind: 'ok', text: detail === '' ? '记忆已清空。' : detail })
+        const detail =
+          typeof (next as { cleared?: unknown }).cleared === 'string'
+            ? String((next as { cleared?: unknown }).cleared)
+            : ''
+        // 结果**就地在记忆组里显示**（见 `clearResult`）：不再写页脚。
+        setClearResult({ kind: 'ok', text: detail === '' ? '记忆已清空。' : detail })
       })
       .catch((error: unknown) => {
-        setDangerNote({ kind: 'bad', text: `清空失败：${describeSettingsError(error)}` })
+        setClearResult({ kind: 'bad', text: `清空失败：${describeSettingsError(error)}` })
       })
       .finally(() => setBusy(false))
   }
@@ -3097,7 +3158,7 @@ function SettingsSection(): unknown {
                   h(
                     'div',
                     { key: 't', style: S.setConfirmText },
-                    '确认要清空全部记忆？这会删掉它记得的所有事，**配置与自我介绍不动。**',
+                    '确认要清空全部记忆？这会删掉它记得的所有事（配置与自我介绍不动）。',
                   ),
                   h(
                     'div',
@@ -3107,7 +3168,9 @@ function SettingsSection(): unknown {
                       {
                         key: 'cancel',
                         type: 'button',
-                        style: S.setBtn,
+                        // 取消用**次要样式**：主按钮样式是品牌色实心，
+                        // 放在确认区里比"确认"还显眼，等于故意引导人点错。
+                        style: Object.assign({}, S.setBtn, S.setBtnGhost),
                         onClick: () => setClearArmed(false),
                       },
                       '取消',
@@ -3144,6 +3207,34 @@ function SettingsSection(): unknown {
                   '清空全部记忆',
                 ),
           )
+    /**
+     * 清空的**结果**就地显示（2026-12-11）。
+     *
+     * 放在 `actions` 下面，也就是按钮的正下方——点完眼睛不用动。
+     * 只有记忆组才有这块（`clearResult` 只由 `doClearMemory` 写）。
+     */
+    const clearNote =
+      group.id !== 'memory' || clearResult === null
+        ? null
+        : h(
+            'div',
+            {
+              key: 'clear-note',
+              style: Object.assign(
+                {
+                  marginTop: '8px',
+                  padding: '8px 10px',
+                  borderRadius: '8px',
+                  fontSize: '12px',
+                  lineHeight: 1.65,
+                  whiteSpace: 'pre-wrap',
+                  border: '1px solid var(--dsw-alias-border-l2, rgba(0, 0, 0, 0.10))',
+                },
+                clearResult.kind === 'ok' ? S.setNoteOk : clearResult.kind === 'warn' ? S.setNoteWarn : S.setNoteBad,
+              ),
+            },
+            clearResult.text,
+          )
     return h(
       'section',
       { key: group.id, style: group.title === '' ? S.setGroupBare : S.setGroup },
@@ -3151,6 +3242,7 @@ function SettingsSection(): unknown {
       group.note === '' ? null : h('div', { key: 'n', style: S.setGroupNote }, group.note),
       rows,
       actions,
+      clearNote,
     )
   })
 
@@ -3216,14 +3308,19 @@ function SettingsSection(): unknown {
           h(
             'div',
             { key: 't', style: S.setConfirmText },
-            '确认要把所有配置恢复默认值？**记忆与自我介绍不会动。**',
+            '确认要把所有配置恢复默认值？记忆与自我介绍不会动。',
           ),
           h(
             'div',
             { key: 'b', style: S.setConfirmBtns },
             h(
               'button',
-              { key: 'cancel', type: 'button', style: S.setBtn, onClick: () => setResetArmed(false) },
+              {
+                key: 'cancel',
+                type: 'button',
+                style: Object.assign({}, S.setBtn, S.setBtnGhost),
+                onClick: () => setResetArmed(false),
+              },
               '取消',
             ),
             h(
