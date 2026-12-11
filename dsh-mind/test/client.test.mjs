@@ -149,19 +149,72 @@ test('面板数据链路：wire 里 viewSchema 与 view 成对，且 view 给的
   assert.deepEqual(definition.wire.viewSchema.parse(view), view)
 
   /**
-   * 这一段简介必须能过 schema（2026-12-10）。
+   * 「这一段在做什么」已经删掉了（2026-12-10 用户裁定）。
    *
-   * 这条是防"schema 把字段悄悄吞掉"的：`brief` 是**对象或 null**，不是数组，
-   * 如果 viewSchema 里写成 `arrayNode`，它会静默丢掉整个字段——
-   * 面板永远显示不出简介，而且没有任何报错。上面那条 deepEqual 会抓到，
-   * 但这条把原因说清楚（不然下次看到失败还得重新推一遍）。
+   * 用户原话：
+   *
+   * > "这段在做什么"，这个东西我看内容还以为是某个会话的，
+   * > 这个心念的内容，全部都是全局的东西，不是局部的
+   *
+   * 那条功能的问题在于：它读的是「当前会话」，而心念页是**全局**的；
+   * 而且"当前会话"靠三档兜底解析（座位给的 / 右栏挂着的 / 随便挑一个有投影的），
+   * 第三档是随便挑的，界面上又看不出来——用户根本不知道那个摘要是哪个对话的。
+   *
+   * 要加也是加到会话里，不是心念页。所以这里反向钉住：**它不许回来**。
    */
-  const parsed = definition.wire.viewSchema.parse(view)
-  assert.ok('brief' in parsed, 'brief 不许被 schema 吞掉')
-  assert.equal(
-    JSON.stringify(parsed.brief),
-    JSON.stringify(view.brief),
-    'brief 过一遍 schema 之后必须一模一样（它不是数组，别写成 arrayNode）',
+  assert.ok(!('brief' in view), '心念页不许再出现「这一段在做什么」（那是会话的东西，不是全局的）')
+
+  /**
+   * 心念页的记忆必须读**全局**，不是"这一段接管的那些"（2026-12-10）。
+   *
+   * 这条防的是最恶劣的一类错：**页面骗人**。
+   *
+   * 场景：用户把「开启记忆」关掉（默认就是关），`adoptPersist` 一条记忆都不接管，
+   * 于是 `state.memory.entries` 是空的。如果视图从它取数，面板就会显示
+   * 「它还没记下什么」——而档案里明明躺着二十条。
+   *
+   * 用户对这一页的原话：「这个心念的内容，全部都是全局的东西，不是局部的」。
+   */
+  const globalMemory = {
+    entries: [
+      {
+        id: 'g1',
+        kind: 'fact',
+        text: '来自别的会话的一条',
+        importance: 0.8,
+        hits: 1,
+        createdAt: 1_000,
+        lastAt: 1_000,
+        because: '',
+        sessionId: 'other-session',
+      },
+    ],
+    pendingSignals: 0,
+    forgotten: [],
+    updatedAt: 1_000,
+  }
+  const registered2 = []
+  registerProjection(
+    { register: (definition) => (registered2.push(definition), () => {}), stateOf: () => undefined },
+    { tunables: () => DEFAULT_TUNABLES, adoptPersist: (state) => state, allMemory: () => globalMemory },
+  )
+  const withGlobal = registered2[0]
+  /**
+   * 直接拿一个**记忆是空的**状态（模拟"记忆关着，一条都没接管"）。
+   *
+   * 不跑 `events`：那批事件里有 `inner_note` 的 remember，会往 state 里写一条，
+   * 于是"这一段自己没记忆"这个前提就不成立了。这里要测的恰恰是
+   * **state 里空、但档案里有**那种情况。
+   */
+  const bare = withGlobal.init()
+  const globalView = withGlobal.wire.view(bare)
+  // `bare` 这一段的状态里 `memory.entries` 是空的（模拟"记忆关着"），
+  // 但视图必须照出全局那一份。
+  assert.equal(bare.memory.entries.length, 0, '前提：这一段自己没有接管到记忆')
+  const shown = globalView.longGroups.flatMap((group) => group.entries.map((entry) => entry.text))
+  assert.ok(
+    shown.includes('来自别的会话的一条'),
+    `记忆关着时面板也要显示全局那些条（实际：${JSON.stringify(shown)}）——否则页面会说"还没记下什么"`,
   )
 
   // 视图缓存：同一个状态引用必须复用同一个视图引用（否则每步都通知客户端重画）

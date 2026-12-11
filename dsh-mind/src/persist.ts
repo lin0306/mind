@@ -30,6 +30,7 @@ import {
   type MindState,
   type MindStats,
   type MemoryEntry,
+  type MemoryState,
 } from 'dsh-mind-core'
 import { dshHome } from './host.js'
 import { listSessionIds } from './layout.js'
@@ -110,6 +111,103 @@ export function loadArchive(raw: string, now: number): { persist: MindPersist; n
 export function extract(state: MindState, stats: MindStats, now: number): MindPersist {
   return toPersist(state, stats, now)
 }
+
+/**
+ * 落盘时该用哪份记忆——**以"这一段接管过没有"为准**（2026-12-11）。
+ *
+ * ## 事故
+ *
+ * 真机抓到两次，都是**八秒内六条记忆归零**：
+ *
+ * ```
+ * 05:34:55  all=6｜longGroups=1
+ * 05:35:00  all=0｜longGroups=0
+ * ```
+ *
+ * ## 根因
+ *
+ * `toPersist(state, …)` 直接拿 `state.memory` 当档案记忆。而 `state.memory` 是
+ * **这一段会话接管的那些**，不是全局真相。它什么时候会跟全局不一致？
+ *
+ * - 「开启记忆」关着：`adoptPersist` 一条都不接管 → 空；
+ * - **HMR 重载之后**：已存在的会话不会重新跑 `init()`，`state.memory` 还是
+ *   重载前那张表（重载前记忆是关的，所以是空的）；
+ * - 新会话还没 hydrate。
+ *
+ * 三种情况叠加起来，任何一次落盘（去抖到点 / 会话结束）都能拿空表盖掉整个档案。
+ * 它**一声不响**：用户只会发现"打开记忆之后怎么什么都不记得了"。
+ *
+ * ## 判据：`takenOver`
+ *
+ * **不是**看开关，而是看「这一段到底有没有把档案里的记忆接进来过」。
+ * 按开关判过，真机上照样丢——开关和"接管"根本不是一回事（上面第二条就是反例）。
+ *
+ * | takenOver | 用哪份 | 为什么 |
+ * |---|---|---|
+ * | 是 | `fresh` | 折叠出来的权威：这段新写的、这段划掉的都在里面 |
+ * | 否 | `stored` **合并** `fresh` | 没接管过，`fresh` 不是全局真相；但它可能含刚写的 |
+ *
+ * ### 为什么"没接管"要合并，不能直接用档案
+ *
+ * 重载后的老会话没接管过，可它照样能写新记忆（折叠进 `state.memory`）。
+ * 整份丢掉就**新写的那条落不了盘**。合并能两头保住：别处的记忆不丢，刚写的也留得下。
+ *
+ * ### 为什么这不会挡住"划光"
+ *
+ * 划光发生在**接管过**的会话里（用户正常用着），那时 `takenOver` 为真，
+ * 直接用 `fresh`（空）——删除照常生效，回收站也照常捕获"消失了"。
+ *
+ * ### 为什么不用"state 空就不覆盖"当判据
+ *
+ * 试过，是错的：**"这一段划掉了最后一条"和"没接管到"形状完全一样**（都是空表）。
+ * 按形状判会把合法删除也挡住——划掉的条目下次落盘又长回来，回收站永远捕获不到。
+ * （加过一道 `guardAgainstWipe` 兜底闸，就是这个毛病，写了又删。）
+ *
+ * @param fresh 从这一段状态折叠出来的记忆
+ * @param stored 档案里那份（跨会话的全部）
+ * @param takenOver 这一段接管过记忆吗（由 `adoptPersist` 记的标记）
+ */
+export function memoryForPersist(
+  fresh: MemoryState,
+  stored: MemoryState,
+  takenOver: boolean,
+): MemoryState {
+  if (takenOver) return fresh
+  // 没接管过：档案是底，这一段刚写的新条目并进来（按 id 去重，档案那份优先）。
+  if (fresh.entries.length === 0) return stored
+  const have = new Set(stored.entries.map((entry) => entry.id))
+  const extra = fresh.entries.filter((entry) => !have.has(entry.id))
+  if (extra.length === 0) return stored
+  return { ...stored, entries: [...stored.entries, ...extra] }
+}
+
+
+/**
+ * ## 试过、但**故意不做**的兜底：`guardAgainstWipe`
+ *
+ * 事故之后我想加一道闸——"非空档案绝不被写成空"，在写盘口再兜一次。写了，又删了。
+ *
+ * ### 它为什么是错的
+ *
+ * 它靠**形状**判断（`chosen` 空 + `stored` 非空 → 拦下）。而"用户划掉了最后一条记忆"
+ * 和"落盘时拿到一张不该用的空表"**形状完全一样**。
+ *
+ * 于是它把合法的删除也挡了：用户划掉的条目下次落盘又长回来，
+ * 回收站永远捕获不到"消失了"这件事。真机上直接体现为一条测试红了
+ * （`模型自己划掉的（工具走日志）也会进回收站`）。
+ *
+ * ### 为什么不需要它了
+ *
+ * 事故的根因不是"少了一道闸"，而是**两个地方读了不同的开关**：
+ * `adoptPersist` 读启动快照，`rebuild` 读实时值。接管时判「关」不接管，
+ * 落盘时判「开」就用空表覆盖——两边一致之后这件事就不成立了。
+ *
+ * ### 记在这里的原因
+ *
+ * 「加一道兜底更安全」是错觉。**靠形状猜意图的兜底，会把真的删除当成 bug 拦下来**，
+ * 而那种坏法比原 bug 更难查：数据不会丢，但"删不掉"没有任何报错。
+ * 所以这里留一段说明，而不是留一行代码。
+ */
 
 /**
  * 判断"值得写盘吗"。

@@ -40,7 +40,7 @@ import { Config, describeConfig, flag, str, toTunables, type MindConfig } from '
 import { mindCommand, type CommandDeps } from './commands.js'
 import { personaText, realtimeText, registerPersonaSection, registerRealtimeContext } from './inject.js'
 import { configureLogger, logger } from './log.js'
-import { loadArchive, personaFile, signature, stateDir } from './persist.js'
+import { loadArchive, memoryForPersist, personaFile, signature, stateDir } from './persist.js'
 import { readPersonaKernel, writePersonaTemplate } from './persona-md.js'
 import { hasZod, registerProjection, stateOfVia } from './projection.js'
 import { registerSettingsBridge } from './settings-bridge.js'
@@ -113,7 +113,7 @@ export {
   gatherMaterial,
   generateDoc,
 } from './persona-init.js'
-export { extract, loadArchive, personaFile, signature, stateDir } from './persist.js'
+export { extract, loadArchive, memoryForPersist, personaFile, signature, stateDir } from './persist.js'
 export {
   archiveDir,
   archiveFile,
@@ -659,6 +659,19 @@ export async function apply(ctx: MindContext, config?: MindConfig): Promise<void
    */
   const hostForgotten = new Set<string>(persist.memory.forgotten)
 
+  /**
+   * 哪些会话**接管过**档案里的记忆（2026-12-11）。
+   *
+   * 落盘时靠它区分两种形状完全一样的情况（都是空表）：
+   *   接管过 + 空 = 用户把记忆划光了 → 照实落空
+   *   没接管 + 空 = state 不是全局真相 → 不许拿它覆盖档案
+   *
+   * 为什么不能用开关代替：HMR 重载后已存在的会话**不会重新跑 `init()`**，
+   * 它的 `state.memory` 还是重载前那张空表，而那时开关已经是开的。
+   * 靠开关判会把它当成"接管过"，空表一路写进档案——真机上丢了两次。
+   */
+  const memoryTakenOver = new Set<string>()
+
   const adoptPersist = (state: MindState, now: number): MindState => {
     try {
       // 静息状态就是"我的性情基线"：新会话从**漂移后**的基线开始，而不是从出厂设定开始。
@@ -688,11 +701,32 @@ export async function apply(ctx: MindContext, config?: MindConfig): Promise<void
       // 「开启记忆」关着就**一条都不接管**：不接管等于这一段的记忆是空的，
       // 于是折叠时不会有材料、收尾兜底也没东西可拼、`recall_memory` 也查不到。
       // 一处开关管住整条链路，比在每个写入点各判一次可靠（那种写法漏一处就静默失效）。
-      if (memoryOn) {
+      //
+      // 2026-12-11：这里原先读的是 `memoryOn`（**启动快照**）。
+      // 那和 `rebuild` 里的判定不一致，而两边不一致就是数据丢失：
+      //
+      //   接管时判「关」→ 一条都不接；
+      //   落盘时判「开」→ 拿这张空表盖掉档案  ← 六条记忆八秒内消失，真机抓到过
+      //
+      // 所以两处**必须读同一个实时值**：`switchOf('memoryEnabled')`。
+      if (switchOf('memoryEnabled')) {
         for (const entry of [...state.memory.entries, ...persist.memory.entries]) {
           // 先到先得：会话状态里那一份更接近"此刻真的记着什么"。
           if (!merged.has(entry.id)) merged.set(entry.id, entry)
         }
+        /**
+         * 记下「这一段接管过记忆」（2026-12-11）。
+         *
+         * 落盘时靠它区分两种情况——它们的形状完全一样（都是空表），只能靠标记认：
+         *
+         *   接管过 + 空  = 用户在这个会话里把记忆划光了 → 照实落空
+         *   没接管 + 空  = state 压根不是全局真相 → 不许拿它覆盖档案
+         *
+         * 为什么不能用开关代替：HMR 重载后已存在的会话**不会重新跑 init()**，
+         * 它的 `state.memory` 还是重载前那张空表；那时开关已经是开的。
+         * 靠开关判会把它当成"接管过"，于是空表一路写进档案——真机上丢了两次。
+         */
+        memoryTakenOver.add(state.session)
       }
       return {
         ...state,
@@ -724,6 +758,17 @@ export async function apply(ctx: MindContext, config?: MindConfig): Promise<void
     adoptPersist,
     // 内核不写日志，只把"发生了什么"递出来；落点就是 mind.log
     note: (message) => logger.info(message),
+    /**
+     * 心念页读**全局记忆**（2026-12-10）。
+     *
+     * 面板的视图原来从 `state.memory` 取记忆，那是"这一段接管的那些"——
+     * 而「开启记忆」关着时 `adoptPersist` 一条都不接管，于是面板显示
+     * 「它还没记下什么」，可库里躺着二十条。**页面在骗人。**
+     *
+     * 用户对这一页的要求原话：「这个心念的内容，全部都是全局的东西，不是局部的」。
+     * 所以这里直接把档案里那份递过去：不管这一段接没接管，页面上看到的就是库里真实的东西。
+     */
+    allMemory: () => persist.memory,
     /**
      * 出处校验（2026-12-10）：这句话真的在这一段对话里出现过吗？
      *
@@ -1129,13 +1174,43 @@ export async function apply(ctx: MindContext, config?: MindConfig): Promise<void
 
   const rebuild = (state: MindState, now: number): MindPersist => {
     const next = toPersist(state, stats, now)
-    // 宿主侧的名单并进来（见 `hostForgotten`）：不然刚划掉的 id 会被这一次落盘覆盖掉。
-    const hostOnly = [...hostForgotten].filter((id) => !next.memory.forgotten.includes(id))
+    /**
+     * ## 记忆：**不许拿一段会话的空表覆盖整个档案**（2026-12-10，数据丢失级事故）
+     *
+     * 真机抓到过：面板显示 `allMemory=6 条`，八秒后变成 `0 条`。
+     * 六条记忆就这么没了（档案还在，但内存里那份被写成空的）。
+     *
+     * 根因：`toPersist(state, …)` 直接拿 `state.memory` 当档案记忆。而
+     * `state.memory` 是**这一段接管的那些**——
+     *
+     * - 「开启记忆」关着时 `adoptPersist` 一条都不接管，它是空的；
+     * - 新会话还没 hydrate 时也是空的。
+     *
+     * 于是任何一次落盘都拿空表盖掉档案。而且它一声不响：用户只会发现
+     * "打开记忆之后怎么什么都不记得了"。
+     *
+     * ## 判据
+     *
+     * **不是**看开关，而是看「这一段到底接管过记忆没有」——`memoryTakenOver`。
+     *
+     * 按开关判试过，真机上照样丢：HMR 重载之后**已存在的会话不会重新跑 `init()`**，
+     * 它的 `state.memory` 还是重载前那张空表；这时用户把开关打开，
+     * 落盘判「开」→ 拿空表覆盖档案。日志：`05:34:55 all=6` → `05:35:00 all=0`。
+     *
+     * 判定逻辑本身抽在 `persist.ts` 的 `memoryForPersistV2()` 里——
+     * **能测的东西才修得死**。写在这儿的是一个闭包，测试够不着。
+     */
+    const memoryPart = memoryForPersist(
+      next.memory,
+      persist.memory,
+      memoryTakenOver.has(state.session),
+    )
+    const hostOnly = [...hostForgotten].filter((id) => !memoryPart.forgotten.includes(id))
     const merged =
-      hostOnly.length === 0 ? next.memory : { ...next.memory, forgotten: [...next.memory.forgotten, ...hostOnly] }
+      hostOnly.length === 0 ? memoryPart : { ...memoryPart, forgotten: [...memoryPart.forgotten, ...hostOnly] }
     // 写档案前再过一遍名单：这是"划掉的东西不会自己长回来"的最后一道保证
     const memory = withoutForgotten(merged)
-    return memory === next.memory ? next : { ...next, memory }
+    return { ...next, memory }
   }
 
   /**

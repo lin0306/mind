@@ -38,7 +38,7 @@ test('投影：STATE_VERSION=6，工作区键从会话头 cwd 来、会话 id �
   //   并且 `persona.selfPortrait` 换成了 `persona.document`（`PersonaDoc`）。
   // 形状一变就必须升版本——否则旧状态会被当成"同版本"直接 hydrate，
   // 折叠时读到不存在的字段，那种错是静默的（这一条当年就是那么来的）。
-  assert.equal(STATE_VERSION, 6, 'v6 加了记忆出处 quote 与这一段简介 brief')
+  assert.equal(STATE_VERSION, 6, 'v6 加了记忆出处 quote 与 orphaned')
 
   const definition = definitionOf()
   assert.equal(definition.key, PROJECTION_KEY)

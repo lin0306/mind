@@ -7,8 +7,6 @@ const {
   userCorpus,
   textOfMessage,
   isLegacyEntry,
-  describeSessionBrief,
-  briefStale,
   makeEntry,
   DEFAULT_TUNABLES,
 } = core
@@ -126,50 +124,4 @@ test('孤儿条目：出处失效的不进召回', () => {
   const hits = core.recall(memory, '一条', NOW, DEFAULT_TUNABLES, '', 'session', [], 's1')
   const texts = hits.map((h) => h.entry.text)
   assert.ok(!texts.includes('出处没了的一条'), '出处失效的条目不该被当真话说出去')
-})
-
-/* ───────────────── 会话简介 ───────────────── */
-
-function entryOf(text, importance, lastAt = NOW) {
-  return makeEntry({ kind: 'fact', text, at: lastAt, maxChars: 200, sessionId: 's1', importance })
-}
-
-test('简介：取重要度最高的几条，带 derivedAt 与 basedOn', () => {
-  const entries = [entryOf('不重要的事', 0.1), entryOf('这个项目改记忆模块', 0.9), entryOf('踩过换行的坑', 0.7)]
-  const brief = describeSessionBrief(entries, NOW)
-  assert.ok(brief !== null)
-  assert.ok(brief.text.includes('记忆模块'), '重要的那条要在简介里')
-  assert.equal(brief.basedOn, 3, 'basedOn 记的是"当时根据几条算的"')
-  assert.equal(brief.derivedAt, NOW)
-})
-
-test('简介：没有记忆就是 null，不返回"暂无简介"这种填充', () => {
-  assert.equal(describeSessionBrief([], NOW), null)
-})
-
-test('简介：全部都不重要时不硬凑一条', () => {
-  const entries = Array.from({ length: 6 }, (_, i) => entryOf(`琐事 ${i}`, 0.1))
-  assert.equal(describeSessionBrief(entries, NOW), null, '全都低于门槛就该没有简介')
-})
-
-test('简介：孤儿条目不进简介（它连从哪来的都不知道）', () => {
-  const entries = [
-    { ...entryOf('有出处的重要事', 0.9), quote: '原话在这里呢' },
-    { ...entryOf('孤儿条目', 0.95), orphaned: true },
-  ]
-  const brief = describeSessionBrief(entries, NOW)
-  assert.ok(brief !== null)
-  assert.ok(!brief.text.includes('孤儿'), '孤儿条目不该代表这一段')
-})
-
-test('简介重算：只看条数变没变，不跟日历走', () => {
-  const brief = { text: '一句话', derivedAt: NOW - 100 * 86_400_000, basedOn: 3 }
-  // 一百天前的简介，条数没变 → 不重算（一句正确的话不该无缘无故变样）
-  assert.equal(briefStale(brief, 3), false)
-  // 条数变了 → 重算
-  assert.equal(briefStale(brief, 4), true)
-  // 还没有简介且有记忆 → 重算
-  assert.equal(briefStale(null, 5), true)
-  // 还没有简介也没有记忆 → 不用算
-  assert.equal(briefStale(null, 0), false)
 })

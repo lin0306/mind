@@ -114,13 +114,6 @@ interface MindView {
   memoryKinds: { kind: string; label: string; count: number }[]
   /** 本会话日记：只增不改，最多最近几条（后加；旧宿主不送）。 */
   sessionMemory?: MemoryRowView[]
-  /**
-   * 这一段的简介（2026-12-10，后加）：从这一段确认的记忆派生的 1-2 句话。
-   *
-   * `null` / 缺省 = 还没有简介（没记忆，或记忆都不够重要）。
-   * 那时**整块不出现**——填一句"暂无简介"只是噪声。
-   */
-  brief?: { text: string; derivedAt: number; basedOn: number } | null
 }
 
 /** 一条记忆（文字与标签都由中枢给好，这里只画）。 */
@@ -1536,8 +1529,6 @@ function MindPage(props: { sessionId?: string; ctx?: ClientCtx }): unknown {
     // 总数就算一下（不再为画饼准备颜色）。`memoryKinds` 仍然是中枢给的权威分类，
     // 面板只是这一版不再用它画图——哪天要在「数据」页画种类分布，直接拿它画就行。
     const kindTotal = view.memoryKinds.reduce((sum, item) => sum + item.count, 0)
-    // 这一段的简介（2026-12-10，后加）：旧宿主不送这个字段 → 当作"还没有"。
-    const brief = view.brief ?? null
 
     tabMemory.push(
       h(
@@ -1549,29 +1540,6 @@ function MindPage(props: { sessionId?: string; ctx?: ClientCtx }): unknown {
           { key: 'sub', style: S.sub },
           '一条记忆只属于写下它的那一段对话。这些不会自动带上，它想用会自己去翻。',
         ),
-        /**
-         * 这一段的简介（2026-12-10）。
-         *
-         * 放在最上面，因为它回答的是读者打开这一页的第一个问题：**这段在干什么**。
-         * 没有简介时整块不出现——不填"暂无简介"。
-         *
-         * `basedOn` / `derivedAt` 照实显示：让人知道这句话是"根据几条、什么时候"算的，
-         * 记忆变了才该重算，他也能看出该不该刷新。灰字 + 「自动生成」四个字，
-         * 是为了不让它被当成它说过的话。
-         */
-        brief === null
-          ? null
-          : h(
-              'div',
-              { key: 'brief', style: S.memBrief },
-              h('span', { key: 'tag', style: S.memBriefTag }, '这段在做什么'),
-              h('span', { key: 'text', style: S.memBriefText }, brief.text),
-              h(
-                'span',
-                { key: 'meta', style: S.memBriefMeta },
-                `自动生成 · 根据 ${brief.basedOn} 条 · ${dayOf(brief.derivedAt)}`,
-              ),
-            ),
         // 记忆种类**不画成饼**（2026-11-28）。
         //
         // 原来这里是个环图：每类记忆占多少度。但它回答的问题是"各类各占多少"，
@@ -1963,25 +1931,6 @@ const S: Record<string, Record<string, unknown>> = {
     color: 'var(--dsw-alias-label-warning, #b26a00)',
   },
   /**
-   * 这一段的简介（2026-12-10）。
-   *
-   * 视觉上必须和"记忆条目"区分开：它是**派生**的一句概括，
-   * 不是它记得的一条。所以用浅底 + 左边一道细线，不像条目那样带徽标。
-   */
-  memBrief: {
-    display: 'flex',
-    flexDirection: 'column',
-    gap: '3px',
-    margin: '10px 0 14px',
-    padding: '9px 12px',
-    borderRadius: '7px',
-    background: 'var(--dsw-alias-bg-l2, rgba(0, 0, 0, 0.03))',
-    borderLeft: '2px solid var(--dsw-alias-border-l3, rgba(0, 0, 0, 0.16))',
-  },
-  memBriefTag: { fontSize: '11px', fontWeight: 600, opacity: 0.55, letterSpacing: '0.02em' },
-  memBriefText: { fontSize: '13px', lineHeight: 1.65 },
-  memBriefMeta: { fontSize: '10.5px', opacity: 0.4 },
-  /**
    * 两行截断（`-webkit-box` 那套）。
    *
    * 用两行而不是一行：候选自我认知常是一整段话，压成一行只剩"用户看截图挑细节，说明要的是…"，
@@ -2049,6 +1998,46 @@ const S: Record<string, Record<string, unknown>> = {
   setBar: { display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap', marginTop: '14px' },
   // 按钮条靠右：主动作（保存）在最右，破坏性的在它左边。设置面板的通用习惯。
   setBarRight: { display: 'flex', alignItems: 'center', justifyContent: 'flex-end', gap: '10px', flexWrap: 'wrap', marginTop: '14px' },
+  /**
+   * 危险操作的**原地确认**（2026-12-10 重做）。
+   *
+   * ## 原来的做法错在哪
+   *
+   * 点「清空全部记忆」→ 按钮文字变成「确定要清空记忆？」，
+   * 而那行解释被写进**页面最底部**的 `dangerNote`。
+   *
+   * 用户原话：
+   *
+   * > 清空按钮在 a 处，点清空二次确认是直接改按钮文字，
+   * > 再点击提示在最底部，这谁知道是怎么样的
+   *
+   * 问题很清楚：**按钮在中段、提示在页脚，中间隔着好几屏**。
+   * 人点了按钮，眼睛盯着按钮那一块，而反馈出现在他根本看不到的地方。
+   *
+   * ## 现在的做法
+   *
+   * 点下去 → **原地**换成一整条确认区（说明 + 两个按钮），位置不变。
+   * 这是标准的 inline confirm：反馈永远出现在动作发生的地方。
+   *
+   * 不用 `window.confirm`：客户端 `require` 只有 `react`，
+   * 而且桌面壳里它是否可用不该赌——原地展开是纯 DOM，哪儿都能用。
+   */
+  setConfirmBox: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: '8px',
+    width: '100%',
+    padding: '10px 12px',
+    borderRadius: '8px',
+    border: '1px solid var(--dsw-alias-state-error-primary, rgba(192, 57, 43, 0.35))',
+    background: 'var(--dsw-alias-state-error-secondary, rgba(192, 57, 43, 0.06))',
+  },
+  setConfirmText: {
+    fontSize: '12px',
+    lineHeight: 1.6,
+    color: 'var(--dsw-alias-label-secondary, inherit)',
+  },
+  setConfirmBtns: { display: 'flex', justifyContent: 'flex-end', gap: '8px' },
   // 危险按钮（重置 / 清空）：红字描边，不实心——实心红块在设置页里太重，
   // 而这两个按下去不可逆，用"描边"提示它和保存不是一类动作就够了。
   setBtnDanger: {
@@ -3093,33 +3082,67 @@ function SettingsSection(): unknown {
     // 总控制那一组没有标题（它只有一个开关，标题就是它自己的名字）
     //
     // 2026-12-04：**「清空全部记忆」按钮挂在记忆组末尾**（用户要求）。
-    // 它属于这一组——"记不记"和"把记下的清掉"是同一件事的两头，
-    // 放到页脚反而要人先跑去别处找。
+    // 2026-12-10：二次确认改成**原地展开**（见 `S.setConfirmBox` 的说明）。
     const actions =
       group.id !== 'memory'
         ? null
         : h(
             'div',
             { key: 'mem-actions', style: S.setRowActions },
-            h(
-              'button',
-              {
-                key: 'clearMem',
-                type: 'button',
-                style: Object.assign({}, S.setBtn, S.setBtnDanger),
-                disabled: busy,
-                onClick: () => {
-                  if (clearArmed) {
-                    setClearArmed(false)
-                    doClearMemory()
-                    return
-                  }
-                  setClearArmed(true)
-                  setDangerNote({ kind: 'warn', text: '再点一次「清空全部记忆」就会把记得的所有事删掉（配置与自我介绍不动）。' })
-                },
-              },
-              clearArmed ? '确定要清空记忆？' : '清空全部记忆',
-            ),
+            clearArmed
+              ? // 已按下：原地换成一整条确认区，位置不动。
+                h(
+                  'div',
+                  { key: 'clear-confirm', style: S.setConfirmBox },
+                  h(
+                    'div',
+                    { key: 't', style: S.setConfirmText },
+                    '确认要清空全部记忆？这会删掉它记得的所有事，**配置与自我介绍不动。**',
+                  ),
+                  h(
+                    'div',
+                    { key: 'b', style: S.setConfirmBtns },
+                    h(
+                      'button',
+                      {
+                        key: 'cancel',
+                        type: 'button',
+                        style: S.setBtn,
+                        onClick: () => setClearArmed(false),
+                      },
+                      '取消',
+                    ),
+                    h(
+                      'button',
+                      {
+                        key: 'ok',
+                        type: 'button',
+                        style: Object.assign({}, S.setBtn, S.setBtnDanger),
+                        disabled: busy,
+                        onClick: () => {
+                          setClearArmed(false)
+                          doClearMemory()
+                        },
+                      },
+                      '清空',
+                    ),
+                  ),
+                )
+              : h(
+                  'button',
+                  {
+                    key: 'clearMem',
+                    type: 'button',
+                    style: Object.assign({}, S.setBtn, S.setBtnDanger),
+                    disabled: busy,
+                    onClick: () => {
+                      setClearArmed(true)
+                      // 不再往页脚写提示（那是最初的错）：确认区自己带说明。
+                      setDangerNote(null)
+                    },
+                  },
+                  '清空全部记忆',
+                ),
           )
     return h(
       'section',
@@ -3173,6 +3196,71 @@ function SettingsSection(): unknown {
   const footer = h(
     'div',
     { key: 'danger', style: S.setDangerZone },
+    /**
+     * 底部只放「重置」，而且**确认也在原地**（2026-12-10 重做）。
+     *
+     * 原来点「重置」→ 按钮文字变「确定要重置？」，说明写到页脚上面那行黄字里。
+     * 用户原话：“点重置，又是显示黄色的警告”。黄色不是这里该用的颜色——
+     * 它读起来像"出了点问题"，而这里只是"请你再确认一下"。
+     *
+     * 现在：点下去原地展开一条确认区，用**危险色的浅底**（和清空记忆一致），
+     * 两个按钮「取消 / 重置」。位置不动，反馈就在手指底下。
+     *
+     * `dangerNote` 现在只承担**结果**（成功 / 失败），不再承担"再确认一次"。
+     * 那是两件事：确认是操作的一部分，结果是操作的回声。
+     */
+    resetArmed
+      ? h(
+          'div',
+          { key: 'confirm', style: S.setConfirmBox },
+          h(
+            'div',
+            { key: 't', style: S.setConfirmText },
+            '确认要把所有配置恢复默认值？**记忆与自我介绍不会动。**',
+          ),
+          h(
+            'div',
+            { key: 'b', style: S.setConfirmBtns },
+            h(
+              'button',
+              { key: 'cancel', type: 'button', style: S.setBtn, onClick: () => setResetArmed(false) },
+              '取消',
+            ),
+            h(
+              'button',
+              {
+                key: 'ok',
+                type: 'button',
+                style: Object.assign({}, S.setBtn, S.setBtnDanger),
+                disabled: busy,
+                onClick: () => {
+                  setResetArmed(false)
+                  doResetConfig()
+                },
+              },
+              '重置',
+            ),
+          ),
+        )
+      : h(
+          'div',
+          { key: 'bar', style: S.setBarRight },
+          h(
+            'button',
+            {
+              key: 'resetCfg',
+              type: 'button',
+              style: Object.assign({}, S.setBtn, S.setBtnDanger),
+              disabled: busy,
+              onClick: () => {
+                setResetArmed(true)
+                setDangerNote(null)
+              },
+            },
+            '重置',
+          ),
+        ),
+    // 结果（成功 / 失败）还在这一行下方——那才是"回声"该在的位置。
     dangerNote === null
       ? null
       : h(
@@ -3180,38 +3268,12 @@ function SettingsSection(): unknown {
           {
             key: 'note',
             style: Object.assign(
-              { fontSize: '12px', lineHeight: 1.6, marginBottom: '8px' },
+              { fontSize: '12px', lineHeight: 1.6, marginTop: '10px' },
               dangerNote.kind === 'ok' ? S.setNoteOk : dangerNote.kind === 'warn' ? S.setNoteWarn : S.setNoteBad,
             ),
           },
           dangerNote.text,
         ),
-    h(
-      'div',
-      { key: 'bar', style: S.setBarRight },
-      h(
-        'button',
-        {
-          key: 'resetCfg',
-          type: 'button',
-          style: Object.assign({}, S.setBtn, S.setBtnDanger),
-          disabled: busy,
-          onClick: () => {
-            if (resetArmed) {
-              setResetArmed(false)
-              doResetConfig()
-              return
-            }
-            setResetArmed(true)
-            setDangerNote({
-              kind: 'warn',
-              text: '再点一次「重置」就会把所有配置恢复默认。**记忆与自我介绍不动。**',
-            })
-          },
-        },
-        resetArmed ? '确定要重置？' : '重置',
-      ),
-    ),
   )
 
   return h('div', { style: S.setPage }, header, banners, saveBar, h(PersonaBlock, { snapshot }), ...(masterOn ? groups : []), collapsed, footer)

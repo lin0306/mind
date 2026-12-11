@@ -16,7 +16,6 @@ import {
   describeEmotions,
   describeMemory,
   describePersona,
-  describeSessionBrief,
   dominantEmotion,
   emptyState,
   LEGACY_SESSION,
@@ -26,7 +25,6 @@ import {
   tensionOf,
   wordOf,
   type MemoryEntry,
-  type SessionBrief,
   type MemoryState,
   type MindState,
   type MindTunables,
@@ -175,14 +173,6 @@ export function buildViewSchema(): unknown {
         voice: anyNode,
         voiceTraits: arrayNode,
         sessionMemory: arrayNode,
-        /**
-         * 这一段的简介（2026-12-10）。
-         *
-         * 用 `anyNode` 而不是 `arrayNode`：它是一个**对象或 null**，不是数组。
-         * 写成 arrayNode 会让 schema 把整个 `brief` 丢掉（`deepEqual` 那条测试抓的就是这个）——
-         * 丢掉之后面板永远显示不出简介，而且不报错。
-         */
-        brief: anyNode,
         longGroups: arrayNode,
         memoryKinds: arrayNode,
       })
@@ -303,15 +293,6 @@ export interface MindView {
    * 面板上混在一起就没法解释"为什么这条不能改、那条会消失"。
    */
   sessionMemory: MemoryView[]
-  /**
-   * **这一段的简介**（2026-12-10）：从这一段已确认的记忆派生的 1-2 句话。
-   *
-   * 面板记忆页的主位是"这一段"，简介就是它开头的第一句——
-   * 让人一眼认出「这段在干什么」，才知道要不要往下翻别处的记忆。
-   *
-   * `null` = 还没有（没记忆 / 记忆都不够重要）。那时**整块不出现**，不填"暂无简介"。
-   */
-  brief: SessionBrief | null
   /** 跨会话库**按工作区分组**（本项目 / 全局 / 其他项目），每组只带前若干条。 */
   longGroups: MemoryGroupView[]
   /** 跨会话库按类型的分布（画饼）。 */
@@ -369,8 +350,18 @@ export interface MemoryGroupView {
   entries: MemoryView[]
 }
 
-/** 视图缓存：**同一个状态引用必须复用同一个视图引用**。 */
-const viewCache = new WeakMap<object, MindView>()
+/**
+ * 视图缓存：**同一个状态引用必须复用同一个视图引用**。
+ *
+ * 2026-12-10：缓存多带一样东西——**全局记忆的引用**。
+ *
+ * 为什么：视图里的记忆列表改成了读**档案里的全表**（见 `makeView` 的 `allMemory`），
+ * 而那份数据不在 `state` 里。如果只按 `state` 缓存，用户清空记忆 / 别的会话写了一条，
+ * `state` 没变、全局变了，面板就会一直显示旧列表——那是最难查的一类"页面不动"。
+ *
+ * 所以缓存项记下当时那份全局记忆的引用，引用一变就重建。
+ */
+const viewCache = new WeakMap<object, { all: unknown; view: MindView }>()
 
 /**
  * 已经规范化过的状态。
@@ -473,7 +464,17 @@ function shortSession(sessionId: string): string {
 /** 每组最多带几条明细：面板是"看一眼"，不是浏览全库。 */
 const GROUP_DETAIL_LIMIT = 12
 
-function makeView(state: MindState, t: MindTunables): MindView {
+/**
+ * 拼一份视图。
+ *
+ * @param state 这一段会话的状态（情绪 / 档位 / 性格——本来就会话级的东西）
+ * @param t 可调参数
+ * @param allMemory **档案里的全部记忆**（2026-12-10 新增）。
+ *   心念页是全局的，不能只显示"这一段接管的那些"——
+ *   记忆关着时会一条都接不进来，面板就会显示"还没记下什么"而库里其实有几十条。
+ *   没给（老调用方 / 测试）时退回 `state.memory`，保持可用。
+ */
+function makeView(state: MindState, t: MindTunables, allMemory?: MemoryState): MindView {
   const emotions = state.affect.emotions.map((trace) => {
     const meta = wordOf(trace.word)
     return {
@@ -488,8 +489,16 @@ function makeView(state: MindState, t: MindTunables): MindView {
     }
   })
   const dominant = dominantEmotion(state.affect)
-  const long = describeMemory(state.memory)
-  const counts = memoryCounts(state.memory, state.workspace, state.session)
+  /**
+   * 记忆一律读**全局那份**（2026-12-10）。
+   *
+   * 心念页是全局的：它回答"她记得什么"，不是"这一段聊了什么"。
+   * 用 `state.memory` 会出错——记忆关着时它一条都没接管，面板就会说"还没记下什么"，
+   * 而库里躺着几十条。那是页面在骗人。
+   */
+  const memory = allMemory ?? state.memory
+  const long = describeMemory(memory)
+  const counts = memoryCounts(memory, state.workspace, state.session)
 
   // 记忆只有两句话要说：这一段有多少、别处有多少。
   // 早先这里是三段（本会话日记 / 跨会话库 / 分层概览）——用户看过一次就问
@@ -518,15 +527,18 @@ function makeView(state: MindState, t: MindTunables): MindView {
 
   // 记忆**按会话分组**：这一段一组，别的每个会话一组。
   // 这是树本身的形状——工作区 1:N 会话，会话 1:N 记忆，所以分组就是会话那一级。
-  const longGroups = groupBySession(state.memory.entries, state.session, GROUP_DETAIL_LIMIT)
+  //
+  // 2026-12-10：数据源从 `state.memory` 换成**全局那份**。理由见上面 `memory` 的注释：
+  // 心念页是全局的，而 `state.memory` 只是"这一段接管的那些"。
+  const longGroups = groupBySession(memory.entries, state.session, GROUP_DETAIL_LIMIT)
   // 这一段自己的条目（面板上单独一块，不用从 groups 里再捞）。
-  const sessionMemory = state.memory.entries
+  const sessionMemory = memory.entries
     .filter((entry) => entry.sessionId === state.session)
     .slice(-GROUP_DETAIL_LIMIT)
     .map((entry) => toMemoryView(entry, state.session))
 
   const kindCounts = new Map<string, number>()
-  for (const entry of state.memory.entries) kindCounts.set(entry.kind, (kindCounts.get(entry.kind) ?? 0) + 1)
+  for (const entry of memory.entries) kindCounts.set(entry.kind, (kindCounts.get(entry.kind) ?? 0) + 1)
   const memoryKinds = [...kindCounts.entries()]
     .map(([kind, count]) => ({ kind, label: KIND_LABEL[kind as keyof typeof KIND_LABEL] ?? kind, count }))
     .sort((a, b) => b.count - a.count)
@@ -574,20 +586,6 @@ function makeView(state: MindState, t: MindTunables): MindView {
     // 先不删字段，是为了旧宿主读到的是 [] 而不是 undefined。
     voiceTraits: [],
     sessionMemory,
-    /**
-     * 这一段的简介（2026-12-10）。
-     *
-     * **每次视图都重算，不读档案里那份**：视图是"现在能看到的真相"，
-     * 而档案里那份可能是几天前根据 3 条算的、现在已有 8 条。
-     * 面板要显示 `basedOn` / `derivedAt` 让用户看出新不新，
-     * 那个数字必须是**算这句话时**的条数，不是落盘时那份的。
-     *
-     * 代价：每次视图多算一次（纯规则、几条字符串拼接），可以忽略。
-     */
-    brief: describeSessionBrief(
-      state.memory.entries.filter((entry) => entry.sessionId === state.session),
-      Date.now(),
-    ),
     longGroups,
     memoryKinds,
   }
@@ -613,6 +611,15 @@ export async function registerProjection(
      * 没接时内核**放行**（老调用方与测试仍可用），那条路没有闸门，是降级不是默认。
      */
     quoteOk?: (quote: string) => boolean
+    /**
+     * **档案里的全部记忆**（2026-12-10）。
+     *
+     * 心念页是全局的，不能只看 `state.memory`——那是"这一段接管的那些"，
+     * 记忆关着时它是空的，面板就会显示"还没记下什么"而库里其实有几十条。
+     *
+     * 没接时退回 `state.memory`（老调用方 / 测试仍可用）。
+     */
+    allMemory?: () => MemoryState
     /**
      * 按遗忘名单处理一份记忆（宿主侧权威：`/mind forget`、`/mind reset-memory` 划掉的）。
      *
@@ -729,11 +736,26 @@ export async function registerProjection(
       // `viewSchema` 与 `view` 必须成对（缺一个，"客户端可见"就不成立，见 buildViewSchema 的注释）
       viewSchema: buildViewSchema(),
       view: (state) => {
+        /**
+         * 记忆列表读**档案里的全表**（2026-12-10）。
+         *
+         * 原来读 `state.memory.entries`，那是**这一段会话接管的那些**——
+         * 而「开启记忆」关着时 `adoptPersist` 一条都不接管，于是面板显示
+         * 「它还没记下什么」，而库里其实躺着二十条。**页面在骗人。**
+         *
+         * 用户对这一页的要求说得很清楚：
+         *
+         * > 这个心念的内容，全部都是全局的东西，不是局部的
+         *
+         * 所以：心念页读全局。`state` 仍然负责"这一刻的情绪 / 这一轮怎么说话"——
+         * 那些本来就是会话级的；记忆不是。
+         */
+        const all = deps.allMemory?.()
         const cached = viewCache.get(state as object)
-        if (cached !== undefined) return cached
+        if (cached !== undefined && cached.all === all) return cached.view
         const t = deps.tunables()
-        const view = makeView(ensureNormalized(state, t), t)
-        viewCache.set(state as object, view)
+        const view = makeView(ensureNormalized(state, t), t, all)
+        viewCache.set(state as object, { all, view })
         return view
       },
     },
