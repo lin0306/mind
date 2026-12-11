@@ -61,3 +61,24 @@ test('配置里确实有那一组装着 enabled（前置事实）', async () => 
   assert.equal(holder.length, 1, '有且只有一组装 enabled，否则"永远渲染"会有歧义')
   assert.equal(holder[0].id, 'master')
 })
+
+test('总控制关着时，「重置」和人格文档也一起收起', () => {
+  // 用户原话：
+  //
+  // > 而且总开关关了，重置也就不需要显示了
+  //
+  // 关掉之后这一页只剩"那个开关 + 一句说明"，底部再杵一个红色「重置」
+  // 既没有对应的内容可重置，又破了"收起"的干净。
+  //
+  // 更要紧的是它危险：整页只剩两样东西的时候一个红按钮很突出，
+  // 而它按下去是把所有配置抹回出厂值。
+  const tail = source.slice(source.lastIndexOf('return h(\n    \'div\','))
+  assert.match(tail, /masterOn\s*\?\s*footer\s*:\s*null/, '「重置」没跟着总控制收起')
+  assert.match(
+    tail,
+    /\.\.\.\(masterOn\s*\?\s*\[h\(PersonaBlock/,
+    '人格文档没跟着总控制收起（关了还摆着它，等于说关掉没关掉）',
+  )
+  // 但**开关那一组**必须还在——那是唯一的出口。
+  assert.match(tail, /\.\.\.alwaysShown/, '开关那一组被一起收掉了：关了就打不开')
+})
