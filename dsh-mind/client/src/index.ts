@@ -2223,6 +2223,41 @@ const S: Record<string, Record<string, unknown>> = {
     transition: 'left 120ms ease',
   },
   setToggleKnobOn: { left: '20px' },
+  /**
+   * 写盘时滑块原地变转圈（2026-12-11）。
+   *
+   * 尺寸和位置跟 `setToggleKnob` 一模一样（16px，跟着开关状态靠左或靠右），
+   * 只把白底换成透明——这样转圈自己就是那个圆点，不再"底下一个白圆点 + 上面一个转圈"。
+   *
+   * `display: flex` 让里面的 svg 居中。
+   */
+  setToggleSpin: {
+    background: 'transparent',
+    boxShadow: 'none',
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  /**
+   * 输入框外面包一层，好让转圈定位在**框内右侧**（2026-12-11）。
+   *
+   * `position: relative` + `display: inline-flex`：
+   * 不改变输入框原来的宽度行为（`setInput` 那些 width 仍然生效），
+   * 只是给里面的绝对定位转圈一个坐标系。
+   */
+  setInputWrap: { position: 'relative', display: 'inline-flex', alignItems: 'center' },
+  /** 输入框里有转圈时，右边多留一点——不然文字会钻到转圈底下。 */
+  setInputWithSpin: { paddingRight: '30px' },
+  /** 转圈本身：贴右内边距居中，不拦鼠标（点它应该点到输入框）。 */
+  setInputSpin: {
+    position: 'absolute',
+    right: '10px',
+    top: '50%',
+    transform: 'translateY(-50%)',
+    display: 'flex',
+    alignItems: 'center',
+    pointerEvents: 'none',
+  },
   setFoot: { marginTop: '16px', fontSize: '11px', lineHeight: 1.7, opacity: 0.5 },
   // 人格文档的文本框：它是多行 Markdown，所以要能长、能滚、等宽不至于（用正文字体更好读）。
   // 「这一轮」那一行：它是「它现在会怎么说话」的直接答案，所以比读数更显眼一点。
@@ -2484,6 +2519,16 @@ function SettingsRow(props: {
   const control = ((): unknown => {
     if (field.kind === 'boolean') {
       const on = shown === true
+      /**
+       * 开关的加载动画画在**滑块里**（2026-12-11 用户指出）。
+       *
+       * 原来 `Spinner` 是 `setCtrl` 的一个兄弟节点，所以它出现在开关**左边**——
+       * 用户原话：「开关的加载动画，按照标准的写法，不是滑块上显示吗，你这怎么显示到左侧了」。
+       *
+       * 标准做法是：转圈**替换滑块**。开关本身还在原地、还是那个尺寸，
+       * 只是圆点变成一个小转圈——这就是"这一格正在写"的样子，
+       * 不额外占地方、也不会让整行控件左右乱跳。
+       */
       return h(
         'button',
         {
@@ -2491,34 +2536,71 @@ function SettingsRow(props: {
           type: 'button',
           role: 'switch',
           'aria-checked': on,
-          title: on ? '已开启' : '已关闭',
-          style: Object.assign({}, S.setToggle, on ? S.setToggleOn : {}, pending ? { opacity: 0.55 } : {}),
+          'aria-busy': pending ? true : undefined,
+          title: pending ? '正在保存……' : on ? '已开启' : '已关闭',
+          style: Object.assign(
+            {},
+            S.setToggle,
+            on ? S.setToggleOn : {},
+            pending ? { cursor: 'default', opacity: 0.75 } : {},
+          ),
           disabled: locked,
           onClick: () => props.onEdit(field.key, !on),
         },
-        h('span', { key: 'k', style: Object.assign({}, S.setToggleKnob, on ? S.setToggleKnobOn : {}) }),
+        pending
+          ? // 写盘时滑块原地变成转圈：位置跟着开关状态走（开在右、关在左）。
+            h('span', {
+              key: 'spin',
+              style: Object.assign({}, S.setToggleKnob, on ? S.setToggleKnobOn : {}, S.setToggleSpin),
+            }, h(Spinner, { size: 14, tone: 'onKnob' }))
+          : h('span', { key: 'k', style: Object.assign({}, S.setToggleKnob, on ? S.setToggleKnobOn : {}) }),
       )
     }
     if (field.kind === 'number') {
-      return h('input', {
-        key: 'c',
-        type: 'number',
-        style: Object.assign({}, S.setInput, issue === undefined ? {} : S.setInputBad, pending ? { opacity: 0.55 } : {}),
+      /**
+       * 输入框的转圈在**框内右侧**（2026-12-11 用户指出）。
+       *
+       * 原来转圈在框外面（左边），于是"保存中"的反馈不在用户正在看的那个框里。
+       * 现在包一层 `setInputWrap`，转圈绝对定位在右边，并给输入框加右内边距，
+       * 文字不会钻到转圈底下。
+       */
+      return h(
+        'span',
+        { key: 'c', style: S.setInputWrap },
+        h('input', {
+          type: 'number',
+          style: Object.assign(
+            {},
+            S.setInput,
+            issue === undefined ? {} : S.setInputBad,
+            pending ? S.setInputWithSpin : {},
+          ),
+          value: shown === undefined || shown === null ? '' : String(shown),
+          min: field.min,
+          max: field.max,
+          disabled: locked,
+          onChange: (event: unknown) => props.onEdit(field.key, inputTextOf(event)),
+        }),
+        pending ? h('span', { key: 'spin', style: S.setInputSpin }, h(Spinner, { size: 13 })) : null,
+      )
+    }
+    return h(
+      'span',
+      { key: 'c', style: S.setInputWrap },
+      h('input', {
+        type: 'text',
+        style: Object.assign(
+          {},
+          S.setInput,
+          S.setInputText,
+          pending ? Object.assign({}, S.setInputWithSpin, { width: '100%', minWidth: '300px' }) : {},
+        ),
         value: shown === undefined || shown === null ? '' : String(shown),
-        min: field.min,
-        max: field.max,
         disabled: locked,
         onChange: (event: unknown) => props.onEdit(field.key, inputTextOf(event)),
-      })
-    }
-    return h('input', {
-      key: 'c',
-      type: 'text',
-      style: Object.assign({}, S.setInput, S.setInputText, pending ? { opacity: 0.55 } : {}),
-      value: shown === undefined || shown === null ? '' : String(shown),
-      disabled: locked,
-      onChange: (event: unknown) => props.onEdit(field.key, inputTextOf(event)),
-    })
+      }),
+      pending ? h('span', { key: 'spin', style: S.setInputSpin }, h(Spinner, { size: 13 })) : null,
+    )
   })()
 
   const hint =
@@ -2543,58 +2625,78 @@ function SettingsRow(props: {
       issue === undefined ? null : h('div', { key: 'issue', style: Object.assign({}, S.setDesc, S.setNoteBad) }, issue),
       props.extra === undefined ? null : h('div', { key: 'extra', style: S.setExtra }, props.extra),
     ),
-    // 写盘时控件右边一个小转圈。**不显示"待保存/已保存"**——用户明确要去掉：
-    // 界面显示的永远是宿主上的真值，所以没有"待"这个中间态可言。
-    h('div', { key: 'ctrl', style: S.setCtrl }, hint, pending ? h(Spinner, { key: 'spin' }) : null, control),
+    // 写盘的反馈在**控件自己身上**（2026-12-11 用户指出位置不对）：
+    //   开关 → 滑块原地变成转圈；输入框 → 框内右侧一个转圈。
+    // 不再在控件左边外挂一个节点——那会让"保存中"的提示离开用户正在看的那个控件，
+    // 而且控件会左右跳一下。
+    h('div', { key: 'ctrl', style: S.setCtrl }, hint, control),
   )
 }
 
 /**
  * 一个转圈。
  *
- * ## 为什么用内联 `style` 里的 `animation` 而不是 `<style>` 块
+ * ## 为什么用 `animateTransform` 而不是 CSS 动画
  *
  * CSS `@keyframes` 必须写在样式表里，而这个客户端插件的产物是
  * `window.__ModuleLoader__.load({...})` 的一个工厂函数——没有 CSS 入口，
  * 也没有地方注入 `<style>`（硬插 `document.head` 会在 HMR 时重复注入、
  * 而且清理不干净）。
  *
- * 所以用 `animation` 的**简写加上一个不存在的 keyframes 名**是不行的。
- * 这里换个办法：`@keyframes` 的定义也走内联 `<svg>` 的 `<animateTransform>`——
- * SMIL 动画不依赖 CSS，`<animateTransform type="rotate">` 在 Chromium 里是原生的。
+ * 所以这里用内联 `<svg>` + `<animateTransform type="rotate">`——
+ * SMIL 动画不依赖 CSS，在 Chromium 里是原生的。
+ * 代价：SMIL 是较老的规范；但一个纯装饰的小转圈不值得为此去动 `document.head`。
  *
- * 代价：SMIL 是较老的规范；但这条用它**正好**——一个纯装饰的小转圈，
- * 不值得为它去动 `document.head`。
+ * ## 两个用法（2026-12-11）
+ *
+ * - `size`：像素边长。滑块里用 14（正好盖住圆点），输入框里用 13。
+ * - `tone: 'onKnob'`：画在**滑块内部**时用。滑块的底是品牌色或灰，
+ *   转圈的底色环要在那上面看得见，所以换成半透明白，别用中性灰（那会糊成一片）。
+ *
+ * @param props.size 边长（默认 12）
+ * @param props.tone `onKnob` = 画在滑块里
  */
-function Spinner(): unknown {
+function Spinner(props: { size?: number; tone?: 'onKnob' } = {}): unknown {
+  const size = props.size ?? 12
+  const onKnob = props.tone === 'onKnob'
+  const center = size / 2
   return h(
     'svg',
-    { width: 12, height: 12, viewBox: '0 0 12 12', style: { flex: '0 0 auto', display: 'block' } },
+    {
+      width: size,
+      height: size,
+      viewBox: `0 0 ${size} ${size}`,
+      style: { flex: '0 0 auto', display: 'block' },
+    },
     h('circle', {
-      cx: 6,
-      cy: 6,
-      r: 4.5,
+      cx: center,
+      cy: center,
+      r: center - 1.5,
       fill: 'none',
-      stroke: 'var(--dsw-alias-border-l2, rgba(0,0,0,0.18))',
+      // 底环：滑块里用半透明白，框里用中性灰
+      stroke: onKnob
+        ? 'rgba(255, 255, 255, 0.45)'
+        : 'var(--dsw-alias-border-l2, rgba(0,0,0,0.18))',
       strokeWidth: 1.5,
     }),
     h(
       'circle',
       {
-        cx: 6,
-        cy: 6,
-        r: 4.5,
+        cx: center,
+        cy: center,
+        r: center - 1.5,
         fill: 'none',
-        stroke: 'var(--dsw-alias-brand-primary, rgba(90,120,255,0.9))',
+        // 转的那一弧：滑块里用白色（在品牌色/灰底上最清楚），框里用品牌色
+        stroke: onKnob ? '#fff' : 'var(--dsw-alias-brand-primary, rgba(90,120,255,0.9))',
         strokeWidth: 1.5,
         strokeLinecap: 'round',
-        strokeDasharray: '7 22',
+        strokeDasharray: `${(center - 1.5) * 1.55} ${(center - 1.5) * 5.15}`,
       },
       h('animateTransform', {
         attributeName: 'transform',
         type: 'rotate',
-        from: '0 6 6',
-        to: '360 6 6',
+        from: `0 ${center} ${center}`,
+        to: `360 ${center} ${center}`,
         dur: '0.7s',
         repeatCount: 'indefinite',
       }),
