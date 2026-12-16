@@ -23,6 +23,7 @@ import {
   makeSettingsFace,
   methodOfPath,
   entryIdCandidates,
+  fenceWith,
   ownEntryId,
   registerSettingsBridge,
   resolveSettingsNamespace,
@@ -774,4 +775,70 @@ test('configCatalog：数字字段的 min/max 一起带出来（界面上要用�
   for (const field of withBounds) {
     if (field.min !== undefined && field.max !== undefined) assert.ok(field.min <= field.max, `${field.key} 的 min 比 max 大`)
   }
+})
+
+/* ───────────────── 0.3.0：Connection 围栏从 requestRejection 换成 admit ───────────────── */
+
+test('0.3.0 围栏：admit 返回 { rejection } 是拒绝，返回 { peer } 才是放行', () => {
+  // v0.2.2-rc.2 的迁移指南：「Connection 移除 … requestRejection … 使用 admit 替代」。
+  // 0.3.0 的 admit 判据和旧的完全不一样：
+  //   拒绝 → { rejection: 401 | 403 | 503 }
+  //   放行 → { peer }（一个带 principal 的对象）
+  // 用旧判据（"返回值是 undefined 才放行"）套上去，所有请求都会被拒；
+  // 用"返回对象就是拒"也会把所有请求拒掉（{ peer } 也是对象）。所以按 `rejection` 这个键判。
+  const connection = {
+    admit: (req) => (req.trusted === true ? { peer: { principal: { kind: 'owner' } } } : { rejection: 403 }),
+  }
+  const fence = fenceWith(connection)
+  assert.equal(fence({ trusted: true }), true, '有 peer 要放行')
+  assert.equal(fence({ trusted: false }), false, '有 rejection 是拒绝')
+})
+
+test('0.3.0 围栏：admit 抛错时不放行（fail closed）', () => {
+  const fence = fenceWith({ admit: () => { throw new Error('炸了') } })
+  assert.equal(fence({}), false)
+})
+
+test('0.3.0 围栏：只有 admit 没有 requestRejection 也能注册路由，并且带 auth: anonymous', async () => {
+  const routes = []
+  const settings = fakeSettings({ value: { gain: 3 }, revision: 1 })
+  const ctx = {
+    logger: { warn() {}, info() {} },
+    loader: { entries: () => [{ options: { name: MIND_PACKAGE_NAME, id: 'mind' }, fiber: {} }] },
+    fiber: {},
+    effect: (callback) => callback(),
+    inject(names, register) {
+      const available = {
+        settings,
+        webServer: { register: (spec) => routes.push(spec) },
+        connection: { admit: (req) => (req.trusted === true ? { peer: {} } : { rejection: 403 }) },
+        // 0.3.0：connection.admit 内部要读 connection.authentication，
+        // cordis 只允许在同一次注入里访问服务；没有它 `admit` 会抛
+        // `cannot get property "connection.authentication" without inject`。
+        'connection.authentication': {},
+      }
+      if (names.every((name) => available[name] !== undefined)) register({ get: (n) => available[n], effect: ctx.effect })
+      return () => {}
+    },
+  }
+  registerSettingsBridge(ctx)
+
+  assert.equal(routes.length, 1, '0.3.0 的 connection 没有 requestRejection 了，围栏检查不能因此跳过注册')
+  assert.equal(routes[0].auth, 'anonymous', '0.3.0 起路由默认 required，要显式声明 anonymous（挡人的事我们自己用 admit 做）')
+
+  const read = async (req) => {
+    const res = fakeRes()
+    await routes[0].handler(req, res)
+    await new Promise((resolve) => setImmediate(resolve))
+    return res.seen.status
+  }
+  assert.equal(await read({ ...fakeReq(), trusted: false }), 403)
+  assert.equal(await read({ ...fakeReq(), trusted: true }), 200)
+})
+
+test('旧宿主（只有 requestRejection）仍然认得', () => {
+  // 向下兼容不该为了新版本被拆掉：有人还跑 0.2.x。
+  const fence = fenceWith({ requestRejection: (req) => (req.trusted === true ? undefined : new Error('拒')) })
+  assert.equal(fence({ trusted: true }), true)
+  assert.equal(fence({ trusted: false }), false)
 })

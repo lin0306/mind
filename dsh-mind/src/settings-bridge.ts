@@ -16,7 +16,8 @@
  * - 命名空间 = **loader entry 的 id**（不是包名，也不是 `Config` 的名字）；
  * - 读：`settings.describe({ redactSecrets: true })` → 找到 `ns` 那一条的 `{ value, revision }`；
  * - 写：`await settings.update(ns, patch, expectedRevision)`（版本对不上会抛冲突错）；
- * - 围栏：`ctx.connection.requestRejection(req) === undefined` 才算可信请求。
+ * - 围栏：0.3.0 起用 `ctx.connection.admit(req)`（`{ rejection }` 即拒绝）；0.2.x 用
+ *   `ctx.connection.requestRejection(req) === undefined`。两种都认（见 `fenceWith`）。
  *
  * ## 三条自己定的规矩（写进注释，免得以后被"简化"掉）
  *
@@ -785,7 +786,14 @@ export async function handleSettingsRequest(req: unknown, res: unknown, deps: Se
   if (!trusted) {
     // 2026-12-04：这个功能在真机上"点了没反应"，而失败点分散在四层里。
     // 路由这一层必须留痕，否则分不清"客户端没发"和"宿主拒了"。
-    logger.warn(`[设置路由] 403 拒绝：${String((request as { url?: unknown }).url ?? '?')}`)
+    // 2026-12-16：带上 host / origin / sec-fetch-site——`admit` 的可信性检查看这三个，
+    // 0.3.0 里拒了 403 却看不出是哪个字段不对（不能只留 URL 一句）。
+    const rawHeaders = (request as { headers?: Record<string, unknown> }).headers
+    logger.warn(
+      `[设置路由] 403 拒绝：${String((request as { url?: unknown }).url ?? '?')}` +
+        `｜host=${String(rawHeaders?.host ?? '无')}｜origin=${String(rawHeaders?.origin ?? '无')}` +
+        `｜sec-fetch-site=${String(rawHeaders?.['sec-fetch-site'] ?? '无')}`,
+    )
     reply(403, { ok: false, error: { code: 'forbidden', message: '这条路由只对本机可信连接开放。' } })
     return
   }
@@ -826,23 +834,76 @@ export async function handleSettingsRequest(req: unknown, res: unknown, deps: Se
 
 /** 宿主网页服务的最小形状。 */
 export interface WebServerServiceLike {
-  register: (spec: { kind: 'prefix'; path: string; handler: (req: unknown, res: unknown) => unknown }) => unknown
+  register: (spec: {
+    kind: 'prefix'
+    path: string
+    handler: (req: unknown, res: unknown) => unknown
+    /**
+     * 0.3.0 起路由必须显式声明准入策略（默认 `required`）。
+     *
+     * 我们声明 `anonymous`，然后**自己**用 `connection.admit` 把门——
+     * 这是 `dsh-better-sidebar` 在 0.3.0 上的写法，也是我们原本的意图：
+     * 围栏规则只写在一处（`fenceWith`），不依赖宿主的默认值。
+     */
+    auth?: 'anonymous' | 'required' | 'deny'
+  }) => unknown
 }
 
-/** 连接围栏的最小形状。 */
+/**
+ * 连接围栏的最小形状。
+ *
+ * 0.3.0 把 `requestRejection(req)` 换成了 `admit(req)`（v0.2.2-rc.2 的迁移指南：
+ * 「Connection 移除 … `requestRejection` … 使用 `admit` 替代 `requestRejection`」）。
+ * 两个都留着，是为了同一份代码还能跑旧宿主。
+ */
 export interface ConnectionServiceLike {
-  requestRejection: (req: unknown) => unknown
+  admit?: (req: unknown) => unknown
+  requestRejection?: (req: unknown) => unknown
 }
 
-function fenceWith(connection: ConnectionServiceLike): (req: unknown) => boolean {
-  return (req) => {
-    try {
-      return connection.requestRejection(req) === undefined
-    } catch {
-      // 围栏自己出错 = 判不了可信 = 不放行（fail closed）
-      return false
+/**
+ * 声明式准入策略：把 `connection` 的裁决读成"放行 / 拒绝"。
+ *
+ * - 0.3.0 `admit`：拒绝时返回 `{ rejection: 401 | 403 | 503 }`；放行时返回 `{ peer }`。
+ * - 0.2.x `requestRejection`：拒绝时返回错误对象，放行返回 `undefined`。
+ *
+ * 两个判据不一样，但都只有"是不是拒绝"这一件事要判断——
+ * 别把 `{ peer }` 当拒绝（那会把所有正常请求挡在门外）。
+ */
+export function fenceWith(connection: ConnectionServiceLike): (req: unknown) => boolean {
+  const admit = connection.admit
+  if (typeof admit === 'function') {
+    return (req) => {
+      try {
+        const verdict = admit.call(connection, req)
+        if (verdict !== null && typeof verdict === 'object' && 'rejection' in verdict) {
+          // 诊断：0.3.0 的 admit 拒绝会写明码（401 认证没过 / 403 来源不对 / 503 认证不可用）。
+          // 不写出来就只剩一句"403"，得把三层全猜一遍（2026-12-16 就是这么查的）。
+          logger.warn(`[围栏] admit 拒绝：${JSON.stringify(verdict)}`)
+          return false
+        }
+        return true
+      } catch (error) {
+        // 围栏自己出错 = 判不了可信 = 不放行（fail closed）。
+        // **但必须留痕**：2026-12-16 这里静默 catch 掉一个异常，
+        // 表现是 403 却没有任何线索（查了三轮才想到要打这句）。
+        logger.warn(`[围栏] admit 抛错：${error instanceof Error ? error.message : String(error)}`)
+        return false
+      }
     }
   }
+  const legacy = connection.requestRejection
+  if (typeof legacy === 'function') {
+    return (req) => {
+      try {
+        return legacy.call(connection, req) === undefined
+      } catch {
+        return false
+      }
+    }
+  }
+  // 两个都没有：判不了，一律拒绝（宁可设置页不可用，也不开无人把守的门）。
+  return () => false
 }
 
 /**
@@ -994,24 +1055,36 @@ export function registerSettingsBridge(ctx: MindContext, persona?: PersonaBridge
   })
 
   // ② 网页服务 + 连接围栏：**两个都在**才注册路由
+  /** 路由只注册一次：两路注入（带/不带 `connection.authentication`）可能都会叫醒我们。 */
+  let mounted = false
   const mount = (scope: MindContext): void => {
+    if (mounted) return
     const webServer = serviceVia<WebServerServiceLike>(scope, 'webServer')
     const connection = serviceVia<ConnectionServiceLike>(scope, 'connection')
     if (webServer === undefined || typeof webServer.register !== 'function') {
       warn(ctx, '[dsh-mind] 这台宿主没有 webServer：设置页读不到值（页面会如实说明）')
       return
     }
-    if (connection === undefined || typeof connection.requestRejection !== 'function') {
+    if (
+      connection === undefined ||
+      (typeof connection.admit !== 'function' && typeof connection.requestRejection !== 'function')
+    ) {
       // 这是**写入口**：围栏服务缺失就不注册。宁可设置页不可用，也不开一条没人把守的门。
+      // 2026-12-16：0.3.0 的 `connection` 没有 `requestRejection` 了（换成了 `admit`）——
+      // 只认旧名字的话这里会静默 return，路由不注册，客户端收到 SPA 回退的 405。
       warn(ctx, '[dsh-mind] 这台宿主没有 connection 围栏：设置路由不注册')
       return
     }
+    mounted = true
     const deps: SettingsRouteDeps = { api, fence: fenceWith(connection) }
-    const register = (): void => {
+    const register = (): unknown => {
       try {
-        webServer.register({
+        // 0.3.0 起路由默认 `required`，要显式声明 `anonymous` 才不经过宿主认证；
+        // 我们自己用 `connection.admit` 把门（见 `fenceWith`），策略只写一处。
+        return webServer.register({
           kind: 'prefix',
           path: SETTINGS_ROUTE_PREFIX,
+          auth: 'anonymous',
           handler: (req, res) => {
             // 路由的返回值我们不关心；**必须**把 rejection 吃掉，否则宿主会看到一个未处理的 promise
             void handleSettingsRequest(req, res, deps)
@@ -1019,6 +1092,7 @@ export function registerSettingsBridge(ctx: MindContext, persona?: PersonaBridge
         })
       } catch (error) {
         warn(ctx, '[dsh-mind] 注册设置路由失败', error)
+        return undefined
       }
     }
     try {
@@ -1030,8 +1104,27 @@ export function registerSettingsBridge(ctx: MindContext, persona?: PersonaBridge
   }
 
   const inject = ctx.inject
-  if (typeof inject === 'function') inject.call(ctx, ['webServer', 'connection'], mount)
-  else mount(ctx)
+  if (typeof inject === 'function') {
+    /**
+     * 0.3.0：`connection.admit` 内部要读 `connection.authentication`，
+     * 而 cordis 只允许在**同一次注入**里访问服务——否则抛
+     * `cannot get property "connection.authentication" without inject`（2026-12-16 真机抓到的）。
+     *
+     * 所以把 `connection.authentication` 也放进注入名单；`dsh-better-sidebar` 在 0.3.0 上
+     * 就是先 `ctx.inject(['connection.authentication'], …)` 再取 `connection.admit` 的。
+     */
+    inject.call(ctx, ['webServer', 'connection', 'connection.authentication'], mount)
+    /**
+     * 旧宿主没有 `connection.authentication`：那条注入永不触发，
+     * 所以再挂一路只含两件套的——**但只在 `admit` 不存在时**才真正 mount
+     * （有 `admit` 就说明走第一路；两路都 mount 会重复注册路由而抛错）。
+     */
+    inject.call(ctx, ['webServer', 'connection'], (scope: MindContext) => {
+      const connection = serviceVia<ConnectionServiceLike>(scope, 'connection')
+      if (connection !== undefined && typeof connection.admit === 'function') return
+      mount(scope)
+    })
+  } else mount(ctx)
 
   // 交出一个只读的 face 取用口：`resetConfig` 需要拿到当前 revision
   // （设置服务用 revision 做乐观锁，不带的话宿主可能拒掉这次重置）。

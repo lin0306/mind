@@ -87,6 +87,7 @@ export {
   RouteFailure,
   createSettingsApi,
   entryIdCandidates,
+  fenceWith,
   handleSettingsRequest,
   isSettingsConflict,
   makeSettingsFace,
