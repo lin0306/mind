@@ -383,112 +383,76 @@ function emotionColor(word: string): string {
 }
 
 /**
- * 情绪雷达：只画**此刻有数据的轴**，离中心越远就是它有多强（0–1）。
+ * 雷达图：人设六轴与「此刻」的情绪动态轴共用这一张。
  *
- * ## 为什么从环改成雷达（2026-12-17 用户要求）
+ * ## 为什么合成一份（2026-12-18 用户问）
  *
- * 用户：「心念的此刻，换成雷达图感觉效果会好一点，这个圆环，怎么看都感觉怪怪的」。
+ * 用户：「你这用的是同一个组件吗，怎么两边的样式完全不一样，不能抽成一个组件？」
+ * ——之前确实不是：人设是 360×300 的六轴 `RadarChart`，情绪是另写的 `EmotionRadar`，
+ * 画布、字号、粗细、点大小都是各写各的。现在图只画一次，两边只有**数据上的差别**：
  *
- * 环图的根本毛病是**它在暗示一个不存在的整体**：一整圈被切成几块，
- * 每一块的角度就是它在总和里的占比。可情绪强度从来不是"一口蛋糕"——
- * 0.42 的委屈配 0.10 的无聊，没人会说"委屈占了八成"。旧版只画在场的、
- * 把分母改成在场之和，但这层饼图暗示还在读者眼里（"怎么看都怪"多半就来自这里）。
+ * - `baseline`：人设画出厂 0.5 虚线；情绪没有出厂线（静息是 0），不传不画；
+ * - `note`：轴名下面那行小字（"偏短"这类），情绪不传；
+ * - `color`：顶点颜色，情绪传每个词的固定色，人设不传就是主色；
+ * - `tip`：悬浮说明，谁有谁传；
+ * - 轴数：人设固定 6 根；情绪是**动态轴**——只画此刻有数据的词（在 points 里），
+ *   顺序按内核词表；轴数会变。
  *
- * 雷达不编比例：**每根轴是一个独立的 0–1 刻度**，半径就是强度。
- * 形状一眼能看出"哪几根刺长出来了"；颜色固定（同一个词永远同一种颜色），
- * 两次看之间可以直接比对。
+ * 轴数少于 3 时多边形网格会退化（1 个点 / 2 点共线），网格改用同心圆。
+ * 轴名一律「名字 + 数值」；名字最多 14 根，字号随轴数压小，免得相邻撞在一起。
  *
- * ## 动态轴（2026-12-17 第二次改）
- *
- * 用户：「这个雷达图是动态的，如果此刻没有某个轴的数据，这个轴应该是不显示的」。
- *
- * 所以轴不是词表的 14 根，而是**此刻还亮着的那些**：只有 `props.points` 里有的词
- * 才画轴线 / 顶点 / 名字。有没有数据以投影给的点为准（内核已按 `emotionFloor` 筛过），
- * 面板不自己定第二道门槛（旧版写死 `>= 0.02` 就是第二份真相）。
- *
- * 轴数会变：3 根以上时网格是 n 边形；1–2 根时多边形会退化（1 个点 / 2 点共线），
- * 网格改用同心圆，且不补任何空轴。子集按词表顺序排，方向尽量稳。
- *
- * ## 和人设那块六轴雷达的区别
- *
- * 人设的轴有"出厂 0.5"这条虚线；情绪没有出厂线（静息就是 0），
- * 所以这里不画虚线，只画四层网格（0.25 / 0.5 / 0.75 / 1.0）当参照。
- * 数值直接印在轴名后面（和人设那块一个格式，例如「好奇 0.18」）；
- * 名字多了（最多 14 根）字号会跟着压小，免得相邻两个撞在一起。
+ * 历史：情绪那头 2026-12-17 从环图换成雷达（环图把各自独立的 0–1 强度画成了占比，
+ * 等于暗示一个不存在的总和），12-17 改成动态轴，12-18 轴名带数值；现在并进这一份。
  */
-function EmotionRadar(props: {
-  words: string[]
-  points: {
-    word: string
-    strength: number
-    inner?: string
-    because?: string
-    count?: number
-    lastAt?: number
-  }[]
-}): unknown {
-  // 440×400：名字 + 数值要围一圈，得比人设那块 360×300 多留些边。
-  // 卡片宽度约 340 时缩放 0.77 左右，名字大约 11px——看得清，不挤。
+interface RadarAxis {
+  label: string
+  value: number
+  /** 轴名下面那行小字（人设的"偏短"）；没有就不画。 */
+  note?: string
+  /** 顶点颜色；缺省主色。 */
+  color?: string
+  /** 悬浮说明。 */
+  tip?: string[]
+}
+
+function RadarChart(props: { axes: RadarAxis[]; baseline?: number }): unknown {
+  // 440×400：名字 + 数值要围一圈；卡片宽度约 340 时缩放 0.77 左右，名字约 11px。
   const w = 440
   const hgt = 400
   const cx = w / 2
   const cy = hgt / 2
   const rMax = 124
-  // 名字挂在轴端外面：太近会压到网格，太远会被卡片裁掉。
-  const labelR = rMax + 20
-  const byWord = new Map(props.points.map((point) => [point.word, point]))
+  // 名字挂在轴端外侧：太近会压到网格，太远会被卡片裁掉。
+  // +26 而不是 +20：人设的第二行小字要落在最外圈网格的上方，不然会压到顶点。
+  const labelR = rMax + 26
+  const axes = props.axes
+  if (axes.length === 0) return null
+  const n = axes.length
   const clamp01 = (value: number): number => Math.max(0, Math.min(1, Number.isFinite(value) ? value : 0))
-  const strengthOf = (word: string): number => clamp01(byWord.get(word)?.strength ?? 0)
-  // 词表全序优先（子集按词表顺序排，方向尽量稳）；词表缺省时退回点的顺序。
-  const wordOrder = props.words.length > 0 ? props.words : props.points.map((point) => point.word)
-  // 有没有数据以 points 为准：不在 points 里 = 此刻没点起来 = 这根轴不画。
-  const words = wordOrder.filter((word) => byWord.has(word))
-  if (words.length === 0) return null
-  const axes = Math.max(1, words.length)
   /**
-   * 轴名后面直接跟数值（和人设那块一个格式）。名字一多同样的字号会撞：
-   * 「轴名 0.18」宽约 4.5×字号，标签圈上相邻轴的弧距约 2π×144/n ≈ 905/n；
-   * 留两成余量 → 字号上限约 161/n（14 根时 11，8 根以内仍是 14）。
+   * 轴名后面直接跟数值（两处同一个格式）。名字一多同样的字号会撞：
+   * 「轴名 0.18」宽约 4.5×字号，标签圈上相邻轴的弧距约 2π×150/n；
+   * 留两成余量 → 字号上限约 167/n（14 根时 11，11 根以内仍是 14）。
    */
-  const labelSize = Math.max(11, Math.min(14, Math.floor(161 / axes)))
+  const labelSize = Math.max(11, Math.min(14, Math.floor(167 / n)))
   // 少于 3 根轴时多边形网格会退化，所以网格改用圆形（见下面）。
-  const polygonGrid = words.length >= 3
-  const angleOf = (index: number): number => -Math.PI / 2 + (Math.PI * 2 * index) / axes
+  const polygonGrid = n >= 3
+  const angleOf = (index: number): number => -Math.PI / 2 + (Math.PI * 2 * index) / n
   const pointAt = (index: number, value: number): [number, number] => {
-    const radius = rMax * value
+    const radius = rMax * clamp01(value)
     return [cx + radius * Math.cos(angleOf(index)), cy + radius * Math.sin(angleOf(index))]
   }
   const polygonOf = (values: number[]): string =>
     values.map((value, index) => pointAt(index, value).map((v) => v.toFixed(1)).join(',')).join(' ')
 
-  /**
-   * 一个词的说明文字。顶点与名字**共用同一份**——
-   * 用户明确说过"悬浮在文字上没有任何显示"，所以两处都要挂同一组说明。
-   */
-  const linesOf = (word: string): string[] => {
-    const point = byWord.get(word)
-    const strength = strengthOf(word)
-    return [
-      `${word}　强度 ${strength.toFixed(2)}（0–1）`,
-      point?.inner === undefined || point.inner === '' ? '' : point.inner,
-      point?.because === undefined || point.because === ''
-        ? '为什么这么高：这一条是升级前点起来的，当时没记下缘由。'
-        : `为什么这么高：最近一次是「${point.because}」。`,
-      point === undefined
-        ? ''
-        : `这一段被点起过 ${point.count ?? 0} 次${point.lastAt === undefined ? '' : `，最近一次 ${hhmm(point.lastAt)}`}。`,
-    ].filter((line): line is string => line !== '')
-  }
-
   const parts: unknown[] = []
-  // 四层网格 + 每根轴一条细线：给"0.42 大概在哪"一个参照。
-  // 3 根以上是 n 边形；1–2 根时多边形退化（1 个点 / 2 点共线），改用同心圆。
+  // 四层网格 + 每根轴一条细线：给"0.62 大概在哪"一个参照。
   for (const level of [0.25, 0.5, 0.75, 1]) {
     parts.push(
       polygonGrid
         ? h('polygon', {
             key: `g${level}`,
-            points: polygonOf(words.map(() => level)),
+            points: polygonOf(axes.map(() => level)),
             fill: 'none',
             stroke: 'rgba(140,140,150,0.18)',
             strokeWidth: 1,
@@ -504,65 +468,91 @@ function EmotionRadar(props: {
           }),
     )
   }
-  words.forEach((_, index) => {
+  axes.forEach((_, index) => {
     const [x, y] = pointAt(index, 1)
     parts.push(
-      h('line', {
-        key: `sp${index}`,
-        x1: cx,
-        y1: cy,
-        x2: x,
-        y2: y,
-        stroke: 'rgba(140,140,150,0.22)',
-        strokeWidth: 1,
-      }),
+      h('line', { key: `sp${index}`, x1: cx, y1: cy, x2: x, y2: y, stroke: 'rgba(140,140,150,0.22)', strokeWidth: 1 }),
     )
   })
-  // 此刻的形状：顶点用各情绪的固定色（同一个词永远同一种颜色）。
-  // 3 根以上连成闭合多边形；2 根时是一条线；1 根时只有一个点（不硬凑形状）。
-  if (words.length >= 3) {
+  // 出厂基线：人设六根轴都是 0.5；情绪没有基线（静息就是 0），所以这是可选的。
+  const baseline = props.baseline
+  if (baseline !== undefined && polygonGrid) {
+    parts.push(
+      h('polygon', {
+        key: 'base',
+        points: polygonOf(axes.map(() => baseline)),
+        fill: 'none',
+        stroke: 'rgba(140,140,150,0.5)',
+        strokeWidth: 1,
+        strokeDasharray: '4 3',
+      }),
+    )
+  }
+  // 当前值：3 根以上连成闭合多边形；2 根时是一条线；1 根时只有一个点（不硬凑形状）。
+  if (n >= 3) {
     parts.push(
       h('polygon', {
         key: 'now',
-        points: polygonOf(words.map(strengthOf)),
-        fill: 'rgba(90,120,200,0.14)',
+        points: polygonOf(axes.map((axis) => axis.value)),
+        fill: 'rgba(90,120,200,0.16)',
         stroke: '#5A78C8',
         strokeWidth: 1.8,
       }),
     )
-  } else if (words.length === 2) {
-    const [x1, y1] = pointAt(0, strengthOf(words[0] ?? ''))
-    const [x2, y2] = pointAt(1, strengthOf(words[1] ?? ''))
+  } else if (n === 2) {
+    const [x1, y1] = pointAt(0, axes[0]?.value ?? 0)
+    const [x2, y2] = pointAt(1, axes[1]?.value ?? 0)
     parts.push(h('line', { key: 'now', x1, y1, x2, y2, stroke: '#5A78C8', strokeWidth: 1.8 }))
   }
-  const hoverRadius = 12
-  words.forEach((word, index) => {
-    const strength = strengthOf(word)
-    const hover = hoverTip(linesOf(word))
-    const [x, y] = pointAt(index, strength)
-    parts.push(h('circle', { key: `d${index}`, cx: x, cy: y, r: 4, fill: emotionColor(word), ...hover }))
-    // 透明热区：4px 的圆点几乎没有可点面积（人设那块踩过这坑）。热区跟着顶点走。
-    parts.push(h('circle', { key: `h${index}`, cx: x, cy: y, r: hoverRadius, fill: 'transparent', ...hover }))
-    // 名字挂在轴端外侧。只有有数据的词才有轴，所以不需要淡色处理。
+  axes.forEach((axis, index) => {
+    const hover = axis.tip === undefined ? {} : hoverTip(axis.tip)
+    const [x, y] = pointAt(index, axis.value)
+    parts.push(h('circle', { key: `d${index}`, cx: x, cy: y, r: 4.5, fill: axis.color ?? '#5A78C8', ...hover }))
+    // 透明热区：4.5px 的圆点几乎没有可点面积（用户原话：「右侧这个人设，也没有任何显示」）。
+    parts.push(h('circle', { key: `h${index}`, cx: x, cy: y, r: 12, fill: 'transparent', ...hover }))
+    // 标签摆在轴端外侧；数值直接跟着标签——雷达读不出精确值，只能靠文字补。
     const [ex, ey] = pointAt(index, 1)
     const dx = (ex - cx) / rMax
     const dy = (ey - cy) / rMax
+    const anchor = Math.abs(dx) < 0.2 ? 'middle' : dx > 0 ? 'start' : 'end'
+    const labelX = cx + dx * labelR
+    const labelY = cy + dy * labelR + 4
     parts.push(
       h(
         'text',
         {
           key: `l${index}`,
-          x: cx + dx * labelR,
-          y: cy + dy * labelR + 4,
+          x: labelX,
+          y: labelY,
           fontSize: labelSize,
-          fontWeight: 600,
+          fontWeight: 500,
           fill: '#4b5563',
-          textAnchor: Math.abs(dx) < 0.35 ? 'middle' : dx > 0 ? 'start' : 'end',
+          textAnchor: anchor,
+          // 轴端文字也是悬浮热区：文字比圆点大得多，最容易命中
           ...hover,
         },
-        `${word} ${strength.toFixed(2)}`,
+        `${axis.label} ${axis.value.toFixed(2)}`,
       ),
     )
+    // 第二行写"这一档是什么样"（偏长 / 偏冷 / 偏铺垫 / 只答所问）：
+    // 光有 0.30 这种数字，读者没法判断它是多是少。情绪没有这一行。
+    if (axis.note !== undefined) {
+      parts.push(
+        h(
+          'text',
+          {
+            key: `n${index}`,
+            x: labelX,
+            y: labelY + 18,
+            fontSize: Math.max(10, labelSize - 2),
+            fill: '#9ca3af',
+            textAnchor: anchor,
+            ...hover,
+          },
+          axis.note,
+        ),
+      )
+    }
   })
 
   // 外面套一层 `aspect-ratio` 容器：它的高度由宽度和这个比例算出来，
@@ -570,7 +560,7 @@ function EmotionRadar(props: {
   // 宿主里没按 viewBox 换算，结果图只渲染出 430×260、四周全是空白。
   return h(
     'div',
-    { key: 'emotion-radar', style: { width: '100%', aspectRatio: `${w} / ${hgt}`, margin: '2px 0 4px' } },
+    { key: 'radar', style: { width: '100%', aspectRatio: `${w} / ${hgt}`, margin: '2px 0 4px' } },
     h(
       'svg',
       {
@@ -584,131 +574,47 @@ function EmotionRadar(props: {
 }
 
 /**
- * 三角雷达：三个轴都是 0–1 的独立刻度，画两层——**出厂基线（0.5 的正三角，灰虚线）**与**当前值**。
+ * 把「此刻」的情绪投影转成雷达的轴：只留**此刻有数据的词**（在 points 里），
+ * 顺序按内核词表全序（词表缺省时退回点的顺序），每根轴带自己的固定色与悬浮说明。
  *
- * 雷达只在这"固定少数几轴"的场合成立。拿它画 14 个情绪会变成蜘蛛网，
- * 而且闭合多边形会让相邻的词看着"有关联"，那是误导。
+ * 有没有数据以投影给的点为准（内核已按 emotionFloor 筛过），面板不自己定第二道门槛。
+ * 这里只负责准备数据，画图交给上面的 `RadarChart`（和人设共用）。
  */
-function RadarChart(props: {
-  axes: { label: string; value: number; note?: string; tip?: string[] }[]
-}): unknown {
-  // 画布比圆大一圈：轴端外侧要放"名字 + 数值"，太小的话左右两个标签会出界。
-  // 2026-11-24 整体缩小（用户："图表的样式，太大了"）：原来 500×380 在这张卡里占掉半屏，
-  // 六根轴的信息量撑不起这么多地方。现在 360×300，一眼看完。
-  const w = 360
-  const hgt = 300
-  const cx = w / 2
-  const cy = hgt / 2 + 6
-  const rMax = 96
-  const n = Math.max(3, props.axes.length)
-  const angle = (index: number): number => -Math.PI / 2 + (Math.PI * 2 * index) / n
-  const pt = (index: number, value: number): [number, number] => {
-    const r = rMax * Math.max(0, Math.min(1, Number.isFinite(value) ? value : 0))
-    return [cx + r * Math.cos(angle(index)), cy + r * Math.sin(angle(index))]
-  }
-  const poly = (values: number[]): string =>
-    values.map((value, index) => pt(index, value).map((v) => v.toFixed(1)).join(',')).join(' ')
-
-  const parts: unknown[] = []
-  // 三层网格 + 外圈：给"0.62 大概在哪"一个参照
-  for (const level of [0.25, 0.5, 0.75, 1]) {
-    parts.push(
-      h('polygon', {
-        key: `g${level}`,
-        points: poly(props.axes.map(() => level)),
-        fill: 'none',
-        stroke: 'rgba(140,140,150,0.18)',
-        strokeWidth: 1,
-      }),
-    )
-  }
-  props.axes.forEach((_, index) => {
-    const [x, y] = pt(index, 1)
-    parts.push(
-      h('line', { key: `sp${index}`, x1: cx, y1: cy, x2: x, y2: y, stroke: 'rgba(140,140,150,0.22)', strokeWidth: 1 }),
-    )
-  })
-  // 出厂基线：三个轴都是 0.5
-  parts.push(
-    h('polygon', {
-      key: 'base',
-      points: poly(props.axes.map(() => 0.5)),
-      fill: 'none',
-      stroke: 'rgba(140,140,150,0.5)',
-      strokeWidth: 1,
-      strokeDasharray: '4 3',
-    }),
-  )
-  parts.push(
-    h('polygon', {
-      key: 'now',
-      points: poly(props.axes.map((axis) => axis.value)),
-      fill: 'rgba(90,120,200,0.16)',
-      stroke: '#5A78C8',
-      strokeWidth: 1.8,
-    }),
-  )
-  props.axes.forEach((axis, index) => {
-    const [x, y] = pt(index, axis.value)
-    const hover = axis.tip === undefined ? {} : hoverTip(axis.tip)
-    parts.push(h('circle', { key: `d${index}`, cx: x, cy: y, r: 4.5, fill: '#5A78C8', ...hover }))
-    // 3px 的点几乎没有可点面积（用户原话：「右侧这个人设，也没有任何显示」）：
-    // 给顶点套一个透明的 12px 热区，鼠标扫过就有说明。
-    parts.push(h('circle', { key: `h${index}`, cx: x, cy: y, r: 12, fill: 'transparent', ...hover }))
-    // 标签摆到轴端外侧，数值直接跟着标签——雷达读不出精确值，只能靠文字补
-    const [ex, ey] = pt(index, 1)
-    const dx = (ex - cx) / rMax
-    const dy = (ey - cy) / rMax
-    parts.push(
-      h(
-        'text',
-        {
-          key: `l${index}`,
-          x: cx + dx * (rMax + 22),
-          y: cy + dy * (rMax + 22) + 3,
-          fontSize: 15,
-          fill: '#6b7280',
-          textAnchor: Math.abs(dx) < 0.2 ? 'middle' : dx > 0 ? 'start' : 'end',
-          // 轴端文字也是悬浮热区：文字比圆点大得多，最容易命中
-          ...hover,
-        },
-        `${axis.label} ${axis.value.toFixed(2)}`,
-      ),
-    )
-    // 第二行写"这一档是什么样"（偏长 / 偏冷 / 偏铺垫 / 只答所问）：
-    // 光有 0.30 这种数字，读者没法判断它是多是少。
-    if (axis.note !== undefined) {
-      parts.push(
-        h(
-          'text',
-          {
-            key: `n${index}`,
-            x: cx + dx * (rMax + 22),
-            y: cy + dy * (rMax + 22) + 18,
-            fontSize: 12,
-            fill: '#9ca3af',
-            textAnchor: Math.abs(dx) < 0.2 ? 'middle' : dx > 0 ? 'start' : 'end',
-            ...hover,
-          },
-          axis.note,
-        ),
-      )
-    }
-  })
-
-  return h(
-    'div',
-    { key: 'radar', style: { width: '100%', aspectRatio: `${w} / ${hgt}`, margin: '4px 0 6px' } },
-    h(
-      'svg',
-      {
-        viewBox: `0 0 ${w} ${hgt}`,
-        preserveAspectRatio: 'xMidYMid meet',
-        style: { display: 'block', width: '100%', height: '100%' },
-      },
-      ...parts,
-    ),
-  )
+function emotionAxes(
+  words: string[],
+  points: {
+    word: string
+    strength: number
+    inner?: string
+    because?: string
+    count?: number
+    lastAt?: number
+  }[],
+): RadarAxis[] {
+  const byWord = new Map(points.map((point) => [point.word, point]))
+  const clamp01 = (value: number): number => Math.max(0, Math.min(1, Number.isFinite(value) ? value : 0))
+  const wordOrder = words.length > 0 ? words : points.map((point) => point.word)
+  return wordOrder
+    .filter((word) => byWord.has(word))
+    .map((word) => {
+      const point = byWord.get(word)
+      const strength = clamp01(point?.strength ?? 0)
+      return {
+        label: word,
+        value: strength,
+        color: emotionColor(word),
+        tip: [
+          `${word}　强度 ${strength.toFixed(2)}（0–1）`,
+          point?.inner === undefined || point.inner === '' ? '' : point.inner,
+          point?.because === undefined || point.because === ''
+            ? '为什么这么高：这一条是升级前点起来的，当时没记下缘由。'
+            : `为什么这么高：最近一次是「${point.because}」。`,
+          point === undefined
+            ? ''
+            : `这一段被点起过 ${point.count ?? 0} 次${point.lastAt === undefined ? '' : `，最近一次 ${hhmm(point.lastAt)}`}。`,
+        ].filter((line): line is string => line !== ''),
+      }
+    })
 }
 
 /** 时间戳 → `14:32`（不走 toLocaleTimeString：面板不该被运行环境的语言/时区设置改写格式）。 */
@@ -1279,7 +1185,9 @@ function MindPage(props: { sessionId?: string; ctx?: ClientCtx }): unknown {
     //
     // 这里原来是饼图。饼只能表达"份额"，而这些强度各自独立、加起来不等于 1——
     // 画成扇区等于编一份不存在的比例；而且环永远画满，"整体在变弱"这件事根本画不出来。
-    const points = view.emotions.filter((item) => item.strength > 0.01)
+    // 把「此刻」的情绪转成雷达的轴：只含此刻有数据的词（在 points 里存在）；
+    // 一根都没有时显示空状态，和以前一样。
+    const emotionList = emotionAxes(view.emotionWords ?? [], view.emotions)
     const strongest = view.emotions.reduce<{ word: string; strength: number } | null>(
       (best, item) =>
         best === null || item.strength > best.strength ? { word: item.word, strength: item.strength } : best,
@@ -1303,8 +1211,8 @@ function MindPage(props: { sessionId?: string; ctx?: ClientCtx }): unknown {
       ),
       // 2026-11-29：「行动卡」（它在做什么 / 下一步 / 卡在哪）删了——
       // 那三行来自思想层，而思想层整个砍掉（用户裁定：只留人设与记忆两块）。
-      points.length > 0
-        ? h(EmotionRadar, { key: 'emotions', words: view.emotionWords ?? [], points: view.emotions })
+      emotionList.length > 0
+        ? h(RadarChart, { key: 'emotions', axes: emotionList })
         : h('p', { key: 'calm', style: S.sub }, '此刻没有情绪在。'),
       view.mood === undefined
         ? h('p', { key: 'stale', style: S.hint }, STALE_HOST)
@@ -1501,6 +1409,8 @@ function MindPage(props: { sessionId?: string; ctx?: ClientCtx }): unknown {
                 ],
               },
             ],
+            // 人设六轴有出厂线 0.5；情绪那头没有（静息就是 0），所以这个开关是可选的。
+            baseline: 0.5,
           }),
       // 六根轴各管一件不同的事，得写出来——否则看着像几个重复的东西
       voice === undefined
