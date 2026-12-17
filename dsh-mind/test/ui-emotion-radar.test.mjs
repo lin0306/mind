@@ -50,3 +50,21 @@ test('提示文案改成雷达的说法，不再说"环里每一块"', () => {
   assert.match(source, /雷达图：每一根轴是一个情绪，刻度 0–1/)
   assert.ok(!/环里每一块是一个情绪/.test(source), 'TIP_NOW 还是环图的说明')
 })
+
+test('动态轴：没有数据的词不画轴', () => {
+  // 2026-12-17 用户：「这个雷达图是动态的，如果此刻没有某个轴的数据，这个轴应该是不显示的」。
+  // 有数据的判据是 points 里有没有这个词；不在里面的词连轴带名字一起过滤掉。
+  assert.match(source, /const words = wordOrder\.filter\(\(word\) => byWord\.has\(word\)\)/, '没有按 points 过滤轴')
+  assert.match(source, /if \(words\.length === 0\) return null/, '一根轴都没有时没有兜底')
+  // 网格/形状/标签都只遍历过滤后的 words，不再遍历全词表。
+  assert.ok(!/\bprops\.words\.map\(/.test(source), '还有地方直接遍历整张词表')
+  // 面板不再自己定 0.02 的门槛（内核按 emotionFloor 筛过，那是第二份真相）。
+  assert.ok(!/strength >= 0\.02/.test(source), '面板又写死了 0.02 的阈值')
+})
+
+test('轴少时网格不退化：3 根以上用多边形，1–2 根用圆形', () => {
+  assert.match(source, /const polygonGrid = words\.length >= 3/)
+  // 2 根轴时连一条线；1 根时只有点——不补空轴、不硬凑闭合形状。
+  assert.match(source, /words\.length >= 3\) \{/)
+  assert.match(source, /words\.length === 2\) \{/)
+})

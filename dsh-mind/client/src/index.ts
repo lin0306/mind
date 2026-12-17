@@ -383,7 +383,7 @@ function emotionColor(word: string): string {
 }
 
 /**
- * 情绪雷达：14 根固定轴，离中心越远就是它此刻有多强（0–1）。
+ * 情绪雷达：只画**此刻有数据的轴**，离中心越远就是它有多强（0–1）。
  *
  * ## 为什么从环改成雷达（2026-12-17 用户要求）
  *
@@ -395,14 +395,25 @@ function emotionColor(word: string): string {
  * 把分母改成在场之和，但这层饼图暗示还在读者眼里（"怎么看都怪"多半就来自这里）。
  *
  * 雷达不编比例：**每根轴是一个独立的 0–1 刻度**，半径就是强度。
- * 形状一眼能看出"哪几根刺长出来了"；方向与颜色固定（同一个词永远同一根轴、
- * 同一种颜色），所以两次看之间可以直接比对。
+ * 形状一眼能看出"哪几根刺长出来了"；颜色固定（同一个词永远同一种颜色），
+ * 两次看之间可以直接比对。
+ *
+ * ## 动态轴（2026-12-17 第二次改）
+ *
+ * 用户：「这个雷达图是动态的，如果此刻没有某个轴的数据，这个轴应该是不显示的」。
+ *
+ * 所以轴不是词表的 14 根，而是**此刻还亮着的那些**：只有 `props.points` 里有的词
+ * 才画轴线 / 顶点 / 名字。有没有数据以投影给的点为准（内核已按 `emotionFloor` 筛过），
+ * 面板不自己定第二道门槛（旧版写死 `>= 0.02` 就是第二份真相）。
+ *
+ * 轴数会变：3 根以上时网格是 n 边形；1–2 根时多边形会退化（1 个点 / 2 点共线），
+ * 网格改用同心圆，且不补任何空轴。子集按词表顺序排，方向尽量稳。
  *
  * ## 和人设那块六轴雷达的区别
  *
  * 人设的轴有"出厂 0.5"这条虚线；情绪没有出厂线（静息就是 0），
  * 所以这里不画虚线，只画四层网格（0.25 / 0.5 / 0.75 / 1.0）当参照。
- * 也不在名字后面印数字——14 根轴挤不下，精确值靠悬浮（标题里也有最强那个）。
+ * 也不在名字后面印数字——名字一多就挤，精确值靠悬浮（标题里也有最强那个）。
  */
 function EmotionRadar(props: {
   words: string[]
@@ -415,7 +426,7 @@ function EmotionRadar(props: {
     lastAt?: number
   }[]
 }): unknown {
-  // 420×400：14 个名字要围一圈，得比人设那块 360×300 多留些边。
+  // 420×400：名字要围一圈，得比人设那块 360×300 多留些边。
   // 卡片宽度约 340 时缩放 0.8 左右，名字大约 11px——看得清，不挤。
   const w = 420
   const hgt = 400
@@ -427,9 +438,14 @@ function EmotionRadar(props: {
   const byWord = new Map(props.points.map((point) => [point.word, point]))
   const clamp01 = (value: number): number => Math.max(0, Math.min(1, Number.isFinite(value) ? value : 0))
   const strengthOf = (word: string): number => clamp01(byWord.get(word)?.strength ?? 0)
-  // 词表全序优先：0 强度也留一根轴，同一个词永远在同一个方向。
-  const words = props.words.length > 0 ? props.words : props.points.map((point) => point.word)
-  const axes = Math.max(3, words.length)
+  // 词表全序优先（子集按词表顺序排，方向尽量稳）；词表缺省时退回点的顺序。
+  const wordOrder = props.words.length > 0 ? props.words : props.points.map((point) => point.word)
+  // 有没有数据以 points 为准：不在 points 里 = 此刻没点起来 = 这根轴不画。
+  const words = wordOrder.filter((word) => byWord.has(word))
+  if (words.length === 0) return null
+  const axes = Math.max(1, words.length)
+  // 少于 3 根轴时多边形网格会退化，所以网格改用圆形（见下面）。
+  const polygonGrid = words.length >= 3
   const angleOf = (index: number): number => -Math.PI / 2 + (Math.PI * 2 * index) / axes
   const pointAt = (index: number, value: number): [number, number] => {
     const radius = rMax * value
@@ -448,11 +464,9 @@ function EmotionRadar(props: {
     return [
       `${word}　强度 ${strength.toFixed(2)}（0–1）`,
       point?.inner === undefined || point.inner === '' ? '' : point.inner,
-      strength >= 0.02
-        ? point?.because === undefined || point.because === ''
-          ? '为什么这么高：这一条是升级前点起来的，当时没记下缘由。'
-          : `为什么这么高：最近一次是「${point.because}」。`
-        : '这个情绪现在没被点起来。',
+      point?.because === undefined || point.because === ''
+        ? '为什么这么高：这一条是升级前点起来的，当时没记下缘由。'
+        : `为什么这么高：最近一次是「${point.because}」。`,
       point === undefined
         ? ''
         : `这一段被点起过 ${point.count ?? 0} 次${point.lastAt === undefined ? '' : `，最近一次 ${hhmm(point.lastAt)}`}。`,
@@ -461,15 +475,26 @@ function EmotionRadar(props: {
 
   const parts: unknown[] = []
   // 四层网格 + 每根轴一条细线：给"0.42 大概在哪"一个参照。
+  // 3 根以上是 n 边形；1–2 根时多边形退化（1 个点 / 2 点共线），改用同心圆。
   for (const level of [0.25, 0.5, 0.75, 1]) {
     parts.push(
-      h('polygon', {
-        key: `g${level}`,
-        points: polygonOf(words.map(() => level)),
-        fill: 'none',
-        stroke: 'rgba(140,140,150,0.18)',
-        strokeWidth: 1,
-      }),
+      polygonGrid
+        ? h('polygon', {
+            key: `g${level}`,
+            points: polygonOf(words.map(() => level)),
+            fill: 'none',
+            stroke: 'rgba(140,140,150,0.18)',
+            strokeWidth: 1,
+          })
+        : h('circle', {
+            key: `g${level}`,
+            cx,
+            cy,
+            r: rMax * level,
+            fill: 'none',
+            stroke: 'rgba(140,140,150,0.18)',
+            strokeWidth: 1,
+          }),
     )
   }
   words.forEach((_, index) => {
@@ -486,29 +511,32 @@ function EmotionRadar(props: {
       }),
     )
   })
-  // 此刻的形状：一个多边形；顶点用各情绪的固定色（同一个词永远同一种颜色）。
-  parts.push(
-    h('polygon', {
-      key: 'now',
-      points: polygonOf(words.map(strengthOf)),
-      fill: 'rgba(90,120,200,0.14)',
-      stroke: '#5A78C8',
-      strokeWidth: 1.8,
-    }),
-  )
+  // 此刻的形状：顶点用各情绪的固定色（同一个词永远同一种颜色）。
+  // 3 根以上连成闭合多边形；2 根时是一条线；1 根时只有一个点（不硬凑形状）。
+  if (words.length >= 3) {
+    parts.push(
+      h('polygon', {
+        key: 'now',
+        points: polygonOf(words.map(strengthOf)),
+        fill: 'rgba(90,120,200,0.14)',
+        stroke: '#5A78C8',
+        strokeWidth: 1.8,
+      }),
+    )
+  } else if (words.length === 2) {
+    const [x1, y1] = pointAt(0, strengthOf(words[0] ?? ''))
+    const [x2, y2] = pointAt(1, strengthOf(words[1] ?? ''))
+    parts.push(h('line', { key: 'now', x1, y1, x2, y2, stroke: '#5A78C8', strokeWidth: 1.8 }))
+  }
   const hoverRadius = 12
   words.forEach((word, index) => {
     const strength = strengthOf(word)
     const hover = hoverTip(linesOf(word))
     const [x, y] = pointAt(index, strength)
-    const present = strength >= 0.02
-    if (present) {
-      parts.push(h('circle', { key: `d${index}`, cx: x, cy: y, r: 4, fill: emotionColor(word), ...hover }))
-      // 透明热区：4px 的圆点几乎没有可点面积（人设那块踩过这坑）。热区跟着顶点走。
-      parts.push(h('circle', { key: `h${index}`, cx: x, cy: y, r: hoverRadius, fill: 'transparent', ...hover }))
-    }
-    // 名字挂在轴端外侧；没被点起来的词用淡色，但仍留在那儿——
-    // "这一根轴管什么"本身是信息（方向固定）。
+    parts.push(h('circle', { key: `d${index}`, cx: x, cy: y, r: 4, fill: emotionColor(word), ...hover }))
+    // 透明热区：4px 的圆点几乎没有可点面积（人设那块踩过这坑）。热区跟着顶点走。
+    parts.push(h('circle', { key: `h${index}`, cx: x, cy: y, r: hoverRadius, fill: 'transparent', ...hover }))
+    // 名字挂在轴端外侧。只有有数据的词才有轴，所以不需要淡色处理。
     const [ex, ey] = pointAt(index, 1)
     const dx = (ex - cx) / rMax
     const dy = (ey - cy) / rMax
@@ -520,8 +548,8 @@ function EmotionRadar(props: {
           x: cx + dx * labelR,
           y: cy + dy * labelR + 4,
           fontSize: 14,
-          fontWeight: present ? 600 : 400,
-          fill: present ? '#4b5563' : '#b8bec8',
+          fontWeight: 600,
+          fill: '#4b5563',
           textAnchor: Math.abs(dx) < 0.35 ? 'middle' : dx > 0 ? 'start' : 'end',
           ...hover,
         },
@@ -1045,7 +1073,7 @@ function Fold(props: {
  */
 const TIP_NOW = [
   '雷达图：每一根轴是一个情绪，刻度 0–1；离中心越远就是它此刻有多强。',
-  '方向和颜色固定：同一个词永远是同一根轴、同一种颜色。',
+  '只画此刻在的情绪：没有数据的那根轴不显示，所以轴的数量会变；颜色固定，同一个词永远同一种颜色。',
   '灰网格是 0.25 / 0.5 / 0.75 / 1 的参照；鼠标放到圆点或名字上：它是什么意思、最近因为什么涨起来、这段被点起过几次。',
   '下面三条是心境：效价（难受↔舒服）、唤醒（松↔紧）、支配感；再下面一行是这一轮的档位。',
 ]
