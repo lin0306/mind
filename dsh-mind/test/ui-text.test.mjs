@@ -75,3 +75,22 @@ test('中枢给面板的文案（sections / lines）也不许带星号', () => {
     `这些中枢文案会原样出现在面板上（改用「」或破折号）：\n  ${bad.join('\n  ')}`,
   )
 })
+
+test('设置页的字段标签 / 说明 / 分组说明也不许带星号', () => {
+  // 2026-12-16 真机：设置页「记忆」组的说明里 `**「开启记忆」默认是关的**` 原样露出来了。
+  // 那条文案在 `config.ts` 的 `CONFIG_GROUPS.note` —— 前两份检查都没扫到这个文件，
+  // 所以它漏了过去。这一份把 config.ts 也纳入同一把尺子。
+  const code = codeOnly(path.join(ROOT, '../dsh-mind/src/config.ts'))
+  const bad = []
+  for (const line of code.split('\n')) {
+    for (const match of line.matchAll(/'([^']*?)'|`([^`]*?)`/g)) {
+      const content = match[1] ?? match[2] ?? ''
+      if (content.includes('**')) bad.push(content.trim().slice(0, 80))
+    }
+  }
+  assert.deepEqual(
+    bad,
+    [],
+    `这些设置页文案会原样显示给用户（改用「」或破折号）：\n  ${bad.join('\n  ')}`,
+  )
+})

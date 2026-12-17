@@ -3224,10 +3224,29 @@ function SettingsSection(): unknown {
   }
 
   const groups = (snapshot?.groups ?? []).map((group) => {
+    /**
+     * 这一组装的是**记忆开关**吗？关着时其余记忆设置收起（2026-12-16 用户要求）。
+     *
+     * 用户原话：
+     *
+     * > 记忆关掉之后，记忆这块设置也应该是不显示的
+     *
+     * 判断看 `keys` 里有没有 `memoryEnabled`，不写死组名——
+     * 和总控制那组的判据同一套（`holdsMaster` 看 `enabled`）。
+     *
+     * **只收其余项，不收开关本身**：和总控制死锁同一个道理——
+     * 把开关一起藏了，用户就再也打不开记忆了（总控制那次已经栽过）。
+     */
+    const holdsMemorySwitch = group.keys.includes('memoryEnabled')
+    const memoryOn =
+      !holdsMemorySwitch ||
+      shownValue(snapshot, { key: 'memoryEnabled', kind: 'boolean', fallback: false } as SettingsField) === true
     const rows: unknown[] = []
     for (const key of group.keys) {
       const field = fields.find((candidate) => candidate.key === key)
       if (field === undefined) continue
+      // 记忆关着：这一组只留「开启记忆」那一行。
+      if (!memoryOn && key !== 'memoryEnabled') continue
       const shown = shownValue(snapshot, field)
       rows.push(
         SettingsRow({
@@ -3247,7 +3266,7 @@ function SettingsSection(): unknown {
     // 2026-12-04：**「清空全部记忆」按钮挂在记忆组末尾**（用户要求）。
     // 2026-12-10：二次确认改成**原地展开**（见 `S.setConfirmBox` 的说明）。
     const actions =
-      group.id !== 'memory'
+      !holdsMemorySwitch || !memoryOn
         ? null
         : h(
             'div',
@@ -3316,7 +3335,7 @@ function SettingsSection(): unknown {
      * 只有记忆组才有这块（`clearResult` 只由 `doClearMemory` 写）。
      */
     const clearNote =
-      group.id !== 'memory' || clearResult === null
+      !holdsMemorySwitch || !memoryOn || clearResult === null
         ? null
         : h(
             'div',
@@ -3337,11 +3356,19 @@ function SettingsSection(): unknown {
             },
             clearResult.text,
           )
+    /**
+     * 记忆关着时，这一组只剩开关；原来的说明说的是"记忆是什么"，
+     * 此刻更该说的是"其余去哪了"。和总控制那组收起时的那句说明同一口气。
+     */
+    const groupNote =
+      holdsMemorySwitch && !memoryOn
+        ? '记忆关着，其余记忆设置已收起。打开上面这个开关就都回来。'
+        : group.note
     return h(
       'section',
       { key: group.id, style: group.title === '' ? S.setGroupBare : S.setGroup },
       group.title === '' ? null : h('div', { key: 't', style: S.setGroupTitle }, group.title),
-      group.note === '' ? null : h('div', { key: 'n', style: S.setGroupNote }, group.note),
+      groupNote === '' ? null : h('div', { key: 'n', style: S.setGroupNote }, groupNote),
       rows,
       actions,
       clearNote,

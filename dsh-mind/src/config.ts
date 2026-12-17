@@ -160,7 +160,7 @@ export const CONFIG_GROUPS: readonly ConfigGroup[] = [
   {
     id: 'memory',
     title: '记忆',
-    note: '它记得的事只归写下它的那一段对话。**「开启记忆」默认是关的**——不打开它就什么都不记，也不会去查。',
+    note: '它记得的事只归写下它的那一段对话。「开启记忆」默认是关的——不打开它就什么都不记，也不会去查。',
     keys: ['memoryEnabled', 'memoryCrossSession', 'memorySummarySteps', 'recallLimit'],
   },
   // 2026-12-04：`heavyTokens` / `longUserChars` 原本在已经删掉的「信号判定」组里，
@@ -170,7 +170,7 @@ export const CONFIG_GROUPS: readonly ConfigGroup[] = [
   {
     id: 'mood',
     title: '情绪',
-    note: '情绪**不进提示词**。它只决定"这一轮紧一点还是松一点"，以及长期影响人格怎么长。',
+    note: '情绪不进提示词。它只决定"这一轮紧一点还是松一点"，以及长期影响人格怎么长。',
     keys: ['baselineValence', 'baselineArousal', 'baselineDominance', 'halfLifeMin', 'moodHalfLifeHours', 'gain', 'heavyTokens', 'longUserChars'],
   },
   {
