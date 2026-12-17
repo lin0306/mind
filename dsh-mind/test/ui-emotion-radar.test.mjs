@@ -68,3 +68,10 @@ test('轴少时网格不退化：3 根以上用多边形，1–2 根用圆形', 
   assert.match(source, /words\.length >= 3\) \{/)
   assert.match(source, /words\.length === 2\) \{/)
 })
+
+test('数值直接印在轴名后面（和人设那块一个格式）', () => {
+  // 2026-12-18 用户：人设那块是「简洁 0.66」，此刻这块只显示了「满足」——得跟着一样。
+  assert.match(source, /`\$\{word\} \$\{strength\.toFixed\(2\)\}`/, '轴名后面没有数值')
+  // 名字最多 14 根；多了字号要压小，不然「好奇 0.18」这种会撞。
+  assert.match(source, /const labelSize = Math\.max\(11, Math\.min\(14, Math\.floor\(161 \/ axes\)\)\)/, '没有随轴数缩字号')
+})

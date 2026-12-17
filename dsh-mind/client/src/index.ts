@@ -413,7 +413,8 @@ function emotionColor(word: string): string {
  *
  * 人设的轴有"出厂 0.5"这条虚线；情绪没有出厂线（静息就是 0），
  * 所以这里不画虚线，只画四层网格（0.25 / 0.5 / 0.75 / 1.0）当参照。
- * 也不在名字后面印数字——名字一多就挤，精确值靠悬浮（标题里也有最强那个）。
+ * 数值直接印在轴名后面（和人设那块一个格式，例如「好奇 0.18」）；
+ * 名字多了（最多 14 根）字号会跟着压小，免得相邻两个撞在一起。
  */
 function EmotionRadar(props: {
   words: string[]
@@ -426,9 +427,9 @@ function EmotionRadar(props: {
     lastAt?: number
   }[]
 }): unknown {
-  // 420×400：名字要围一圈，得比人设那块 360×300 多留些边。
-  // 卡片宽度约 340 时缩放 0.8 左右，名字大约 11px——看得清，不挤。
-  const w = 420
+  // 440×400：名字 + 数值要围一圈，得比人设那块 360×300 多留些边。
+  // 卡片宽度约 340 时缩放 0.77 左右，名字大约 11px——看得清，不挤。
+  const w = 440
   const hgt = 400
   const cx = w / 2
   const cy = hgt / 2
@@ -444,6 +445,12 @@ function EmotionRadar(props: {
   const words = wordOrder.filter((word) => byWord.has(word))
   if (words.length === 0) return null
   const axes = Math.max(1, words.length)
+  /**
+   * 轴名后面直接跟数值（和人设那块一个格式）。名字一多同样的字号会撞：
+   * 「轴名 0.18」宽约 4.5×字号，标签圈上相邻轴的弧距约 2π×144/n ≈ 905/n；
+   * 留两成余量 → 字号上限约 161/n（14 根时 11，8 根以内仍是 14）。
+   */
+  const labelSize = Math.max(11, Math.min(14, Math.floor(161 / axes)))
   // 少于 3 根轴时多边形网格会退化，所以网格改用圆形（见下面）。
   const polygonGrid = words.length >= 3
   const angleOf = (index: number): number => -Math.PI / 2 + (Math.PI * 2 * index) / axes
@@ -547,13 +554,13 @@ function EmotionRadar(props: {
           key: `l${index}`,
           x: cx + dx * labelR,
           y: cy + dy * labelR + 4,
-          fontSize: 14,
+          fontSize: labelSize,
           fontWeight: 600,
           fill: '#4b5563',
           textAnchor: Math.abs(dx) < 0.35 ? 'middle' : dx > 0 ? 'start' : 'end',
           ...hover,
         },
-        word,
+        `${word} ${strength.toFixed(2)}`,
       ),
     )
   })
