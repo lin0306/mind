@@ -382,50 +382,29 @@ function emotionColor(word: string): string {
   return pool[sum % pool.length] ?? '#7C8AA0'
 }
 
-/** 一个环形扇段的 path：内半径 rIn、外半径 rOut，角度 a0→a1（弧度，顺时针）。 */
-function ringSector(cx: number, cy: number, rIn: number, rOut: number, a0: number, a1: number): string {
-  const large = a1 - a0 > Math.PI ? 1 : 0
-  const at = (r: number, a: number): string =>
-    `${(cx + r * Math.cos(a)).toFixed(2)} ${(cy + r * Math.sin(a)).toFixed(2)}`
-  return (
-    `M ${at(rIn, a0)} L ${at(rOut, a0)} ` +
-    `A ${rOut} ${rOut} 0 ${large} 1 ${at(rOut, a1)} ` +
-    `L ${at(rIn, a1)} A ${rIn} ${rIn} 0 ${large} 0 ${at(rIn, a0)} Z`
-  )
-}
-
 /**
- * 情绪环形图（donut）：**整圈连续铺满，每块按占比分角度**。
+ * 情绪雷达：14 根固定轴，离中心越远就是它此刻有多强（0–1）。
  *
- * ## 2026-12-03 第三次才算对，把三次的错都记下来
+ * ## 为什么从环改成雷达（2026-12-17 用户要求）
  *
- * **第一版**（`RoseChart`，角度按数值归一化）：它其实是饼图，只是挖了内孔。
- * 问题：0.42 被画成"占全部情绪的 40%"，而这几个强度加起来从来不是一个整体。
+ * 用户：「心念的此刻，换成雷达图感觉效果会好一点，这个圆环，怎么看都感觉怪怪的」。
  *
- * **第二版**（固定槽位、弧长＝强度、空格留淡灰轨道）：我被"百分比是假的"这件事带跑了，
- * 改成"每格等分、弧长按绝对强度"。真机一看不是环形图——环上有 9 段断开的灰条，
- * 像坏掉的进度条。
+ * 环图的根本毛病是**它在暗示一个不存在的整体**：一整圈被切成几块，
+ * 每一块的角度就是它在总和里的占比。可情绪强度从来不是"一口蛋糕"——
+ * 0.42 的委屈配 0.10 的无聊，没人会说"委屈占了八成"。旧版只画在场的、
+ * 把分母改成在场之和，但这层饼图暗示还在读者眼里（"怎么看都怪"多半就来自这里）。
  *
- * **用户要的是他给的那张图**：一整圈连续、按比例切开、图例在顶部。
- * 那才是环形图该有的样子。
+ * 雷达不编比例：**每根轴是一个独立的 0–1 刻度**，半径就是强度。
+ * 形状一眼能看出"哪几根刺长出来了"；方向与颜色固定（同一个词永远同一根轴、
+ * 同一种颜色），所以两次看之间可以直接比对。
  *
- * ## 那"百分比是假的"这个顾虑怎么处理
+ * ## 和人设那块六轴雷达的区别
  *
- * **它不重要，因为在场的都是真情绪。** 这一版只画强度 ≥0.02 的词，
- * 分母是"在场这些的和"——不把 14 个词里的 9 个零算进去。
- * 于是每块的占比在"此刻真有的这些情绪之间"是成立的，这正是读者想知道的。
- *
- * 全都衰减时也**不会**显得爆棚：强度整体变小到 0.02 以下就没有块了，
- * 卡片会显示"此刻没有情绪在"。这是第二版想解决的问题，用另一种方式解决了。
- *
- * ## 视觉细节（照着用户给的那张图）
- *
- * - 环宽约为半径的 1/3.4（图上内孔直径/外径 ≈ 0.57）
- * - **块与块之间不留缝**，只靠颜色区分；留缝会变成断条
- * - 图例在**圆的上方**，一个色点 + 名称，横排，自动换行
- * - 圆心空着，不放字
+ * 人设的轴有"出厂 0.5"这条虚线；情绪没有出厂线（静息就是 0），
+ * 所以这里不画虚线，只画四层网格（0.25 / 0.5 / 0.75 / 1.0）当参照。
+ * 也不在名字后面印数字——14 根轴挤不下，精确值靠悬浮（标题里也有最强那个）。
  */
-function RingChart(props: {
+function EmotionRadar(props: {
   words: string[]
   points: {
     word: string
@@ -436,38 +415,39 @@ function RingChart(props: {
     lastAt?: number
   }[]
 }): unknown {
-  // 画布贴着圆取：外径 224，上下各留 8 的呼吸 → 240。留太多会让环看着缩在空白里。
-  const w = 320
-  const hgt = 240
+  // 420×400：14 个名字要围一圈，得比人设那块 360×300 多留些边。
+  // 卡片宽度约 340 时缩放 0.8 左右，名字大约 11px——看得清，不挤。
+  const w = 420
+  const hgt = 400
   const cx = w / 2
   const cy = hgt / 2
-  // 尺寸：外径占满画布宽度，内孔 78（外径的 0.70），环带宽度 34 ≈ 0.30R。
-  //
-  // 2026-12-03 调细过一次：原内孔 62（环带 50，占半径 45%），真机看太厚，
-  // 像一块实心饼被挖了个小洞，而不是环。0.70 是常见 donut 的比例——
-  // 再细下去（>0.8）小占比的块会薄成一条线，认不出颜色。
-  const rMax = 112
-  const r0 = 78
+  const rMax = 124
+  // 名字挂在轴端外面：太近会压到网格，太远会被卡片裁掉。
+  const labelR = rMax + 20
   const byWord = new Map(props.points.map((point) => [point.word, point]))
   const clamp01 = (value: number): number => Math.max(0, Math.min(1, Number.isFinite(value) ? value : 0))
   const strengthOf = (word: string): number => clamp01(byWord.get(word)?.strength ?? 0)
+  // 词表全序优先：0 强度也留一根轴，同一个词永远在同一个方向。
   const words = props.words.length > 0 ? props.words : props.points.map((point) => point.word)
-  // 只有真在场的才占角度。零强度的词不画——它们不是"零宽的一块"，是"没有这一块"。
-  const present = words.filter((word) => strengthOf(word) >= 0.02)
+  const axes = Math.max(3, words.length)
+  const angleOf = (index: number): number => -Math.PI / 2 + (Math.PI * 2 * index) / axes
+  const pointAt = (index: number, value: number): [number, number] => {
+    const radius = rMax * value
+    return [cx + radius * Math.cos(angleOf(index)), cy + radius * Math.sin(angleOf(index))]
+  }
+  const polygonOf = (values: number[]): string =>
+    values.map((value, index) => pointAt(index, value).map((v) => v.toFixed(1)).join(',')).join(' ')
 
   /**
-   * 一个词的说明文字。扇区与图例**共用同一份**——
+   * 一个词的说明文字。顶点与名字**共用同一份**——
    * 用户明确说过"悬浮在文字上没有任何显示"，所以两处都要挂同一组说明。
    */
   const linesOf = (word: string): string[] => {
     const point = byWord.get(word)
     const strength = strengthOf(word)
-    const total = present.reduce((sum, item) => sum + strengthOf(item), 0)
-    const share = total <= 0 ? 0 : Math.round((strength / total) * 100)
     return [
-      `${word}　强度 ${strength.toFixed(2)}`,
+      `${word}　强度 ${strength.toFixed(2)}（0–1）`,
       point?.inner === undefined || point.inner === '' ? '' : point.inner,
-      `在现在的情绪里占 ${share}%。`,
       strength >= 0.02
         ? point?.because === undefined || point.because === ''
           ? '为什么这么高：这一条是升级前点起来的，当时没记下缘由。'
@@ -480,60 +460,90 @@ function RingChart(props: {
   }
 
   const parts: unknown[] = []
-  const total = present.reduce((sum, word) => sum + strengthOf(word), 0)
-  const start = -Math.PI / 2
-
-  // 整圈连续：每块的角度 = 占比 × 2π，块与块首尾相接，**不留缝**（留缝就成了断条）。
-  let cursor = start
-  present.forEach((word, index) => {
-    const share = total <= 0 ? 0 : strengthOf(word) / total
-    const a0 = cursor
-    const a1 = cursor + share * Math.PI * 2
-    cursor = a1
-    // 最后一块直接收到起点上：浮点累积会让它和第一块之间留一道几十分之一度的缝，
-    // 缩放之后就是一条可见的白线。
-    const end = index === present.length - 1 ? start + Math.PI * 2 : a1
-    if (end - a0 <= 0.0005) return
+  // 四层网格 + 每根轴一条细线：给"0.42 大概在哪"一个参照。
+  for (const level of [0.25, 0.5, 0.75, 1]) {
     parts.push(
-      h('path', {
-        key: `arc${index}`,
-        d: ringSector(cx, cy, r0, rMax, a0, end),
-        fill: emotionColor(word),
-        ...hoverTip(linesOf(word)),
+      h('polygon', {
+        key: `g${level}`,
+        points: polygonOf(words.map(() => level)),
+        fill: 'none',
+        stroke: 'rgba(140,140,150,0.18)',
+        strokeWidth: 1,
+      }),
+    )
+  }
+  words.forEach((_, index) => {
+    const [x, y] = pointAt(index, 1)
+    parts.push(
+      h('line', {
+        key: `sp${index}`,
+        x1: cx,
+        y1: cy,
+        x2: x,
+        y2: y,
+        stroke: 'rgba(140,140,150,0.22)',
+        strokeWidth: 1,
       }),
     )
   })
-
-  // 图例：在圆**上方**（用户那张图就是这样），色点 + 名称，横排自动换行。
-  // 不带数值——数值在悬浮说明里，图例只负责"这块颜色是哪个词"。
-  const legend = present.map((word) =>
-    h(
-      'span',
-      { key: `lg${word}`, style: S.legendItem, ...hoverTip(linesOf(word)) },
-      h('span', { key: 'd', style: { ...S.legendDot, background: emotionColor(word) } }),
-      h('span', { key: 'n', style: S.legendName }, word),
-    ),
+  // 此刻的形状：一个多边形；顶点用各情绪的固定色（同一个词永远同一种颜色）。
+  parts.push(
+    h('polygon', {
+      key: 'now',
+      points: polygonOf(words.map(strengthOf)),
+      fill: 'rgba(90,120,200,0.14)',
+      stroke: '#5A78C8',
+      strokeWidth: 1.8,
+    }),
   )
+  const hoverRadius = 12
+  words.forEach((word, index) => {
+    const strength = strengthOf(word)
+    const hover = hoverTip(linesOf(word))
+    const [x, y] = pointAt(index, strength)
+    const present = strength >= 0.02
+    if (present) {
+      parts.push(h('circle', { key: `d${index}`, cx: x, cy: y, r: 4, fill: emotionColor(word), ...hover }))
+      // 透明热区：4px 的圆点几乎没有可点面积（人设那块踩过这坑）。热区跟着顶点走。
+      parts.push(h('circle', { key: `h${index}`, cx: x, cy: y, r: hoverRadius, fill: 'transparent', ...hover }))
+    }
+    // 名字挂在轴端外侧；没被点起来的词用淡色，但仍留在那儿——
+    // "这一根轴管什么"本身是信息（方向固定）。
+    const [ex, ey] = pointAt(index, 1)
+    const dx = (ex - cx) / rMax
+    const dy = (ey - cy) / rMax
+    parts.push(
+      h(
+        'text',
+        {
+          key: `l${index}`,
+          x: cx + dx * labelR,
+          y: cy + dy * labelR + 4,
+          fontSize: 14,
+          fontWeight: present ? 600 : 400,
+          fill: present ? '#4b5563' : '#b8bec8',
+          textAnchor: Math.abs(dx) < 0.35 ? 'middle' : dx > 0 ? 'start' : 'end',
+          ...hover,
+        },
+        word,
+      ),
+    )
+  })
 
   // 外面套一层 `aspect-ratio` 容器：它的高度由宽度和这个比例算出来，
   // 里面的 SVG 用 width/height 100% 填满。之前直接给 svg 设 `height: auto`，
   // 宿主里没按 viewBox 换算，结果图只渲染出 430×260、四周全是空白。
   return h(
     'div',
-    { key: 'ring' },
-    legend.length === 0 ? null : h('div', { key: 'legend', style: S.legend }, ...legend),
+    { key: 'emotion-radar', style: { width: '100%', aspectRatio: `${w} / ${hgt}`, margin: '2px 0 4px' } },
     h(
-      'div',
-      { key: 'canvas', style: { width: '100%', aspectRatio: `${w} / ${hgt}`, margin: '2px 0 4px' } },
-      h(
-        'svg',
-        {
-          viewBox: `0 0 ${w} ${hgt}`,
-          preserveAspectRatio: 'xMidYMid meet',
-          style: { display: 'block', width: '100%', height: '100%' },
-        },
-        ...parts,
-      ),
+      'svg',
+      {
+        viewBox: `0 0 ${w} ${hgt}`,
+        preserveAspectRatio: 'xMidYMid meet',
+        style: { display: 'block', width: '100%', height: '100%' },
+      },
+      ...parts,
     ),
   )
 }
@@ -1034,10 +1044,10 @@ function Fold(props: {
  * 评价性的句子一律不写。
  */
 const TIP_NOW = [
-  '环里每一块是一个情绪，占多大角度就是它有多强，所有块合起来正好一圈。',
-  '颜色固定：同一个词永远是同一种颜色。',
-  '鼠标放到色块或文字上：它是什么意思、最近因为什么涨起来、这段被点起过几次。',
-  '下面四条是心境：效价（难受↔舒服）、唤醒（松↔紧）、支配感、张力。',
+  '雷达图：每一根轴是一个情绪，刻度 0–1；离中心越远就是它此刻有多强。',
+  '方向和颜色固定：同一个词永远是同一根轴、同一种颜色。',
+  '灰网格是 0.25 / 0.5 / 0.75 / 1 的参照；鼠标放到圆点或名字上：它是什么意思、最近因为什么涨起来、这段被点起过几次。',
+  '下面三条是心境：效价（难受↔舒服）、唤醒（松↔紧）、支配感；再下面一行是这一轮的档位。',
 ]
 const TIP_PERSONA = [
   '雷达图：三个轴是说话习惯（简洁 / 温度 / 直给），0–1，出厂都是 0.50。',
@@ -1259,7 +1269,7 @@ function MindPage(props: { sessionId?: string; ctx?: ClientCtx }): unknown {
       // 2026-11-29：「行动卡」（它在做什么 / 下一步 / 卡在哪）删了——
       // 那三行来自思想层，而思想层整个砍掉（用户裁定：只留人设与记忆两块）。
       points.length > 0
-        ? h(RingChart, { key: 'ring', words: view.emotionWords ?? [], points: view.emotions })
+        ? h(EmotionRadar, { key: 'emotions', words: view.emotionWords ?? [], points: view.emotions })
         : h('p', { key: 'calm', style: S.sub }, '此刻没有情绪在。'),
       view.mood === undefined
         ? h('p', { key: 'stale', style: S.hint }, STALE_HOST)
@@ -1789,19 +1799,8 @@ const S: Record<string, Record<string, unknown>> = {
   // pieValue / dot）2026-11-28 一起删了：`Donut` 与唯一那处饼图（记忆种类）都撤掉，
   // 剩下的调用点为零。留着它们是"看不出门道的死代码"，下次谁改布局还得猜它们起不起作用。
   bars: { display: 'grid', gap: '9px', marginTop: '12px' },
-  // 图例（圆上方）：色点 + 名称，横排自动换行，窄了就折行。
-  // 不用网格：网格会强行对齐成列，而这里只是几个短词，横排一行放得下更自然。
-  legend: {
-    display: 'flex',
-    flexWrap: 'wrap',
-    justifyContent: 'center',
-    alignItems: 'center',
-    gap: '4px 14px',
-    marginBottom: '2px',
-  },
-  legendItem: { display: 'inline-flex', alignItems: 'center', gap: '5px', minWidth: 0 },
-  legendDot: { flex: '0 0 auto', width: '10px', height: '10px', borderRadius: '2px' },
-  legendName: { fontSize: '11.5px', opacity: 0.72, whiteSpace: 'nowrap' },
+  // 2026-12-17：环图换成雷达后，图例（色点 + 名称）跟着删了——
+  // 雷达自己把名字标在每根轴端，图例成了重复的第二份。样式在这里只剩注释记录来历。
   // 行动卡：这是「此刻」最上面那块，读者先看"它在干什么"再看"它心情如何"
   actionCard: {
     display: 'grid',
