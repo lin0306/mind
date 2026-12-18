@@ -1211,9 +1211,8 @@ function MindPage(props: { sessionId?: string; ctx?: ClientCtx }): unknown {
       ),
       // 2026-11-29：「行动卡」（它在做什么 / 下一步 / 卡在哪）删了——
       // 那三行来自思想层，而思想层整个砍掉（用户裁定：只留人设与记忆两块）。
-      emotionList.length > 0
-        ? h(RadarChart, { key: 'emotions', axes: emotionList })
-        : h('p', { key: 'calm', style: S.sub }, '此刻没有情绪在。'),
+      // 2026-12-18：顺序固定——**进度条在前、图在后**（用户：「两边的顺序都固定一下，
+      // 进度条然后是图」）；人设那张卡本来就是条 → 图，两边同构。
       view.mood === undefined
         ? h('p', { key: 'stale', style: S.hint }, STALE_HOST)
         : h(
@@ -1265,6 +1264,9 @@ function MindPage(props: { sessionId?: string; ctx?: ClientCtx }): unknown {
               ),
             ),
           ),
+      emotionList.length > 0
+        ? h(RadarChart, { key: 'emotions', axes: emotionList })
+        : h('p', { key: 'calm', style: S.sub }, '此刻没有情绪在。'),
     )
 
     // ── ② 人设：三条刻度条（当前值 + 出厂线 0.5 + 漂移带 ±drift）──
@@ -1278,6 +1280,19 @@ function MindPage(props: { sessionId?: string; ctx?: ClientCtx }): unknown {
     // 那时注入侧走六轴兜底，这里如实说"还没写过"，不编一段出来。
     const doc = view.document ?? null
     const docDays = doc === null ? 0 : Math.floor((Date.now() - doc.at) / 86_400_000)
+    /**
+     * 人设那节的文字行：分成"内核"（内核 / 内核变化历史 / 硬边界）与其余两类。
+     *
+     * 2026-12-18：用户要人设的另外两项单独成卡。内核三行归「内核」卡；
+     * 「语气」那行在雷达已经画出来时不重复，「我是谁」搬到自己的卡。
+     * 旧宿主没有 `voice`（没有雷达）时「语气」行仍留在人设卡里，作为唯一信息源。
+     */
+    const personaLines = linesOf('人设')
+    const isKernelLine = (line: string): boolean => line.startsWith('内核') || line.startsWith('硬边界')
+    const kernelLines = personaLines.filter(isKernelLine)
+    const otherPersonaLines = personaLines.filter(
+      (line) => !isKernelLine(line) && !(voice !== undefined && line.startsWith('语气')),
+    )
     const personaCard = h(
       'section',
       { key: 'persona', style: { ...S.card, marginTop: 0 } },
@@ -1420,28 +1435,41 @@ function MindPage(props: { sessionId?: string; ctx?: ClientCtx }): unknown {
             { key: 'voicenote', style: S.sub },
             '六条轴出厂都是 0.50：说多少 / 什么口气 / 什么顺序 / 给多大范围 / 验不验 / 认不认错。它们之间没有"综合分"。',
           ),
-      // 它怎么看自己：**文字**，所以放到「记忆」那一页（2026-11-25 按用户的话重排：
-// 一页是数据统计，一页是文字类的东西）。
-      h(
-        'ul',
-        { key: 'u', style: S.list },
-        // 「语气：…」那一行在有饼图时不重复画——同一个数两处出现（一处饼、一处文字），
-        // 反而看不出哪个是准的。饼图缺失（旧宿主）时它还是唯一的信息源，照旧显示。
-        ...asLines(
-          linesOf('人设').filter(
-            (line) =>
-              // 「语气」那行在雷达已经在画时不重复列
-              !(voice !== undefined && line.startsWith('语气')),
+      // 2026-12-18：人设卡只留**进度条 + 雷达图**（用户：「两边的顺序都固定一下，
+      // 进度条然后是图，人设的另外两项，单独开两个卡片」）。
+      // 内核和「我是谁」搬到下面各自一张卡；这张卡只剩非内核、且雷达已画过语气的文字行
+      // （正常是空的，旧宿主没有雷达时「语气」那行仍在这里显示）。
+      otherPersonaLines.length === 0
+        ? null
+        : h('ul', { key: 'u', style: S.list }, ...asLines(otherPersonaLines, 'p')),
+    )
+    // ── 2026-12-18：「内核」与「我是谁」各自一张卡 ──
+    // 用户：「人设的另外两项，单独开两个卡片」。原来它们在 personaCard 里跟在图后面，
+    // 一长串文字把"数据"和"文字"混在一张卡里。
+    const kernelCard = h(
+      'section',
+      { key: 'kernel', style: { ...S.card, marginTop: 0 } },
+      h('h2', { key: 'h', style: S.cardTitle }, '内核'),
+      kernelLines.length === 0
+        ? h('p', { key: 'none', style: S.sub }, '还没有内核记录。')
+        : h(
+            'ul',
+            { key: 'u', style: S.list },
+            ...asLines(
+              // 卡片标题已经是「内核」，行首那个「内核：」就重复了——去掉；
+              // 别的行（内核变化历史 / 硬边界）照原样，前缀本身就是信息。
+              kernelLines.map((line) => (line.startsWith('内核：') ? line.slice('内核：'.length) : line)),
+              'k',
+            ),
           ),
-          'p',
-        ),
-      ),
-      // ── 「我是谁」：人格文档全文（2026-12-01 由一段自述换成一份文档）──
-      //
-      // 它一直是**人设**的东西（变化以天/月计），跟上面那六条轴同一个家。
-      // 现在它是分小节的 Markdown，所以必须 `pre-wrap`——HTML 默认把换行折成空格，
-      // 那份文档一旦被折成一行，面板上就没法读了（这也正是内核那边不再压平换行的原因）。
-      h('h3', { key: 'ph', style: S.groupTitle }, '我是谁'),
+    )
+    const whoCard = h(
+      'section',
+      { key: 'who', style: { ...S.card, marginTop: 0 } },
+      h('h2', { key: 'h', style: S.cardTitle }, '我是谁'),
+      // 人格文档全文（2026-12-01 由一段自述换成一份文档）。它一直是**人设**的东西
+      // （变化以天/月计）。现在是分小节的 Markdown，必须 `pre-wrap`——HTML 默认把换行
+      // 折成空格，那份文档一旦被折成一行，面板上就没法读了。
       doc === null
         ? h(
             'p',
@@ -1473,7 +1501,11 @@ function MindPage(props: { sessionId?: string; ctx?: ClientCtx }): unknown {
     // 2026-11-25 用户："图表直接铺满，就会很大，得改成一行两个或者是几个的样式才行"。
     // 之前每张图独占整行、缩放到卡片满宽，于是每张都撑到 300+px 高，一屏看不完两个数。
     // 现在用 `auto-fit` 网格：宽屏一行两个，窄屏自己折成一列。
-    tabData.push(h('div', { key: 'grid', style: S.chartGrid }, nowCard, personaCard))
+    // 2026-12-18：加上「内核」「我是谁」两张独立的卡（用户：「人设的另外两项，
+    // 单独开两个卡片」），同样遵守"一行两个"的网格。
+    tabData.push(
+      h('div', { key: 'grid', style: S.chartGrid }, nowCard, personaCard, kernelCard, whoCard),
+    )
 
 
     // 2026-11-29：「内心记录」与「做过什么（动作日志）」两块删了——
