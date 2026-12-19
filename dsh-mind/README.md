@@ -224,7 +224,7 @@ node adapters/cli/mind-cli.mjs --demo
 ```bash
 pnpm install
 pnpm build      # 内核 → tsdown（内联进 lib/index.js）→ 客户端信封
-pnpm test       # 全量测试（324 项）
+pnpm test       # 全量测试
 pnpm validate   # 发布前自检（53 项）
 pnpm demo       # 第二个 adapter（不碰 DSH）
 ```

@@ -3199,7 +3199,20 @@ function SettingsSection(): unknown {
     )
   }
 
+  /**
+   * 有没有写过自我介绍（人格文档）。
+   *
+   * 2026-12-20 用户：「这个说话习惯，一旦有自我介绍了，这个就不显示了」。
+   * 「说话习惯（只在没写过自我介绍时用）」那一组是**兜底**：文档一旦存在，注入与面板
+   * 用的都是文档，这组「漂移上限」就不再是现在生效的东西。所以有文档时整组不渲染。
+   *
+   * 判据用快照里的 `persona.empty`（服务端 `doc === null` 的结论），
+   * 不在前端自己看文本长度——那是第二份真相。
+   */
+  const hasPersonaDoc = snapshot !== null && snapshot.persona !== undefined && snapshot.persona.empty === false
   const groups = (snapshot?.groups ?? []).map((group) => {
+    // 有自我介绍了：「说话习惯」那组兜底整组不显示（2026-12-20 用户要求）。
+    if (hasPersonaDoc && group.id === 'fallback') return null
     /**
      * 这一组装的是**记忆开关**吗？关着时其余记忆设置收起（2026-12-16 用户要求）。
      *
