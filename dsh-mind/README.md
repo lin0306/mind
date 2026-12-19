@@ -224,7 +224,7 @@ node adapters/cli/mind-cli.mjs --demo
 ```bash
 pnpm install
 pnpm build      # 内核 → tsdown（内联进 lib/index.js）→ 客户端信封
-pnpm test       # 全量测试（272 项）
+pnpm test       # 全量测试（324 项）
 pnpm validate   # 发布前自检（53 项）
 pnpm demo       # 第二个 adapter（不碰 DSH）
 ```
@@ -243,16 +243,15 @@ pnpm demo       # 第二个 adapter（不碰 DSH）
 
 ## 发布
 
-两件事互相独立：发到 npm（能被安装）与进社区 registry（能被市场搜到）。
+发到 npm 走 GitHub Actions（tag 驱动，Trusted Publishing / OIDC），本机不登录 npm、不跑 publish：
 
-```bash
-pnpm build && pnpm test && pnpm validate
-cd dsh-mind && pnpm publish --access public
-```
+1. `dsh-mind/package.json` 与 `mind-core/package.json` 的 `version` 一起改（自检要求两包一致）
+2. 提交、推送
+3. 打同名 tag 推上去：`git tag v0.3.0 && git push origin v0.3.0`
+4. CI 校验 tag 与 `package.json` 的一致后，构建 → 测试 → 自检 → `npm publish --provenance`
 
 **只发一个包**：内核已内联，`dependencies` 为空；`mind-core` 是 `private: true`。
-
-`lib/` 与 `client/index.js` 不进 git，产物由 `prepublishOnly` 现场构建。
+`lib/` 与 `client/index.js` 不进 git，产物由 CI 现场构建。
 
 ## 许可
 
