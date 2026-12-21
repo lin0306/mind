@@ -139,13 +139,13 @@ check(pkg.version === core.version, '根包与 core 版本一致', `${pkg.versio
 // 包名带 scope：npm 上的 `dsh-mind` 已被别人占用（wjthqyj 的 v1.10.0），所以改成 @lin0306/dsh-mind。
 // 这里不写死完整包名，只查"是不是那个带 scope 的名字"，改名时只改一处常量。
 check(
-  pkg.name === '@lin0306/dsh-mind' && core.name === 'dsh-mind-core',
-  '包名是 @lin0306/dsh-mind（npm 上 dsh-mind 已被占用）+ 内核仍是 dsh-mind-core',
+  pkg.name === '@lin0306/dsh-mind' && core.name === 'mind-core',
+  '包名是 @lin0306/dsh-mind（npm 上 dsh-mind 已被占用）+ 内核包名是 mind-core（不带 dsh- 前缀：它是与 agent 无关的逻辑层）',
 )
 check(
   core.private === true,
-  'core 是 private：它不是一个独立产品，只是内核内容',
-  'core 单独拿出去并不能直接用——要接到某个 agent 还得写一层兼容逻辑（本仓库 src/ 与 adapters/cli/ 是两个例子）；不设 private 就会被误发成一个独立包',
+  'core 目前仍是 private（先只改包名；独立发布 npm 是下一步的事）',
+  '要把 mind-core 单独发给别的 agent 用，得先定下 npm 上可用的名字（无 scope 的 mind-core 可能已被占）与发布流程，再动 private',
 )
 check(
   Object.keys(core.dependencies ?? {}).length === 0,
@@ -163,7 +163,7 @@ check(
   `实际：${JSON.stringify(pkg.dependencies ?? {})}——插件是被 dsh plugin add 装进 profile 的，依赖不一定会被解析`,
 )
 check(
-  String(pkg.devDependencies?.['dsh-mind-core'] ?? '').startsWith('workspace:'),
+  String(pkg.devDependencies?.['mind-core'] ?? '').startsWith('workspace:'),
   'core 在 devDependencies 里用 workspace 协议（只用于构建）',
   'core 必须内联进产物，不能留在 dependencies 里',
 )
@@ -171,7 +171,7 @@ check(
 // ── 5b. 产物真的是自洽的（这一条是"能不能装上"的关键）──
 if (exists('lib/index.js')) {
   const bundle = readFileSync(path.join(ROOT, 'lib/index.js'), 'utf8')
-  for (const dep of ['dsh-mind-core', 'zod', '@deepseek-ai/schemastery']) {
+  for (const dep of ['mind-core', 'zod', '@deepseek-ai/schemastery']) {
     check(
       !new RegExp(`(from|require\\()\\s*['"]${dep.replace(/[/@]/g, '\\$&')}['"]`).test(bundle),
       `产物里没有对 ${dep} 的 import（已内联）`,

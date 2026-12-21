@@ -23,8 +23,8 @@ process.env.DSH_HOME = HOME
 
 const { apply, name, inject, safeKey, saveSession, loadSession, loadGlobal, loadShort, loadPersonaState, globalMemoryFile, readZstdLines, sessionMemoryFile, writeZstdLines } =
   await import('../lib/index.js')
-const { LEGACY_SESSION } = await import('dsh-mind-core')
-const { emptyState } = await import('dsh-mind-core')
+const { LEGACY_SESSION } = await import('mind-core')
+const { emptyState } = await import('mind-core')
 
 /** 假宿主。 */
 function makeHost() {

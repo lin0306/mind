@@ -10,7 +10,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 
-import { LEGACY_SESSION } from 'dsh-mind-core'
+import { LEGACY_SESSION } from 'mind-core'
 import {
   loadPersonaState,
   loadSession,

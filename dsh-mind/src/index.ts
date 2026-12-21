@@ -1,7 +1,7 @@
 /**
  * dsh-mind · Host 半边
  *
- * 把内核（`dsh-mind-core`，与 agent 无关的纯逻辑）接到 DSH 上。这一层只做四件事：
+ * 把内核（`mind-core`，与 agent 无关的纯逻辑）接到 DSH 上。这一层只做四件事：
  *
  * 1. **接线**：把宿主服务取出来，把投影 / 提示词 / 工具 / 命令挂上去；
  * 2. **翻译**：把 DSH 的事件形状翻成内核认的 `SessionEventLike`（其实形状一致，主要是类型）；
@@ -35,7 +35,7 @@ import {
   type MindPersist,
   type MindState,
   type MindStats,
-} from 'dsh-mind-core'
+} from 'mind-core'
 import { Config, describeConfig, flag, str, toTunables, type MindConfig } from './config.js'
 import { mindCommand, type CommandDeps } from './commands.js'
 import { personaText, realtimeText, registerPersonaSection, registerRealtimeContext } from './inject.js'

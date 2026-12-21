@@ -44,7 +44,7 @@ import {
   type StoredEntry,
   type StoredSnapshot,
 } from './entries.js'
-import { LEGACY_SESSION, bm25Scores, type MemoryEntry } from 'dsh-mind-core'
+import { LEGACY_SESSION, bm25Scores, type MemoryEntry } from 'mind-core'
 
 // 动作日志（`appendActions` / `loadActions`）已删（2026-11-29）。
 //

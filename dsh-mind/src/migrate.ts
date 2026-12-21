@@ -49,7 +49,7 @@ import {
   type StoredEntry,
 } from './entries.js'
 import { savePersonaState, saveSession } from './store.js'
-import { LEGACY_SESSION } from 'dsh-mind-core'
+import { LEGACY_SESSION } from 'mind-core'
 
 /** 老档案里我们真正要读的部分（其余字段忽略，不做校验——读不懂的条目会被丢掉并报数）。 */
 interface LegacyArchive {

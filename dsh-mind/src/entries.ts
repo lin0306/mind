@@ -16,7 +16,7 @@
 // - "上一次没做完、这一次做完了"可以直接在新快照里改掉或删掉旧条目，
 //   而旧快照仍留在文件里可追溯（但**不参与读取**）；
 // - 行里带着 `at` / `reason`（必要时还有 `seq`）——后来的人能看出它是哪一次写的。
-import { KIND_LABEL, LEGACY_SESSION, type MemoryEntry } from 'dsh-mind-core'
+import { KIND_LABEL, LEGACY_SESSION, type MemoryEntry } from 'mind-core'
 
 /**
  * 磁盘上的一条记忆。

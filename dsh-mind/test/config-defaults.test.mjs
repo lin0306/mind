@@ -9,7 +9,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 
 const { CONFIG_FIELDS } = await import('../lib/index.js')
-const { DEFAULT_TUNABLES } = await import('dsh-mind-core')
+const { DEFAULT_TUNABLES } = await import('mind-core')
 
 test('设置页每个字段的 fallback 都等于内核的默认值', () => {
   const tunables = DEFAULT_TUNABLES

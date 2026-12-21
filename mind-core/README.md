@@ -1,14 +1,16 @@
-# dsh-mind-core
+# mind-core
 
-`dsh-mind` 的内核。**与 agent 无关**：它不知道 DSH、不知道会话、不知道投影，只认「事件进、产物出」。
+给 agent 用的内核——人格 / 情感 / 记忆 / 自更新。**与 agent 无关**：它不知道 DSH、不知道会话、不知道投影，
+只认「事件进、产物出」。`dsh-mind` 只是它在 DSH 里的接入层（界面、数据落盘、工具与命令都在那一层）。
 
 **它不是拿来即用的。** core 是"内容"：想给别的 agent（另一个 harness、自研 agent）接上情感与思想，
 光有它不够，还得写一层兼容逻辑——把那个 agent 的事件翻成 `MindEvent`，再把回来的两段文本放到它该放的地方。
-本仓库有两个现成的例子（根包的 `src/` 走 DSH、`adapters/cli/` 走命令行），但**换一个 agent 仍然要再写一层**。
+本仓库有两个现成的例子（`dsh-mind/src/` 走 DSH、`adapters/cli/` 走命令行），但**换一个 agent 仍然要再写一层**。
 好处是：要写的只是那一层，**core 自己一行不用改**。
 
-**它也不单独发布**（`package.json` 里 `private: true`）：装 `dsh-mind` 时内核已经内联在产物里了，
-不需要、也不应该再装一个 `dsh-mind-core`。
+**现在它还没单独发布**（`package.json` 里 `private: true`）：目前装 `dsh-mind` 时内核已经内联在产物里了。
+这不妨碍它被别的 agent 复用（源码就在 `mind-core/`）；将来要单独发 npm 时，再把 `private` 拿掉、
+定下可用的发布名（无 scope 的 `mind-core` 可能已经被占用）。
 
 ## 为什么单独成包
 
@@ -28,7 +30,7 @@
 ## 用法
 
 ```ts
-import { createMind, createEventStream } from 'dsh-mind-core'
+import { createMind, createEventStream } from 'mind-core'
 
 // 1) 造门面。传 persist 就是「接着上一次的自己继续」
 const mind = createMind({ now: Date.now() })

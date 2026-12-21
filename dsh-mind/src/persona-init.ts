@@ -34,7 +34,7 @@ import {
   normalizeDocText,
   type MemoryEntry,
   type PersonaDoc,
-} from 'dsh-mind-core'
+} from 'mind-core'
 
 /* ────────────────────────── 问什么 ────────────────────────── */
 

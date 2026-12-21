@@ -29,7 +29,7 @@ import {
   type MindState,
   type MindTunables,
   type SessionEventLike,
-} from 'dsh-mind-core'
+} from 'mind-core'
 import {
   resolveModule,
   type Disposable,

@@ -193,7 +193,7 @@ $DSH_HOME/dsh-mind/
 
 ```
 mind/（仓库）
-├── mind-core/       内核（包名 dsh-mind-core）：人格 / 情感 / 记忆的纯逻辑
+├── mind-core/       内核（包名 mind-core，与 agent 无关的逻辑）：人格 / 情感 / 记忆的纯逻辑
 │                    纯函数、零 DSH 依赖、可回放
 └── dsh-mind/        插件包（仓库里唯一发布的那个）
     ├── src/         DSH 适配层：只做接线 / 翻译 / 容错

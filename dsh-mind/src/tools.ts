@@ -32,7 +32,7 @@ import {
   type MemoryState,
   type MindTunables,
   type RecallHit,
-} from 'dsh-mind-core'
+} from 'mind-core'
 import type { ToolExecuteContext, ToolSpec } from './host.js'
 
 /** 工具名。折叠层（core/fold.ts 的 `parseNote`）按这个名字认它。 */

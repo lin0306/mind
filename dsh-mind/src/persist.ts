@@ -31,7 +31,7 @@ import {
   type MindStats,
   type MemoryEntry,
   type MemoryState,
-} from 'dsh-mind-core'
+} from 'mind-core'
 import { dshHome } from './host.js'
 import { listSessionIds } from './layout.js'
 import { loadGlobal, loadPersonaState, loadSession } from './store.js'

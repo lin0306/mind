@@ -25,7 +25,7 @@ import {
   type MemoryState,
   type MindState,
   type MindTunables,
-} from 'dsh-mind-core'
+} from 'mind-core'
 import type { Disposable, PromptRenderContext, SystemPromptService } from './host.js'
 import { logger } from './log.js'
 

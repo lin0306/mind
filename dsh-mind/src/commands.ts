@@ -20,7 +20,7 @@ import {
   type MindState,
   type MindStats,
   type MindTunables,
-} from 'dsh-mind-core'
+} from 'mind-core'
 import type { CommandInvocation, CommandSpec } from './host.js'
 import { logger } from './log.js'
 

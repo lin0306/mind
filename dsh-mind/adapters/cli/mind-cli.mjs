@@ -2,7 +2,7 @@
 /**
  * 第二个 adapter：命令行。
  *
- * 它存在的理由不是"多一个功能"，而是**验收 `dsh-mind-core` 是不是真的干净**：
+ * 它存在的理由不是"多一个功能"，而是**验收 `mind-core` 是不是真的干净**：
  * 这里一行 DSH 的东西都没有（不 import `@deepseek-ai/*`、不认识会话日志对象，
  * 也不认识 Cordis），只把事件翻译成 `{ type, seq, time, data }` 喂给 core，
  * 再把 core 出来的两段文本按自己的方式用掉。
@@ -111,7 +111,7 @@ function main() {
 
   const turns = []
   const stable = mind.assemble(T0).stable
-  say('# dsh-mind-core · 命令行 adapter（没有一行 DSH）')
+  say('# mind-core · 命令行 adapter（没有一行 DSH）')
   say()
   say('## 事实核查：core 包的外部依赖')
   say('　零依赖、零 peerDependencies。它只认 `{ type, seq, time, data }`。')

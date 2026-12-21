@@ -88,6 +88,6 @@ test('CLI adapter 自己也不许碰 DSH', () => {
     assert.ok(spec.startsWith('.') || spec.startsWith('node:'), `CLI adapter import 了 ${spec}`)
   }
   // 注释里提一句不要紧（上面那条 import 检查才是硬约束），有说明就行
-  assert.match(text, /dsh-mind-core/)
+  assert.match(text, /mind-core/)
   assert.match(text, /是不是真的干净/)
 })

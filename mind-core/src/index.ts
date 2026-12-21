@@ -1,5 +1,5 @@
 /**
- * dsh-mind-core 的公共出口。
+ * mind-core 的公共出口。
  *
  * 这个包**与任何 agent 无关**：它不认识 DSH，不认识 Cordis，不认识会话日志对象的形状
  * （只认 `{ type, time, data }` 这样一个最小结构，见 fold.ts 的 `SessionEventLike`）。

@@ -16,7 +16,7 @@
  * **整个插件加载失败**。所以走 `resolveModule` 多基准试探 + 降级。
  */
 
-import { withDefaults, type MindTunables } from 'dsh-mind-core'
+import { withDefaults, type MindTunables } from 'mind-core'
 import { resolveModule, type LoggerLike } from './host.js'
 
 /** 一个配置字段的形状（降级 schema 与翻译都要用它）。 */
