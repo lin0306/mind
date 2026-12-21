@@ -1,6 +1,6 @@
 {
   "name": "mind-core",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "mind-core：与 agent 无关的情感、人设、记忆与自更新逻辑（纯函数、零依赖、可回放；dsh-mind 是它在 DSH 里的接入层）",
   "type": "module",
   "main": "./lib/index.js",

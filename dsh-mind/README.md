@@ -247,7 +247,7 @@ pnpm demo       # 第二个 adapter（不碰 DSH）
 
 1. `dsh-mind/package.json` 与 `mind-core/package.json` 的 `version` 一起改（自检要求两包一致）
 2. 提交、推送
-3. 打同名 tag 推上去：`git tag v0.3.0 && git push origin v0.3.0`
+3. 打同名 tag 推上去：`git tag v<版本号> && git push origin v<版本号>`
 4. CI 校验 tag 与 `package.json` 的一致后，构建 → 测试 → 自检 → `npm publish --provenance`
 
 **只发一个包**：内核已内联，`dependencies` 为空；`mind-core` 是 `private: true`。
