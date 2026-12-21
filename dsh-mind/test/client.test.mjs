@@ -228,7 +228,7 @@ test('面板数据链路：wire 里 viewSchema 与 view 成对，且 view 给的
  * 这些在真机上的表现都是"设置面板里就是看不到这一页"，而测试全绿。
  * 所以这里给一个假的宿主 ctx，把 `apply` 真的跑一遍，看它到底注册了什么。
  */
-test('设置页：客户端注册了 settings.section（导航名「心念」），且与原有两个座位并存', async () => {
+test('客户端：设置页注册 settings.section，侧栏左下角注册 sidebar.footer.action（弹窗入口）', async () => {
   const pkg = JSON.parse(readText(path.join(ROOT, 'package.json')))
   const loaded = []
   const previousWindow = globalThis.window
@@ -261,26 +261,39 @@ test('设置页：客户端注册了 settings.section（导航名「心念」）
   }
 
   const factoryExports = loaded[0].factory((name) => {
-    if (name !== 'react') throw new Error(`客户端不该 require 别的模块：${name}`)
-    return {
-      createElement: () => null,
-      useState: (initial) => [typeof initial === 'function' ? initial() : initial, () => {}],
-      useEffect: () => {},
+    if (name === 'react') {
+      return {
+        createElement: () => null,
+        useState: (initial) => [typeof initial === 'function' ? initial() : initial, () => {}],
+        useEffect: () => {},
+        useRef: (initial) => ({ current: initial }),
+        Fragment: Symbol('Fragment'),
+      }
     }
+    if (name === 'react-dom') return { createPortal: (node) => node }
+    throw new Error(`客户端不该 require 别的模块：${name}`)
   })
   factoryExports.apply(ctx)
 
   const section = registered.find((entry) => entry.definition.name === 'settings.section')
   assert.ok(section, '必须注册 settings.section —— 不注册的话，DSH 设置面板里就没有这一页')
-  assert.equal(section.definition.id, pkg.name, '这一页的 id 要与包名一致，跟侧栏那一格用同一个')
+  assert.equal(section.definition.id, pkg.name, '这一页的 id 要与包名一致')
   assert.equal(section.definition.label(), '心念', '导航里显示的名字')
   assert.equal(typeof section.definition.inject, 'function', '注册时要给出注入函数')
   assert.equal(typeof section.component, 'function', '这一页必须挂组件，否则点进去是空白')
 
-  // 原来那两个座位不能被挤掉（侧栏那一格 + 中间那一页）
-  assert.ok(injected.includes('sidebar.panellist'), '侧栏那一格还在')
-  assert.ok(injected.includes('main'), '中间那一页还在')
+  // 2026-12-21：心念入口从「侧栏一排」挪到「侧栏左下角按钮」，点开是弹窗。
+  const footer = registered.find((entry) => entry.definition.name === 'sidebar.footer.action')
+  assert.ok(footer, '必须注册 sidebar.footer.action —— 不注册的话左下角就没有心念按钮')
+  assert.equal(footer.definition.id, pkg.name, '按钮的 id 要与包名一致')
+  assert.equal(typeof footer.definition.inject, 'function', '按钮要注入 ctx（弹窗里的页面要用）')
+  assert.equal(typeof footer.component, 'function', '按钮必须挂组件')
+  assert.ok('ctx' in footer.definition.inject(), '按钮的注入里要有 ctx')
+
+  assert.ok(injected.includes('sidebar.footer.action'), '侧栏底部按钮那个座位要在')
   assert.ok(injected.includes('settings.section'), '设置那一页要在')
+  assert.ok(!injected.includes('sidebar.panellist'), '不再占侧栏那一排（那里只能开中间页）')
+  assert.ok(!injected.includes('main'), '不再注册中间页（改弹窗了）')
 
   // 客户端与宿主各写了一份路由前缀常量（客户端 bundle 连 require('./x') 都解析不到，没有共享模块这条路）。
   // 两边漂开的表现是"设置页永远是空的"——这条断言就是把它钉住。

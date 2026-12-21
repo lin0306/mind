@@ -1,33 +1,36 @@
 /**
- * dsh-mind 的**客户端半边**：侧栏上方一排里的「心念」入口 + 中间那一栏的状态页。
+ * dsh-mind 的**客户端半边**：侧栏左下角的一颗「心念」按钮 + 它打开的弹窗。
  *
  * 三条硬规矩（写在最前面，免得以后手滑）：
  *
  * 1. 这个文件最后会被包成 **CJS factory**（见 `scripts/build-client.mjs`）：
  *    `window.__ModuleLoader__.load({ id: 'dsh-mind', factory: (require) => { … } })`。
- *    所以这里**不能用 ESM import、不能用 JSX**，只能 `require('react')`；
+ *    所以这里**不能用 ESM import、不能用 JSX**，只能 `require('react')`（弹窗另用
+ *    `require('react-dom')` 的 `createPortal`，两者都在宿主的共享模块表里）；
  * 2. 面板**不做任何格式化**：把中枢通过会话投影 wire 过来的 `sections` 原样画出来。
  *    这样「中文措辞」只有一处真相（core 里那组 describe / render 函数），不会两端各写一套然后慢慢跑偏。
  *    （写注释时注意：不要在块注释里写出星号加斜杠那两个字符，会**提前关闭注释**，报错还指向后面几行。）
  * 3. 拿不到数据就**如实说拿不到**，绝不编一个看起来正常的空面板——那是最难查的一类错。
  *
  * 这里同时挂着**两个座位**：
- * - `sidebar.panellist` + `main`：侧栏那一格与中间的状态页（就是上面说的"侧栏一排 + 中间页"）；
+ * - `sidebar.footer.action`：侧栏左下角的按钮（就是上面说的那颗）；
  * - `settings.section`：DSH **设置**面板里的一页「心念」——用户点名要的那个（"设置面板里根本就看不到"）。
  *   它通过宿主自己的受围栏路由 `/dsh-mind/api/settings.get|settings.update` 读写配置，
  *   值的真相在宿主那边（这条路由的宿主半边是 `src/settings-bridge.ts`），
  *   客户端**不另存一份**——存一份就是两个真相，改完在别处一看还是旧的。
  *
- * ## 为什么是「侧栏一排 + 中间页」，而不是「底部按钮 + 浮层弹窗」
+ * ## 为什么从「侧栏一排 + 中间页」改成「底部按钮 + 弹窗」（2026-12-21）
  *
- * 试过弹窗，结果是错的：侧栏那一排（`sidebar.panellist`）的**点击权在宿主**。
- * 官方目录里写得明明白白——"Global panel icons. Each list id addresses the matching main panel;
- * the sidebar owns the button and resolves its label from list metadata."
- * shell 拥有那一格的按钮、标签、高亮与切换，它把点击翻译成"用同一个 id 打开 `main` 槽里的页面"。
+ * 用户的原话：「现在心念是打开一个新的界面，这个效果不是很好，我想改成弹窗的形式…
+ * 位置，我想放到左下角，然后以按钮的形式」。
  *
- * 也就是说：**要么进来当一排里的一格（那就开中间页），要么就别进那一排**。
- * 想做弹窗只能挪到 `sidebar.footer.action` + `shell.overlay`，但那个位置在左下角、和"设置"挤在一起，
- * 而且自己画的浮层永远不像宿主自己的东西。所以按平台给的正路走：占一格 + 开一页。
+ * 以前 `sidebar.panellist` 是一整排里的**一格**：点击权在宿主，点它只会打开 `main` 槽里
+ * 的一整页（那是宿主给全局面板的正路）。用户现在要的是**一个小按钮 + 弹窗**，
+ * 那就不能占那一排，得挪到 `sidebar.footer.action`（侧栏底部、设置区上方），
+ * 自己画按钮、自己管开关；点开时把页面用 `createPortal` 挂到 `document.body` 上。
+ *
+ * 注意：页面的内容还是那个 `MindPage`，只是外面套了一层弹窗壳（遮罩 + 圆角面板 + 关闭）。
+ * 这样「心念」页的数据与排版一处没变，变的是它出现在哪儿、怎么出现。
  */
 
 // 客户端 bundle 里没有 Node 类型，`require` 由宿主工厂注入，所以要自己声明。
@@ -44,10 +47,28 @@ interface ReactLike {
    * 这正是 ref 的用途（`useState` 会多画一次，还会因为闭包拿到旧值）。
    */
   useRef: <T>(initial: T) => { current: T }
+  /** 弹窗要在同一组返回值里放「按钮 + 传送门」，需要一个不产生 DOM 的包裹元素。 */
+  Fragment?: unknown
 }
 
 const react = require('react') as ReactLike
 const h = react.createElement
+
+/**
+ * 弹窗要挂到 `document.body`：侧栏那一列有 overflow 与层叠上下文，
+ * 留在里面会被裁掉、被别的层压住。`react-dom` 和 `react` 一样在宿主的共享模块表里，
+ * 不需要额外装依赖。
+ *
+ * 拿不到就退回原位渲染（`position: fixed` 仍然生效），不让整个客户端因此起不来。
+ */
+const reactDom = ((): { createPortal?: (node: unknown, container: Element) => unknown } => {
+  try {
+    return require('react-dom') as { createPortal?: (node: unknown, container: Element) => unknown }
+  } catch {
+    return {}
+  }
+})()
+const createPortal = reactDom.createPortal
 
 /** 中枢 wire 过来的视图（与 `dsh-mind/src/projection.ts` 的 `MindView` 一一对应）。 */
 interface MindView {
@@ -194,48 +215,31 @@ function sessionTitle(ctx: ClientCtx | undefined, sessionId: string | undefined)
 export const inject = ['slots']
 
 /**
- * 座位 id：侧栏那一格与 `main` 那一页用同一个 id，宿主就是靠它把两者对上的。
- *
- * 它等于**包名**（`@lin0306/dsh-mind`）——这条是有测试盯着的：
- * 设置页那一栏的 id 必须和侧栏那一格一致，而侧栏那格的 id 又必须与 loader 的 id 同源。
+ * 座位 id：侧栏按钮与设置页那一栏都用它。它等于**包名**（`@lin0306/dsh-mind`）——
+ * 有测试盯着：两个座位的 id 必须与包名同源。
  * 注意它**不参与** HTTP 路由（路由是下面独立的 `SETTINGS_ROUTE`），所以带 `/` 不会破路由。
  */
 const PANEL_ID = '@lin0306/dsh-mind'
-
-/**
- * 排在哪儿。
- *
- * 现有占位（`sidebar.panellist` 的实测 occupants）：宿主自己的 Plugins = 0、Scheduled tasks = 10，
- * 插件们的上下文洞察 = 20、任务看板 = 20。取 30 → 紧挨在那几个之后、仍在**上方这一排**里，
- * 既不在底部，也不去抢宿主自己页面的位置。
- */
-const PANEL_ORDER = 30
 
 export function apply(ctx: ClientCtx): void {
   // 钉住的那块说明要能用 Esc 关掉（装一次就够，插件只 apply 一次）
   installTipEscape()
 
-  // ① 侧栏上方那一排里的一格。宿主负责按钮、标签、高亮与切换，我只提供图标与标签文字。
-  ctx.slots.inject('sidebar.panellist', () =>
-    ctx.slots.register(
-      { name: 'sidebar.panellist', id: PANEL_ID, order: PANEL_ORDER, label: () => '心念' },
-      MindIcon,
-    ),
-  )
-
-  // ② 中间那一栏的页面。宿主按 id 找到它；座位上把当前会话 id 交过来（收不到也有兜底）。
+  // ① 侧栏左下角那颗按钮（2026-12-21 用户要求：从上方那一排挪下来，点开是弹窗）。
   //
-  // `inject` 的返回值就是页面的 props——**必须把 ctx 一起交过去**。
-  // 只给 `sessionId` 的话，页面里拿不到 `ctx.slots` / `ctx.get`，点开就是一片空（这里栽过一次）。
-  ctx.slots.inject('main', () =>
+  // `sidebar.footer.action` 是宿主给侧栏底部留的动作位：按钮的几何与 hover 归占位者自己
+  // （宿主 CSS 原话："Each occupant owns its button geometry and hover chrome"）。
+  // 座位交来 `wide`；我们把 ctx 一起注进去，弹窗里的 MindPage 要用它读投影/会话快照。
+  // 不再占 `sidebar.panellist` + `main`：那一排的点击权在宿主，只能打开中间页——做不到弹窗。
+  ctx.slots.inject('sidebar.footer.action', () =>
     ctx.slots.register(
-      { name: 'main', key: PANEL_ID, inject: (sessionId: unknown) => ({ sessionId, ctx }) },
-      MindPage,
+      { name: 'sidebar.footer.action', id: PANEL_ID, inject: () => ({ ctx }) },
+      MindEntry,
     ),
   )
 
-  // ③ DSH **设置**面板里的一页。用户点名要的就是这一页：
-  //    "设置面板里根本就看不到"——`sidebar.panellist` 那一格是侧栏，不是设置面板，两者互不相干。
+  // ② DSH **设置**面板里的一页。用户点名要的就是这一页：
+  //    "设置面板里根本就看不到"——设置面板与侧栏是两回事。
   //
   // `order` 取 40：设置面板里的页是按这个数排的（实测 better-sidebar 用 100、llm-retry-settings 用 15），
   // 放在它们之间，不抢最前面。
@@ -249,10 +253,10 @@ export function apply(ctx: ClientCtx): void {
 }
 
 /**
- * 侧栏那一格的图标：一颗心 + 一条穿过它的脉搏（和仓库里的 `icon.svg` 同一个意思，只是缩到十几个像素）。
+ * 「心念」的图标：一颗心 + 一条穿过它的脉搏（和仓库里的 `icon.svg` 同一个意思，只是缩到十几个像素）。
  *
- * 宿主给的 props 是 `{ size, active }`：`size` 是它要的边长，`active` 表示这一格当前是否被选中。
- * 跟着它走，才不会和相邻那几格的大小、粗细对不齐。
+ * props 是 `{ size, active }`：`size` 是边长，`active`（打开弹窗时）把里面淡淡填上。
+ * 跟着它走，才不会和邻近的图标大小、粗细对不齐。
  */
 function MindIcon(props: { size?: number; active?: boolean }): unknown {
   const size = typeof props?.size === 'number' && props.size > 0 ? props.size : 16
@@ -277,6 +281,115 @@ function MindIcon(props: { size?: number; active?: boolean }): unknown {
     }),
     h('path', { key: 'pulse', d: 'M3.1 7.9h1.6l.6-1.5.9 2.8.7-1.3h1.6' }),
   )
+}
+
+/** 弹窗右上角的关闭图标（和宿主弹窗里的 × 同一个样子）。 */
+function CloseIcon(): unknown {
+  return h(
+    'svg',
+    {
+      width: 14,
+      height: 14,
+      viewBox: '0 0 16 16',
+      fill: 'none',
+      stroke: 'currentColor',
+      strokeWidth: 1.4,
+      strokeLinecap: 'round',
+      'aria-hidden': 'true',
+    },
+    h('path', { d: 'M3.5 3.5l9 9M12.5 3.5l-9 9' }),
+  )
+}
+
+/**
+ * 侧栏左下角的「心念」按钮 + 弹窗（2026-12-21）。
+ *
+ * ## 它为什么长这样
+ *
+ * 用户给了对照图：侧栏底部那种 36×36 的小图标按钮（悬停亮一个圆角底）。
+ * 宿主 `sidebar.footer.action` 席位不管按钮长什么样——「Each occupant owns its button
+ * geometry and hover chrome」——所以我们自己画：36×36、透明底、悬停/打开时亮一个圆角底。
+ * 图标还是 `MindIcon`（心 + 脉搏），打开时淡填（`active`），跟以前在那一排里被选中时一致。
+ *
+ * ## 弹窗
+ *
+ * 点开后在 `document.body` 上挂一层：遮罩（点它 / 按 Esc 关）+ 圆角面板。
+ * 面板里就是原来的 `MindPage`——内容和排版一行没改，只是不再占中间那一栏。
+ */
+function MindEntry(props: { wide?: boolean; ctx?: ClientCtx }): unknown {
+  const [open, setOpen] = react.useState(false)
+  const [hover, setHover] = react.useState(false)
+  const [closeHover, setCloseHover] = react.useState(false)
+  const closeRef = react.useRef<unknown>(null)
+  const triggerRef = react.useRef<unknown>(null)
+  const ctx = props?.ctx as ClientCtx
+
+  // 打开时：Esc 关；焦点放到关闭按钮上，键盘/读屏不至于还落在背后的页面上。
+  // 关掉时把焦点还给那颗按钮——它是整个弹窗的入口。
+  react.useEffect(() => {
+    if (!open) return
+    const onKey = (event: KeyboardEvent): void => {
+      if (event.key === 'Escape') setOpen(false)
+    }
+    document.addEventListener('keydown', onKey)
+    const closeButton = closeRef.current as { focus?: () => void } | null
+    closeButton?.focus?.()
+    return () => {
+      document.removeEventListener('keydown', onKey)
+      const triggerButton = triggerRef.current as { focus?: () => void } | null
+      triggerButton?.focus?.()
+    }
+  }, [open])
+
+  const trigger = h(
+    'button',
+    {
+      ref: triggerRef,
+      type: 'button',
+      title: '心念',
+      'aria-label': '心念',
+      'aria-haspopup': 'dialog',
+      'aria-expanded': open,
+      style: hover || open ? S.entryHot : S.entry,
+      onClick: () => setOpen(true),
+      onMouseEnter: () => setHover(true),
+      onMouseLeave: () => setHover(false),
+    },
+    h(MindIcon, { key: 'icon', size: 16, active: open }),
+  )
+
+  if (!open) return trigger
+
+  const dialog = h(
+    'div',
+    { key: 'modal', style: S.modalRoot, role: 'presentation' },
+    h('div', { key: 'mask', style: S.modalMask, 'aria-hidden': 'true', onClick: () => setOpen(false) }),
+    h(
+      'div',
+      { key: 'dialog', style: S.modalDialog, role: 'dialog', 'aria-modal': 'true', 'aria-label': '心念' },
+      h(
+        'button',
+        {
+          key: 'close',
+          ref: closeRef,
+          type: 'button',
+          'aria-label': '关闭',
+          style: closeHover ? S.modalCloseHot : S.modalClose,
+          onClick: () => setOpen(false),
+          onMouseEnter: () => setCloseHover(true),
+          onMouseLeave: () => setCloseHover(false),
+        },
+        h(CloseIcon, { key: 'x' }),
+      ),
+      h('div', { key: 'body', style: S.modalBody }, h(MindPage, { key: 'page', ctx })),
+    ),
+  )
+
+  const overlay =
+    typeof createPortal === 'function' && typeof document !== 'undefined' ? createPortal(dialog, document.body) : dialog
+
+  // 用 Fragment 把按钮和传送门包在一起；没有 Fragment 时退回数组（React 18+ 都认）。
+  return react.Fragment === undefined ? [trigger, overlay] : h(react.Fragment, null, trigger, overlay)
 }
 
 /** 会话列表快照。 */
@@ -1640,6 +1753,105 @@ const S: Record<string, Record<string, unknown>> = {
   },
   // 滚动条挂在 page 上（贴着容器边），内容再居中，免得滚条压在文字上
   inner: { maxWidth: '760px', margin: '0 auto' },
+  // ── 侧栏左下角那颗「心念」按钮 + 弹窗（2026-12-21）─────────────────
+  //
+  // 按钮照着宿主侧栏那几颗小图标按钮：36×36、透明底、悬停/打开时亮一个圆角底。
+  // 颜色与圆角一律走主题 token——写死的颜色在别的皮肤下会瞎。
+  entry: {
+    flex: 'none',
+    display: 'inline-flex',
+    alignItems: 'center',
+    justifyContent: 'center',
+    width: '36px',
+    height: '36px',
+    padding: 0,
+    border: 'none',
+    borderRadius: 'var(--dsw-radius-md, 8px)',
+    background: 'transparent',
+    color: 'var(--dsw-alias-label-secondary, #666)',
+    cursor: 'pointer',
+    transition: 'background-color 120ms ease, color 120ms ease',
+  },
+  entryHot: {
+    flex: 'none',
+    display: 'inline-flex',
+    alignItems: 'center',
+    justifyContent: 'center',
+    width: '36px',
+    height: '36px',
+    padding: 0,
+    border: 'none',
+    borderRadius: 'var(--dsw-radius-md, 8px)',
+    background: 'var(--dsw-alias-interactive-bg-hover, rgba(127, 127, 127, 0.12))',
+    color: 'var(--dsw-alias-label-primary, #111)',
+    cursor: 'pointer',
+    transition: 'background-color 120ms ease, color 120ms ease',
+  },
+  // 弹窗：遮罩铺满视口，面板居中；尺寸按宿主 Modal 的 token 来，只是更宽（里面是两列图表）。
+  modalRoot: {
+    position: 'fixed',
+    inset: 0,
+    zIndex: 1000,
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'center',
+    padding: '24px',
+  },
+  modalMask: {
+    position: 'absolute',
+    inset: 0,
+    background: 'var(--dsw-alias-bg-mask-1, rgba(0, 0, 0, 0.35))',
+    backdropFilter: 'var(--dsw-mask-blur, blur(2px))',
+  },
+  modalDialog: {
+    position: 'relative',
+    zIndex: 1,
+    boxSizing: 'border-box',
+    display: 'flex',
+    flexDirection: 'column',
+    width: 'min(960px, 100%)',
+    height: 'min(84vh, 840px)',
+    overflow: 'hidden',
+    borderRadius: 'var(--dsw-radius-panel, 16px)',
+    background: 'var(--dsw-alias-bg-layer-2, #fff)',
+    boxShadow: 'var(--dsw-elevation-prominent, 0 20px 60px rgba(0, 0, 0, 0.28))',
+  },
+  // MindPage 自己是 height:100% + overflowY:auto；这里给它一个确定高度的容器。
+  modalBody: { flex: '1 1 auto', minHeight: 0, display: 'flex', flexDirection: 'column', overflow: 'hidden' },
+  modalClose: {
+    position: 'absolute',
+    top: '14px',
+    right: '14px',
+    zIndex: 2,
+    display: 'inline-flex',
+    alignItems: 'center',
+    justifyContent: 'center',
+    width: '28px',
+    height: '28px',
+    padding: 0,
+    border: 'none',
+    borderRadius: 'var(--dsw-radius-sm, 8px)',
+    background: 'transparent',
+    color: 'var(--dsw-alias-label-secondary, #666)',
+    cursor: 'pointer',
+  },
+  modalCloseHot: {
+    position: 'absolute',
+    top: '14px',
+    right: '14px',
+    zIndex: 2,
+    display: 'inline-flex',
+    alignItems: 'center',
+    justifyContent: 'center',
+    width: '28px',
+    height: '28px',
+    padding: 0,
+    border: 'none',
+    borderRadius: 'var(--dsw-radius-sm, 8px)',
+    background: 'var(--dsw-alias-interactive-bg-hover, rgba(127, 127, 127, 0.12))',
+    color: 'var(--dsw-alias-label-primary, #111)',
+    cursor: 'pointer',
+  },
   // ── 顶层 tab（此刻 / 想法 / 记忆）────────────────────────────────
   //
   // 一条**贯穿的细底线** + 选中项贴底的 2px 实线。第一版给每个 tab 都设了
