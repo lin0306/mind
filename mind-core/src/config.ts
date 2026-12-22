@@ -66,6 +66,15 @@ export interface MindTunables {
   /** 改动内核所需的证据跨越天数。 */
   /** 内核变化历史保留条数。 */
   kernelHistoryKeep: number
+  /**
+   * 四类变化历史（情绪 / 心境 / 性格 / 说话习惯）保留多少天。
+   *
+   * 用户 2026-12-22 的要求：不要只留最近 10 条，要"一个时间段的历史"。
+   * 0 = 不留历史（只留当前值）。
+   */
+  historyKeepDays: number
+  /** 四类变化历史最多多少条（时间窗内的硬上限，防止一条长会话把状态撑爆）。 */
+  historyMax: number
 
   // ── 记忆 ─────────────────────────────────────────────
   /** 短期记忆（会被注入）最多留几条。 */
@@ -146,6 +155,9 @@ export const DEFAULT_TUNABLES: MindTunables = {
   voiceDrift: 0.2,
   kernelDrift: 0.02,
   kernelHistoryKeep: 20,
+  // 历史：默认留 7 天；2000 条是硬上限（正常会话碰不到，极端情况兜底）。
+  historyKeepDays: 7,
+  historyMax: 2000,
 
   // 与设置页那份保持一致（那边是 6 / 400）。两处不同的默认值 = 用户永远调不到他看到的那个数。
   // 短期 6 条：这些是每轮都要注入的，多于六条就是拿上下文换"记性"，不划算。

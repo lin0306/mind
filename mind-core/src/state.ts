@@ -13,6 +13,7 @@ import type {
   AffectState,
   BigFiveAxis,
   CharacterState,
+  HistoryRecord,
   MemoryEntry,
   MemoryState,
   MindPersist,
@@ -135,6 +136,67 @@ export function normalizeCharacter(raw: unknown): CharacterState {
 // `emptyExpress` / `normalizeExpress` / `SITUATION_KINDS` / `MAX_EPISODES` 已删（2026-12-01）：
 // 表达层整层不做，见 types.ts 里 `SituationKind` 那段说明。老档案里的 `express` 键折叠时直接忽略。
 
+/**
+ * 规范化变化历史（2026-12-22 新增）。
+ *
+ * 旧状态里没有这个字段 → 空数组（不补假历史）；来自 JSON 的脏条目宁可丢掉，
+ * 也不许让面板读到"看着像数字、其实不是"的东西。
+ */
+function normalizeHistory(raw: unknown, t: MindTunables): HistoryRecord[] {
+  const out: HistoryRecord[] = []
+  for (const item of arr<unknown>(raw)) {
+    if (item === null || typeof item !== 'object') continue
+    const o = item as Record<string, unknown>
+    const at = num(o['at'], Number.NaN)
+    if (!Number.isFinite(at)) continue
+    const source = str(o['source'])
+    switch (o['kind']) {
+      case 'emotion': {
+        const emotions = arr<unknown>(o['emotions'])
+          .map((entry) => {
+            const e = (entry ?? {}) as Record<string, unknown>
+            const word = str(e['word'])
+            if (word === '') return null
+            return { word, strength: Math.min(Math.max(num(e['strength'], 0), 0), 1) }
+          })
+          .filter((entry): entry is { word: string; strength: number } => entry !== null)
+        out.push({ kind: 'emotion', at, source, emotions })
+        break
+      }
+      case 'mood': {
+        out.push({ kind: 'mood', at, source, mood: vec(o['mood'], t.baseline) })
+        break
+      }
+      case 'character': {
+        out.push({ kind: 'character', at, source, character: normalizeCharacter(o['character']) })
+        break
+      }
+      case 'voice': {
+        const v = (o['voice'] ?? {}) as Record<string, unknown>
+        const fallback = emptyVoice()
+        out.push({
+          kind: 'voice',
+          at,
+          source,
+          voice: {
+            brevity: num(v['brevity'], fallback.brevity),
+            warmth: num(v['warmth'], fallback.warmth),
+            directness: num(v['directness'], fallback.directness),
+            initiative: num(v['initiative'], fallback.initiative),
+            rigor: num(v['rigor'], fallback.rigor),
+            candor: num(v['candor'], fallback.candor),
+          },
+        })
+        break
+      }
+      default:
+        // 认不出的类别直接丢（将来删了某类，老状态也不会炸）
+        break
+    }
+  }
+  return out
+}
+
 /** 会话状态根。 */
 export function emptyState(t: MindTunables = DEFAULT_TUNABLES, now = 0): MindState {
   return {
@@ -147,6 +209,8 @@ export function emptyState(t: MindTunables = DEFAULT_TUNABLES, now = 0): MindSta
     // 同上：会话 id 也由会话头填，拿不到就是空串（这时未分组会话的记忆不标出处）。
     session: '',
     progress: emptyProgress(0),
+    // 四类变化历史（2026-12-22）：新会话从空开始；由 apply 边折边记。
+    history: [],
     pulses: [],
     folded: 0,
     updatedAt: now,
@@ -490,6 +554,8 @@ export function normalizeState(raw: unknown, t: MindTunables = DEFAULT_TUNABLES,
     // 老状态里的 `express`（表达层）已不做：读的时候**直接忽略**，不迁移、不报错。
     // 老状态没有性格（2026-11-23 才加）：回落成"全都是 0.5、零证据"（等于"还不知道"）
     character: normalizeCharacter(o['character']),
+    // 四类变化历史（2026-12-22 新增）：老状态没有就是空，不补假历史。
+    history: normalizeHistory(o['history'], t),
     // 老状态没有 workspace：回落成空串（未知工作区 = 只认全局条目），不炸
     workspace: str(o['workspace']),
     // 老状态也没有会话 id：回落成空串（这时未分组会话的记忆不标出处，是坦白不是编造）

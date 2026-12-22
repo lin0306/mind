@@ -101,7 +101,7 @@ interface MindView {
    * 它是**注入里那句话的来源**——面板显示的和真发出去的必然是同一个判断。
    */
   tension?: 'tight' | 'normal' | 'loose'
-  /** 说话习惯四轴 + 漂移半径；`initiative` 是后加的一根（旧宿主不送，面板按 0.5 显示）。 */
+  /** 说话习惯六轴 + 漂移半径；后加的三根旧宿主可能不送，面板按 0.5 显示。 */
   voice?: {
     brevity: number
     warmth: number
@@ -129,12 +129,43 @@ interface MindView {
   } | null
   /** 性格五维（后加）：数值 + 证据条数。 */
   character?: { key: string; label: string; value: number; evidence: number }[]
+  /**
+   * 四类变化历史（2026-12-22 新增；旧宿主不送）。
+   *
+   * 每条都带 `source`（为什么变）。心念弹窗的「历史」页按 kind 分四张曲线，
+   * 将来的会话顶部统计页读同一份数据。
+   */
+  history?: HistoryPointView[]
   // `expressEpisodes` 已删（2026-12-01）：表达层整层不做，这一页从来没渲染过它。
   // `shortMemory` / `shortGroups` 已删（2026-11-24 短期层删掉，面板没有那两张卡了）
   longGroups: MemoryGroupView[]
   memoryKinds: { kind: string; label: string; count: number }[]
   /** 本会话日记：只增不改，最多最近几条（后加；旧宿主不送）。 */
   sessionMemory?: MemoryRowView[]
+}
+
+/** 与内核 `HistoryRecord` 一一对应的一条变化历史（客户端只画，不做判断）。 */
+interface HistoryPointView {
+  kind: 'emotion' | 'mood' | 'character' | 'voice'
+  at: number
+  source: string
+  emotions?: { word: string; strength: number }[]
+  mood?: { valence: number; arousal: number; dominance: number }
+  character?: {
+    conscientiousness: { value: number; evidence: number }
+    stability: { value: number; evidence: number }
+    openness: { value: number; evidence: number }
+    extraversion: { value: number; evidence: number }
+    agreeableness: { value: number; evidence: number }
+  }
+  voice?: {
+    brevity: number
+    warmth: number
+    directness: number
+    initiative: number
+    rigor: number
+    candor: number
+  }
 }
 
 /** 一条记忆（文字与标签都由中枢给好，这里只画）。 */
@@ -915,6 +946,7 @@ function normalizeView(view: MindView): MindView {
     longGroups: Array.isArray(view.longGroups) ? view.longGroups : [],
     memoryKinds: Array.isArray(view.memoryKinds) ? view.memoryKinds : [],
     sessionMemory: Array.isArray(view.sessionMemory) ? view.sessionMemory : [],
+    history: Array.isArray(view.history) ? view.history : [],
   }
 }
 
@@ -1098,15 +1130,16 @@ function Fold(props: {
  * 评价性的句子一律不写。
  */
 const TIP_NOW = [
-  '雷达图：每一根轴是一个情绪，刻度 0–1；离中心越远就是它此刻有多强。',
-  '只画此刻在的情绪：没有数据的那根轴不显示，所以轴的数量会变；颜色固定，同一个词永远同一种颜色。',
-  '灰网格是 0.25 / 0.5 / 0.75 / 1 的参照；鼠标放到圆点或名字上：它是什么意思、最近因为什么涨起来、这段被点起过几次。',
-  '下面三条是心境：效价（难受↔舒服）、唤醒（松↔紧）、支配感；再下面一行是这一轮的档位。',
+  '「此刻」是变得快的两类：心境（三条进度条）和情绪（雷达图）。',
+  '心境：效价（难受↔舒服）、唤醒（松↔紧）、支配感（使不使得上劲）——是这一整段过得怎么样，比单次情绪慢得多。',
+  '情绪：每一根轴是一个情绪，刻度 0–1；只画此刻在的情绪，所以轴的数量会变；颜色固定，同一个词永远同一种颜色。',
+  '「这一轮」那行不是新的数值，是此刻的情绪合成的档位（松 / 正常 / 紧）——也就是注入里会怎么说。',
 ]
 const TIP_PERSONA = [
-  '雷达图：三个轴是说话习惯（简洁 / 温度 / 直给），0–1，出厂都是 0.50。',
-  '灰虚线＝出厂形状，蓝实线＝现在；偏出去多少就是被改了多少。',
-  '鼠标放到轴端文字或顶点上：这一轴管什么、偏了多少、还能漂多少。',
+  '「人设」是变得慢的两类：性格（五条行为条）和说话习惯（六轴雷达图）。',
+  '性格：不是它自己说的，是从实际做的事里数出来的；每条带证据数，不到 3 条就标"证据不足"。',
+  '说话习惯：六根轴出厂都是 0.50，灰虚线＝出厂形状、蓝实线＝现在；按周慢慢漂。',
+  '鼠标放到条、顶点或轴端文字上：这一项是什么、现在的值、它是被什么推动的。',
 ]
 
 /**
@@ -1217,6 +1250,281 @@ function Tip(props: { lines: string[] }): unknown {
   )
 }
 
+/**
+ * 分段切换（2026-12-22 新增，参考用户给的「单行滚动 / 多行显示」样式）。
+ *
+ * 这是**公共组件**：心念弹窗当前/历史用它，将来会话顶部的统计页也可复用。
+ * 不在调用处各写一个两段按钮——那种复制品过两步就会各有各的圆角与字号。
+ */
+function Segmented<T extends string>(props: {
+  options: readonly { value: T; label: string }[]
+  value: T
+  onChange: (value: T) => void
+  ariaLabel?: string
+}): unknown {
+  return h(
+    'div',
+    { role: 'tablist', 'aria-label': props.ariaLabel, style: S.segmented },
+    ...props.options.map((option) =>
+      h(
+        'button',
+        {
+          key: option.value,
+          type: 'button',
+          role: 'tab',
+          'aria-selected': props.value === option.value,
+          style: { ...S.segment, ...(props.value === option.value ? S.segmentOn : {}) },
+          onClick: () => props.onChange(option.value),
+        },
+        option.label,
+      ),
+    ),
+  )
+}
+
+/** 时间戳 → `MM-DD HH:mm` 或 `HH:mm`（不走 toLocale：面板不该被系统语言设置改写格式）。 */
+function stampOf(at: number, withDate: boolean): string {
+  if (!Number.isFinite(at) || at <= 0) return ''
+  const date = new Date(at)
+  const pad = (value: number): string => String(value).padStart(2, '0')
+  const hm = `${pad(date.getHours())}:${pad(date.getMinutes())}`
+  return withDate ? `${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${hm}` : hm
+}
+
+/** 三类固定轴（心境 / 性格 / 说话习惯）的历史曲线配色：同一根轴永远同一个颜色。 */
+const MOOD_AXIS_COLORS: Record<'valence' | 'arousal' | 'dominance', string> = {
+  valence: '#5A78C8',
+  arousal: '#D08A3C',
+  dominance: '#3FA98B',
+}
+const CHARACTER_AXIS_COLORS: Record<string, string> = {
+  conscientiousness: '#5A78C8',
+  stability: '#3FA98B',
+  openness: '#D08A3C',
+  extraversion: '#B96BB4',
+  agreeableness: '#C4603C',
+}
+const VOICE_AXIS_COLORS: Record<string, string> = {
+  brevity: '#5A78C8',
+  warmth: '#D08A3C',
+  directness: '#3FA98B',
+  initiative: '#B96BB4',
+  rigor: '#C4603C',
+  candor: '#6E5470',
+}
+
+interface TrendSeries {
+  label: string
+  color: string
+  values: number[]
+}
+
+/**
+ * 折线图（2026-12-22 新增）。**公共组件**：四类历史曲线与将来统计页的曲线都用这一份。
+ *
+ * - 输入是等长的「时间 + 来源 + 多条序列」；多于 `maxPoints` 时均匀抽稀（保留首尾）；
+ * - x 轴是**真实时间**（不是"第几个点"）：隔得久的两次变化在图上就是隔得远；
+ * - 每个采样列是一条透明热区，悬浮显示这一刻的**全部系列值**与**来源**；
+ * - y 轴范围由调用方给（心境的效价 −1～1、其余 0～1 或 0.5±漂移），不自动缩放——
+ *   人设每步只动 0.01，自动缩放会把微小的漂移画成过山车。
+ */
+function TrendChart(props: {
+  times: number[]
+  series: TrendSeries[]
+  min: number
+  max: number
+  baseline?: number
+  /** 与 times 对齐：每条记录的来源（为什么变）。 */
+  sources?: string[]
+  yFormat?: (value: number) => string
+  emptyText?: string
+  maxPoints?: number
+}): unknown {
+  const allTimes = props.times
+  if (allTimes.length === 0 || props.series.length === 0) {
+    return h('p', { key: 'empty', style: S.sub }, props.emptyText ?? '还没有历史记录。')
+  }
+  const total = allTimes.length
+  const maxPoints = Math.max(2, props.maxPoints ?? 90)
+  let indices = allTimes.map((_, index) => index)
+  if (total > maxPoints) {
+    const picked: number[] = []
+    const step = (total - 1) / (maxPoints - 1)
+    for (let i = 0; i < maxPoints; i += 1) picked.push(Math.round(i * step))
+    picked[picked.length - 1] = total - 1
+    indices = [...new Set(picked)]
+  }
+  const times = indices.map((index) => allTimes[index] as number)
+  const series = props.series.map((item) => ({
+    label: item.label,
+    color: item.color,
+    values: indices.map((index) => {
+      const value = item.values[index]
+      return typeof value === 'number' && Number.isFinite(value) ? value : 0
+    }),
+  }))
+  const min = Number.isFinite(props.min) ? props.min : 0
+  const max = Number.isFinite(props.max) && props.max > min ? props.max : min + 1
+  const fmt = props.yFormat ?? ((value: number) => value.toFixed(2))
+
+  const w = 440
+  const hgt = 210
+  const padL = 36
+  const padR = 10
+  const padT = 10
+  const padB = 24
+  const plotW = w - padL - padR
+  const plotH = hgt - padT - padB
+  const t0 = times[0] as number
+  const t1 = times[times.length - 1] as number
+  const span = t1 - t0
+  const xAt = (index: number): number =>
+    times.length === 1
+      ? padL + plotW / 2
+      : padL + (span > 0 ? (((times[index] as number) - t0) / span) * plotW : (index / (times.length - 1)) * plotW)
+  const yAt = (value: number): number => {
+    const clamped = Math.max(min, Math.min(max, value))
+    return padT + (1 - (clamped - min) / (max - min)) * plotH
+  }
+
+  const parts: unknown[] = []
+  const ticks = [min, (min + max) / 2, max]
+  for (const value of ticks) {
+    parts.push(
+      h('line', {
+        key: `grid${value}`,
+        x1: padL,
+        y1: yAt(value),
+        x2: padL + plotW,
+        y2: yAt(value),
+        stroke: 'rgba(140,140,150,0.18)',
+        strokeWidth: 1,
+      }),
+    )
+    parts.push(
+      h(
+        'text',
+        {
+          key: `gy${value}`,
+          x: padL - 6,
+          y: yAt(value) + 3.5,
+          fontSize: 10,
+          fill: '#9ca3af',
+          textAnchor: 'end',
+        },
+        fmt(value),
+      ),
+    )
+  }
+  if (typeof props.baseline === 'number' && props.baseline >= min && props.baseline <= max) {
+    parts.push(
+      h('line', {
+        key: 'baseline',
+        x1: padL,
+        y1: yAt(props.baseline),
+        x2: padL + plotW,
+        y2: yAt(props.baseline),
+        stroke: 'rgba(140,140,150,0.5)',
+        strokeWidth: 1,
+        strokeDasharray: '4 3',
+      }),
+    )
+  }
+  // x 轴只标首尾（中间留白）：时间格式跟着跨度走——超过一天带日期，一天内只写时刻。
+  const withDate = span > 86_400_000
+  parts.push(
+    h(
+      'text',
+      { key: 'x0', x: times.length === 1 ? padL + plotW / 2 : padL, y: hgt - 6, fontSize: 10, fill: '#9ca3af', textAnchor: times.length === 1 ? 'middle' : 'start' },
+      stampOf(t0, withDate),
+    ),
+  )
+  if (times.length > 1) {
+    parts.push(
+      h(
+        'text',
+        { key: 'x1', x: padL + plotW, y: hgt - 6, fontSize: 10, fill: '#9ca3af', textAnchor: 'end' },
+        stampOf(t1, withDate),
+      ),
+    )
+  }
+
+  series.forEach((item, si) => {
+    const points = item.values.map((value, i) => `${xAt(i).toFixed(1)},${yAt(value).toFixed(1)}`).join(' ')
+    parts.push(
+      h('polyline', {
+        key: `s${si}`,
+        points,
+        fill: 'none',
+        stroke: item.color,
+        strokeWidth: 1.7,
+        strokeLinejoin: 'round',
+        strokeLinecap: 'round',
+      }),
+    )
+    item.values.forEach((value, i) => {
+      parts.push(h('circle', { key: `p${si}-${i}`, cx: xAt(i), cy: yAt(value), r: 2, fill: item.color }))
+    })
+  })
+
+  // 每一列一个透明热区：悬浮时把这一列的**所有值**和来源一起给出。
+  // 边界取相邻点的中点——按等宽列铺会在间隔不等时互相盖住， hover 到后画的那列上。
+  times.forEach((time, i) => {
+    const left = i === 0 ? padL : (xAt(i - 1) + xAt(i)) / 2
+    const right = i === times.length - 1 ? padL + plotW : (xAt(i) + xAt(i + 1)) / 2
+    const x0 = times.length === 1 ? padL + plotW / 2 - 40 : left
+    const colW = times.length === 1 ? 80 : Math.max(1, right - left)
+    const source = props.sources?.[indices[i] as number] ?? ''
+    const lines = [
+      stampOf(time, true),
+      `来源：${source === '' ? '这条记录没有来源' : source}`,
+      ...series.map((item) => `${item.label} ${fmt(item.values[i] as number)}`),
+    ]
+    parts.push(
+      h('rect', {
+        key: `h${i}`,
+        x: x0,
+        y: padT,
+        width: colW,
+        height: plotH,
+        fill: 'transparent',
+        ...hoverTip(lines),
+      }),
+    )
+  })
+
+  const legend = h(
+    'div',
+    { key: 'legend', style: S.chartLegend },
+    ...series.map((item, index) =>
+      h(
+        'span',
+        { key: `lg${index}`, style: S.legendItem },
+        h('span', { style: { ...S.legendDot, background: item.color } }),
+        item.label,
+      ),
+    ),
+  )
+  return h(
+    'div',
+    { key: 'trend' },
+    h(
+      'div',
+      { style: { width: '100%', aspectRatio: `${w} / ${hgt}`, margin: '2px 0 4px' } },
+      h(
+        'svg',
+        {
+          viewBox: `0 0 ${w} ${hgt}`,
+          preserveAspectRatio: 'xMidYMid meet',
+          style: { display: 'block', width: '100%', height: '100%' },
+        },
+        ...parts,
+      ),
+    ),
+    legend,
+  )
+}
+
 /** 中间那一栏的状态页：一句话现状 + 四区，外加"没话说"时的自查线索。 */
 function MindPage(props: { sessionId?: string; ctx?: ClientCtx }): unknown {
   // 正常情况下来自座位注入（见 `apply` 里的 `inject`）；真拿不到就按"没有状态"如实显示，不编。
@@ -1256,6 +1564,8 @@ function MindPage(props: { sessionId?: string; ctx?: ClientCtx }): unknown {
    * tab 先把用途分开，块内再折叠（`Fold`）——层级只有两级，不玩第三级。
    */
   const [tab, setTab] = react.useState<string>('now')
+  // 「人设」页里当前值 / 历史曲线（2026-12-22）。默认看当前值——历史是补充视图。
+  const [personaMode, setPersonaMode] = react.useState<'now' | 'history'>('now')
   // 两页（2026-11-25 用户："一个 tab 是数据统计类的，一个是文字类的记忆等数据"）
   const tabData: unknown[] = []
   const tabMemory: unknown[] = []
@@ -1326,6 +1636,19 @@ function MindPage(props: { sessionId?: string; ctx?: ClientCtx }): unknown {
       // 那三行来自思想层，而思想层整个砍掉（用户裁定：只留人设与记忆两块）。
       // 2026-12-18：顺序固定——**进度条在前、图在后**（用户：「两边的顺序都固定一下，
       // 进度条然后是图」）；人设那张卡本来就是条 → 图，两边同构。
+      h(
+        'h3',
+        { key: 'mood-h', style: S.groupTitle },
+        '心境',
+        h(Tip, {
+          key: 'tip',
+          lines: [
+            '心境：效价 / 唤醒 / 支配感三条进度条——是一整段过得怎么样，不是三种情绪。',
+            '效价 −1～1（难受↔舒服），唤醒 0～1（松↔紧），支配感 0～1（使不使得上劲）。',
+            '它比单次情绪慢得多（半衰期 12 小时），会自己回落到基线；下面那行「这一轮」是情绪合成的档位，不是它的一维。',
+          ],
+        }),
+      ),
       view.mood === undefined
         ? h('p', { key: 'stale', style: S.hint }, STALE_HOST)
         : h(
@@ -1377,6 +1700,19 @@ function MindPage(props: { sessionId?: string; ctx?: ClientCtx }): unknown {
               ),
             ),
           ),
+      h(
+        'h3',
+        { key: 'emotion-h', style: { ...S.groupTitle, marginTop: '12px' } },
+        '情绪',
+        h(Tip, {
+          key: 'tip',
+          lines: [
+            '情绪：雷达图；一根轴一个情绪词，刻度 0–1，离中心越远越强。',
+            '只画此刻在的情绪：没有数据的那根轴不显示，所以轴的数量会变；颜色固定，同一个词永远同一种颜色。',
+            '悬浮圆点或名字：它是什么意思、最近因为什么涨起来、这一段被点起过几次。',
+          ],
+        }),
+      ),
       emotionList.length > 0
         ? h(RadarChart, { key: 'emotions', axes: emotionList })
         : h('p', { key: 'calm', style: S.sub }, '此刻没有情绪在。'),
@@ -1435,11 +1771,11 @@ function MindPage(props: { sessionId?: string; ctx?: ClientCtx }): unknown {
             h(
               'h3',
               { key: 'bh', style: S.groupTitle },
-              '它是个什么样的人',
+              '性格',
               h(Tip, {
                 key: 'tip',
                 lines: [
-                  '这五条不是它自己说的，是从它实际做的事里数出来的。',
+                  '性格回答「它是个什么样的人」：五条都不是它自己说的，是从它实际做的事里数出来的。',
                   '比如"较真"看的是：说完成之前到底跑没跑测试。',
                   '证据不到 3 条就标"证据不足"——一两次行为定不了性，也不会进注入。',
                 ],
@@ -1468,6 +1804,21 @@ function MindPage(props: { sessionId?: string; ctx?: ClientCtx }): unknown {
           ),
       // ── 沟通风格：六根轴（各管一件事，没有"综合分"）──
       // 用雷达是因为这是**少数固定轴**；五维那条用条，因为要同时看证据数。
+      voice === undefined
+        ? null
+        : h(
+            'h3',
+            { key: 'voice-h', style: { ...S.groupTitle, marginTop: '12px' } },
+            '说话习惯',
+            h(Tip, {
+              key: 'tip',
+              lines: [
+                '说话习惯：说多少 / 什么口气 / 什么顺序 / 给多大范围 / 验不验 / 认不认错。',
+                '六根轴固定，出厂都是 0.50；不是"综合分"，各管一件事。',
+                '它按周慢慢漂：每根轴单次只动 0.01，最多离开出厂值 ±漂移半径。',
+              ],
+            }),
+          ),
       voice === undefined
         ? null
         : h(RadarChart, {
@@ -1609,6 +1960,219 @@ function MindPage(props: { sessionId?: string; ctx?: ClientCtx }): unknown {
     // 那是它对某个任务的判断，不是性格。把它当成"自我认知"展示，等于把自评当成了证据。
     // 现在"它是个什么样的人"由上面的五维回答，证据来自**实际行为**。
 
+    // ── 历史页（2026-12-22）────────────────────────────────────────────
+    //
+    // 用户要「这四个的曲线图」，且「每次的数值都要记录来源」。记录在 core 里
+    // （`mind-core/src/history.ts`），这里只把 `view.history` 按四类铺成四条曲线。
+    // 心念的「当前 / 历史」切换、四张曲线卡都在这一段；将来的会话顶部统计页
+    // 读同一份 history，用同一张 `TrendChart`。
+    const historyPoints = view.history ?? []
+    const pointsOf = (kind: HistoryPointView['kind']): HistoryPointView[] =>
+      historyPoints.filter((point) => point.kind === kind)
+    const emotionHistory = pointsOf('emotion')
+    const moodHistory = pointsOf('mood')
+    const characterHistory = pointsOf('character')
+    const voiceHistory = pointsOf('voice')
+
+    /** 历史卡：标题 + 说明 + 曲线。说明里写出条数与最近一次来源，悬浮点看每次的来源。 */
+    const historyCard = (props: {
+      key: string
+      title: string
+      tips: string[]
+      records: HistoryPointView[]
+      chart: unknown
+      note: string
+    }): unknown => {
+      const last = props.records[props.records.length - 1]
+      const recent =
+        last === undefined
+          ? ''
+          : `最近一次 ${stampOf(last.at, true)} · 来源：${last.source === '' ? '没记下来源' : last.source}。`
+      return h(
+        'section',
+        { key: props.key, style: { ...S.card, marginTop: 0 } },
+        h('h2', { key: 'h', style: S.cardTitle }, props.title, h(Tip, { key: 'tip', lines: props.tips })),
+        h(
+          'p',
+          { key: 'sub', style: S.sub },
+          props.records.length === 0
+            ? '还没有记录。'
+            : `${props.note}共 ${props.records.length} 条；${recent}悬浮曲线可看每条的来源。`,
+        ),
+        props.records.length === 0 ? null : props.chart,
+      )
+    }
+
+    // 情绪：每个词一条线。只画最近这段里最明显的 6 个词——14 条线挤在一张图上分不清。
+    const emotionPeaks = new Map<string, number>()
+    for (const record of emotionHistory) {
+      for (const item of record.emotions ?? []) {
+        emotionPeaks.set(item.word, Math.max(emotionPeaks.get(item.word) ?? 0, item.strength))
+      }
+    }
+    const topEmotionWords = [...emotionPeaks.entries()]
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 6)
+      .map(([word]) => word)
+    const emotionOrder = view.emotionWords ?? []
+    const orderedEmotionWords = [
+      ...emotionOrder.filter((word) => topEmotionWords.includes(word)),
+      ...topEmotionWords.filter((word) => !emotionOrder.includes(word)),
+    ]
+    const emotionChart = h(TrendChart, {
+      times: emotionHistory.map((record) => record.at),
+      series: orderedEmotionWords.map((word) => ({
+        label: word,
+        color: emotionColor(word),
+        values: emotionHistory.map(
+          (record) => (record.emotions ?? []).find((item) => item.word === word)?.strength ?? 0,
+        ),
+      })),
+      min: 0,
+      max: 1,
+      sources: emotionHistory.map((record) => record.source),
+      emptyText: '还没有情绪记录。',
+    })
+
+    // 心境：三条线（效价 −1～1，唤醒 / 支配感 0～1；统一按 −1～1 画，0 线是"平"）。
+    const moodChart = h(TrendChart, {
+      times: moodHistory.map((record) => record.at),
+      series: [
+        {
+          label: '效价',
+          color: MOOD_AXIS_COLORS.valence,
+          values: moodHistory.map((record) => record.mood?.valence ?? 0),
+        },
+        {
+          label: '唤醒',
+          color: MOOD_AXIS_COLORS.arousal,
+          values: moodHistory.map((record) => record.mood?.arousal ?? 0),
+        },
+        {
+          label: '支配感',
+          color: MOOD_AXIS_COLORS.dominance,
+          values: moodHistory.map((record) => record.mood?.dominance ?? 0),
+        },
+      ],
+      min: -1,
+      max: 1,
+      baseline: 0,
+      sources: moodHistory.map((record) => record.source),
+      emptyText: '还没有心境记录。',
+    })
+
+    // 性格：五条线，标签与顺序跟前一张卡一样取中枢给的 `view.character`（不另抄一份）。
+    const characterAxes = view.character ?? []
+    const characterChart = h(TrendChart, {
+      times: characterHistory.map((record) => record.at),
+      series: characterAxes.map((axis) => ({
+        label: axis.label,
+        color: CHARACTER_AXIS_COLORS[axis.key] ?? '#5A78C8',
+        values: characterHistory.map((record) => {
+          const values = record.character as unknown as
+            | Record<string, { value: number } | undefined>
+            | undefined
+          return values?.[axis.key]?.value ?? 0.5
+        }),
+      })),
+      min: 0,
+      max: 1,
+      baseline: 0.5,
+      sources: characterHistory.map((record) => record.source),
+      emptyText: '还没有性格记录。',
+    })
+
+    // 说话习惯：六条线；纵轴用 0.5 ± 漂移半径，跟雷达/进度条是同一个刻度（不自动缩放）。
+    const voiceAxes: { key: keyof NonNullable<HistoryPointView['voice']>; label: string }[] = [
+      { key: 'brevity', label: '简洁' },
+      { key: 'warmth', label: '温度' },
+      { key: 'directness', label: '直给' },
+      { key: 'initiative', label: '主动' },
+      { key: 'rigor', label: '较真' },
+      { key: 'candor', label: '认错' },
+    ]
+    const voiceDrift = Math.max(0.05, Math.min(1, voice?.drift ?? 0.2))
+    const voiceChart = h(TrendChart, {
+      times: voiceHistory.map((record) => record.at),
+      series: voiceAxes.map((axis) => ({
+        label: axis.label,
+        color: VOICE_AXIS_COLORS[axis.key] ?? '#5A78C8',
+        values: voiceHistory.map((record) => record.voice?.[axis.key] ?? 0.5),
+      })),
+      min: 0.5 - voiceDrift,
+      max: 0.5 + voiceDrift,
+      baseline: 0.5,
+      sources: voiceHistory.map((record) => record.source),
+      emptyText: '还没有说话习惯记录。',
+    })
+
+    const historyCards = [
+      historyCard({
+        key: 'history-mood',
+        title: '心境',
+        tips: [
+          '心境历史：效价 / 唤醒 / 支配感三条线。',
+          '每次有信号（一次互动、一次工具结果）或时间过去造成变化，就记一条；来源写在每条记录里。',
+          '纵轴是 −1～1；效价与另外两条共用这个刻度，0 线＝平。',
+        ],
+        records: moodHistory,
+        chart: moodChart,
+        note: '',
+      }),
+      historyCard({
+        key: 'history-emotion',
+        title: '情绪',
+        tips: [
+          '情绪历史：每个情绪词一条线；只画这段时间里最明显的 6 个词（最多）。',
+          '没有在某个时刻出现的词按 0 画；悬浮任一列能看到那一刻每个词的值与来源。',
+          '来源来自触发它的信号（「用户道谢」「这一轮出错了」之类）；时间造成的变淡记为「时间流逝」。',
+        ],
+        records: emotionHistory,
+        chart: emotionChart,
+        note: orderedEmotionWords.length > 0 ? `只画最明显的 ${orderedEmotionWords.length} 个词；` : '',
+      }),
+      historyCard({
+        key: 'history-character',
+        title: '性格',
+        tips: [
+          '性格历史：五条行为证据线，0～1，0.5 是"还不知道"。',
+          '每轮结束时由这一轮做出来的事记一条；来源写的是这一轮的行为（验过、出错、被否……）。',
+          '跟当前卡一样，证据不够 3 条时不会出现在注入里——曲线是给你看它怎么长出来的。',
+        ],
+        records: characterHistory,
+        chart: characterChart,
+        note: '',
+      }),
+      historyCard({
+        key: 'history-voice',
+        title: '说话习惯',
+        tips: [
+          '说话习惯历史：六条轴，0.5 是出厂值；虚线是出厂线。',
+          '每次真的漂了一点才记一条；来源写的是是什么推了它（太长/太短、被道谢、被驳回、这一轮验过……）。',
+          '纵轴与雷达同一个刻度：0.5 ± 漂移半径，不做自动缩放。',
+        ],
+        records: voiceHistory,
+        chart: voiceChart,
+        note: '',
+      }),
+    ]
+    const historyGrid = h('div', { key: 'historyGrid', style: S.chartGrid }, ...historyCards)
+
+    // 当前值 / 历史曲线：分段切换。放在「人设」页内容顶部。
+    const personaModeBar = h(
+      'div',
+      { key: 'mode', style: S.modeBar },
+      h(Segmented, {
+        options: [
+          { value: 'now', label: '当前' },
+          { value: 'history', label: '历史' },
+        ],
+        value: personaMode,
+        onChange: (value: string) => setPersonaMode(value === 'history' ? 'history' : 'now'),
+        ariaLabel: '当前值还是历史曲线',
+      }),
+    )
+
     // 「数据」一页：**两张卡并排**（一行两个）。
     //
     // 2026-11-25 用户："图表直接铺满，就会很大，得改成一行两个或者是几个的样式才行"。
@@ -1616,8 +2180,11 @@ function MindPage(props: { sessionId?: string; ctx?: ClientCtx }): unknown {
     // 现在用 `auto-fit` 网格：宽屏一行两个，窄屏自己折成一列。
     // 2026-12-18：加上「内核」「我是谁」两张独立的卡（用户：「人设的另外两项，
     // 单独开两个卡片」），同样遵守"一行两个"的网格。
+    tabData.push(personaModeBar)
     tabData.push(
-      h('div', { key: 'grid', style: S.chartGrid }, nowCard, personaCard, kernelCard, whoCard),
+      personaMode === 'history'
+        ? historyGrid
+        : h('div', { key: 'grid', style: S.chartGrid }, nowCard, personaCard, kernelCard, whoCard),
     )
 
 
@@ -1881,6 +2448,37 @@ const S: Record<string, Record<string, unknown>> = {
     transition: 'opacity 120ms ease',
   },
   tabOn: { opacity: 1, boxShadow: 'inset 0 -2px 0 0 currentColor' },
+  // 分段切换：当前 / 历史（公共组件 `Segmented`）。样式参考用户给的「单行滚动 / 多行显示」。
+  modeBar: { display: 'flex', alignItems: 'center', margin: '-6px 0 10px' },
+  segmented: {
+    display: 'inline-flex',
+    gap: '2px',
+    padding: '2px',
+    borderRadius: '8px',
+    background: 'var(--dsw-alias-interactive-bg-hover, rgba(127,127,127,0.12))',
+  },
+  segment: {
+    appearance: 'none',
+    border: 'none',
+    background: 'transparent',
+    padding: '3px 12px',
+    borderRadius: '6px',
+    fontSize: '12px',
+    fontFamily: 'inherit',
+    color: 'var(--dsw-alias-label-secondary, inherit)',
+    opacity: 0.72,
+    cursor: 'pointer',
+  },
+  segmentOn: {
+    background: 'var(--dsw-alias-bg-layer-1, #fff)',
+    color: 'var(--dsw-alias-label-primary, inherit)',
+    opacity: 1,
+    fontWeight: 600,
+    boxShadow: '0 1px 2px rgba(0, 0, 0, 0.08)',
+  },
+  chartLegend: { display: 'flex', flexWrap: 'wrap', gap: '4px 12px', margin: '2px 0', fontSize: '11px', opacity: 0.8 },
+  legendItem: { display: 'inline-flex', alignItems: 'center', gap: '5px' },
+  legendDot: { display: 'inline-block', width: '7px', height: '7px', borderRadius: '999px' },
   // ── 标题右侧的小问号（刻度说明）────────────────────────────────
   tipWrap: { display: 'inline-flex', verticalAlign: 'middle' },
   tipIcon: {

@@ -32,12 +32,22 @@ import {
 } from './memory.js'
 import { LEGACY_SESSION, normalizeDocText } from './state.js'
 import { noteInteraction, applyNote, documentSourceOf, driftVoice, noteRigor, type PersonaNote } from './persona.js'
+import { appendHistory, emotionsChanged, moodChanged } from './history.js'
 // `express`（表达层）整层已删（2026-12-01）：它只记"什么时候卡住过/刚搞定过"，
 // 唯一的读者是渲染层里的 `describeFlavor`（"可以松一口气"那种味道）。
 // 而那个效果依赖提示词里出现情绪描述，正是本轮改掉的无效信息。
 // 写进去、落盘、传给客户端，却没有任何人读——这就是当年删 thought / actions 的同一类死数据。
 import { isVerificationTool, observeRound, claimsDone } from './character.js'
-import type { MemoryEntry, MindState, Signal, SurfaceOp } from './types.js'
+import type {
+  AffectState,
+  CharacterState,
+  HistoryRecord,
+  MemoryEntry,
+  MindState,
+  Signal,
+  SurfaceOp,
+  VoiceState,
+} from './types.js'
 
 /** 写内心记录的工具名（与适配层 `tools.ts` 的 `INNER_NOTE_TOOL` 必须是同一个字符串）。 */
 const INNER_NOTE_TOOL = 'inner_note'
@@ -334,9 +344,11 @@ function locationOf(
 function withSignals(state: MindState, signals: Signal[], now: number, t: MindTunables): MindState {
   if (signals.length === 0) return state
   const { affect, pulses } = evolveAffect(state.affect, signals, now, t)
+  const records = affectHistory(state.affect, affect, now, sourceOfPulses(signals, pulses))
   const next: MindState = {
     ...state,
     affect,
+    history: appendHistory(state.history, records, t),
     pulses: [...state.pulses, ...pulses].slice(-t.pulseKeep),
     folded: state.folded + 1,
     updatedAt: now,
@@ -348,12 +360,111 @@ function withSignals(state: MindState, signals: Signal[], now: number, t: MindTu
 
 /** 只让时间过去（回合结束时用一次）。 */
 function tickOnly(state: MindState, now: number, t: MindTunables): MindState {
+  const affect = tickAffect(state.affect, now, t)
+  const records = affectHistory(state.affect, affect, now, '时间流逝')
   return {
     ...state,
-    affect: tickAffect(state.affect, now, t),
+    affect,
+    history: appendHistory(state.history, records, t),
     folded: state.folded + 1,
     updatedAt: now,
   }
+}
+
+// ─────────────────────────────────────────────────────────
+// 变化历史（2026-12-22）
+// ─────────────────────────────────────────────────────────
+
+/** 信号/脉冲的来源文字：去重后用「；」连起来；没有缘由就如实说。 */
+function sourceOfPulses(signals: readonly Signal[], pulses: readonly { because: string }[]): string {
+  const raw = pulses.length > 0 ? pulses.map((pulse) => pulse.because) : signals.map((signal) => signal.because)
+  const unique = [...new Set(raw.filter((text) => text !== ''))]
+  return unique.length > 0 ? unique.join('；') : '有信号，但没有记下来由'
+}
+
+/**
+ * 一次影响演化之后：情绪和心境**各自**变了才各记一条。
+ * 两条共用同一个来源（同一次事件触发的）——但分别是两条，因为面板上是两张图。
+ */
+function affectHistory(
+  before: AffectState,
+  after: AffectState,
+  at: number,
+  source: string,
+): HistoryRecord[] {
+  const records: HistoryRecord[] = []
+  if (emotionsChanged(before.emotions, after.emotions)) {
+    records.push({
+      kind: 'emotion',
+      at,
+      source,
+      emotions: after.emotions.map((trace) => ({ word: trace.word, strength: trace.strength })),
+    })
+  }
+  if (moodChanged(before.mood, after.mood)) {
+    records.push({ kind: 'mood', at, source, mood: { ...after.mood } })
+  }
+  return records
+}
+
+/** 说话习惯真的变了才记一条。 */
+function voiceHistory(before: VoiceState, after: VoiceState, at: number, source: string): HistoryRecord[] {
+  const changed =
+    before.brevity !== after.brevity ||
+    before.warmth !== after.warmth ||
+    before.directness !== after.directness ||
+    before.initiative !== after.initiative ||
+    before.rigor !== after.rigor ||
+    before.candor !== after.candor
+  return changed ? [{ kind: 'voice', at, source, voice: { ...after } }] : []
+}
+
+/** 性格真的变了才记一条（值或证据数变了都算）。 */
+function characterHistory(
+  before: CharacterState,
+  after: CharacterState,
+  at: number,
+  source: string,
+): HistoryRecord[] {
+  const keys = Object.keys(before) as (keyof CharacterState)[]
+  const changed = keys.some(
+    (key) => before[key].value !== after[key].value || before[key].evidence !== after[key].evidence,
+  )
+  return changed ? [{ kind: 'character', at, source, character: after }] : []
+}
+
+/** 对话里是哪句话推动了说话习惯（给历史记录当来源）。 */
+function userVoiceSource(signals: readonly Signal[]): string {
+  const has = (kind: Signal['kind']): boolean => signals.some((signal) => signal.kind === kind)
+  const bits: string[] = []
+  if (has('user_thanks')) bits.push('用户道谢')
+  if (has('user_praise')) bits.push('用户肯定')
+  if (has('user_pushback')) bits.push('用户否定了我的判断')
+  if (has('user_interrupt')) bits.push('用户打断了')
+  if (has('user_question')) bits.push('用户在追问')
+  if (has('user_repeat')) bits.push('同一件事又被提起')
+  if (has('own_fault')) bits.push('用户指出是我的错')
+  return bits.join('；')
+}
+
+/** 一轮行为里有哪些推动了性格（给历史记录当来源）。 */
+function characterSource(round: {
+  verified: boolean
+  claimedDone: boolean
+  toolNames: readonly string[]
+  hadError: boolean
+  recovered: boolean
+  pushback: boolean
+  spokeUp: boolean
+}): string {
+  const bits: string[] = []
+  if (round.claimedDone) bits.push(round.verified ? '说了完成，也验过' : '说了完成，却没验')
+  else if (round.verified) bits.push('这一轮验过')
+  if (round.toolNames.length > 0) bits.push(`这一轮用了 ${round.toolNames.length} 次工具`)
+  if (round.hadError) bits.push(round.recovered ? '出错后接回来了' : '这一轮出过错')
+  if (round.pushback) bits.push('被否后接着干活')
+  if (round.spokeUp) bits.push('主动开口')
+  return bits.join('；') || '这一轮的行为'
 }
 
 // ─────────────────────────────────────────────────────────
@@ -391,6 +502,11 @@ function onUserMessage(state: MindState, event: SessionEventLike, t: MindTunable
   const next: MindState = {
     ...state,
     persona,
+    history: appendHistory(
+      state.history,
+      voiceHistory(state.persona.voice, persona.voice, event.time, userVoiceSource(signals)),
+      t,
+    ),
     progress: { ...state.progress, notesThisTurn: 0, toolCallsThisTurn: 0, pushbackThisTurn: has('user_pushback') },
   }
   // 「派了个硬活」这条情境也不记了（2026-12-01，express 层已删）——
@@ -505,13 +621,24 @@ function onAssistantMessage(state: MindState, event: SessionEventLike, t: MindTu
 
   // 自我观察：一直写得很长 / 很短，会慢慢挪动"简洁度"，一天动一点点。
   let persona = state.persona
-  if (metrics.chars > 1200) persona = driftVoice(persona, { brevity: -1 }, event.time, t)
-  else if (metrics.chars > 0 && metrics.chars < 200) persona = driftVoice(persona, { brevity: 1 }, event.time, t)
+  let voiceSource = ''
+  if (metrics.chars > 1200) {
+    persona = driftVoice(persona, { brevity: -1 }, event.time, t)
+    voiceSource = `这一轮写了 ${metrics.chars} 字，太长`
+  } else if (metrics.chars > 0 && metrics.chars < 200) {
+    persona = driftVoice(persona, { brevity: 1 }, event.time, t)
+    voiceSource = `这一轮写了 ${metrics.chars} 字，太短`
+  }
 
   return withSignals(
     {
       ...state,
       persona,
+      history: appendHistory(
+        state.history,
+        voiceHistory(state.persona.voice, persona.voice, event.time, voiceSource),
+        t,
+      ),
       progress: {
         ...state.progress,
         lastAssistantChars: metrics.chars,
@@ -614,11 +741,21 @@ function onTurnEnd(state: MindState, event: SessionEventLike, t: MindTunables): 
 
   // 较真这一根：回合收尾时才判得准（这一轮到底验没验、有没有空口说完成）。
   persona = noteRigor(persona, state.progress.verifiedThisTurn, state.progress.claimedDoneThisTurn, event.time, t)
+  const rigorSource = state.progress.verifiedThisTurn
+    ? '这一轮验过了'
+    : state.progress.claimedDoneThisTurn
+      ? '说了完成却没验'
+      : ''
 
   const next: MindState = {
     ...state,
     affect,
     persona,
+    history: appendHistory(
+      state.history,
+      voiceHistory(state.persona.voice, persona.voice, event.time, rigorSource),
+      t,
+    ),
     progress,
   }
   // 性格：**回合收尾时算一次**，证据全部来自这一轮的实际行为（工具名、验证动作、被否）。
@@ -629,7 +766,7 @@ function onTurnEnd(state: MindState, event: SessionEventLike, t: MindTunables): 
   // 判"这一轮出过错"用 `consecutiveErrors > 0` 就够，不需要一份额外的事件历史。
   const hadError = state.progress.consecutiveErrors > 0
   const recovered = !hadError && state.progress.lastToolError !== null
-  next.character = observeRound(next.character, {
+  const round = {
     verified: state.progress.verifiedThisTurn,
     claimedDone: state.progress.claimedDoneThisTurn,
     toolNames: state.progress.toolNamesThisTurn,
@@ -640,7 +777,14 @@ function onTurnEnd(state: MindState, event: SessionEventLike, t: MindTunables): 
     // 主动开口的证据在 `proactive` 那条线上（它在回合之间判定），这里拿不到；
     // 传 false 而不是猜一个——猜出来的"外向"是编的。
     spokeUp: false,
-  })
+  }
+  const beforeCharacter = next.character
+  next.character = observeRound(beforeCharacter, round)
+  next.history = appendHistory(
+    next.history,
+    characterHistory(beforeCharacter, next.character, event.time, characterSource(round)),
+    t,
+  )
   next.progress = {
     ...progress,
     toolNamesThisTurn: [],

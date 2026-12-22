@@ -565,6 +565,69 @@ export interface CharacterState {
   agreeableness: BigFiveAxis
 }
 
+/**
+ * 一条「变化历史」记录（2026-12-22）。
+ *
+ * 为什么要有它：面板上的四类数据（情绪 / 心境 / 性格 / 说话习惯）之前只画当前值；
+ * 用户要四条曲线，还要求**每次记下来的值都带来源**——所以这里不是只存数字，
+ * 还存"为什么变"（`source`）。会话顶部将来的「统计」tab 也要吃这份数据，
+ * 所以它不是给某一块图表专用的临时数据。
+ *
+ * 约束：
+ * - 只存**会话内状态**（`MindState`），由会话日志折叠出来，可重放；
+ * - 每条记录一定带 `at`（事件时间）与 `source`（人话，来源）；
+ * - 保留期与条数上限由 `MindTunables.historyKeepDays / historyMax` 控制，
+ *   不是只留 10 条（用户 2026-12-22 的纠正：要"一个时间段的历史"）。
+ */
+export type HistoryKind = 'emotion' | 'mood' | 'character' | 'voice'
+
+/** 历史里的一个情绪读数。 */
+export interface EmotionHistoryValue {
+  word: string
+  strength: number
+}
+
+interface HistoryBase {
+  /** 这条记录发生的时间（来自会话事件，可回放）。 */
+  at: number
+  /**
+   * 这次变化的来源。人话，直接给面板悬浮与将来的统计页用：
+   * 信号自带的 `because`（"用户道谢"）、行为证据（"这一轮验过了"）、"时间流逝"等。
+   */
+  source: string
+}
+
+/** 情绪快照：当时还在的全部情绪词与强度。 */
+export interface EmotionHistoryRecord extends HistoryBase {
+  kind: 'emotion'
+  emotions: EmotionHistoryValue[]
+}
+
+/** 心境快照：效价 / 唤醒 / 支配感。 */
+export interface MoodHistoryRecord extends HistoryBase {
+  kind: 'mood'
+  mood: Vector3
+}
+
+/** 性格快照：五维 + 证据条数（证据不足时面板靠它说明"还不该定性"）。 */
+export interface CharacterHistoryRecord extends HistoryBase {
+  kind: 'character'
+  character: CharacterState
+}
+
+/** 说话习惯快照：六轴。 */
+export interface VoiceHistoryRecord extends HistoryBase {
+  kind: 'voice'
+  voice: VoiceState
+}
+
+/** 四类快照的联合。`kind` 区分，面板与统计页按它分四张曲线。 */
+export type HistoryRecord =
+  | EmotionHistoryRecord
+  | MoodHistoryRecord
+  | CharacterHistoryRecord
+  | VoiceHistoryRecord
+
 /** 会话内状态的根。它整体由会话日志折叠而来，可重放。 */
 export interface MindState {
   affect: AffectState
@@ -572,6 +635,13 @@ export interface MindState {
   memory: MemoryState
   /** 性格（从行为算，禁止自评）。 */
   character: CharacterState
+  /**
+   * 最近一段时间的四类变化记录（情绪 / 心境 / 性格 / 说话习惯），每条带来源。
+   *
+   * 按时间窗与条数上限裁剪（见 `history.ts`）。它属于会话状态，不是跨会话档案：
+   * 同一份日志重放一定得到同一份历史。
+   */
+  history: HistoryRecord[]
   /**
    * 本会话的工作区键：`init` 时由会话头的 cwd 算出，之后不再变。
    *

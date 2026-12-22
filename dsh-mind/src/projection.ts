@@ -25,6 +25,7 @@ import {
   tensionOf,
   wordOf,
   type MemoryEntry,
+  type HistoryRecord,
   type MemoryState,
   type MindState,
   type MindTunables,
@@ -49,8 +50,9 @@ export const PROJECTION_KEY = 'mind'
  *
  * v3：多了 `session`（会话 id）。同样的坑：不升版本，缓存里那份状态没有这个键，
  * 未分组会话写下的记忆就永远标不出出处。
+ * v7（2026-12-22）：多了 `history`（四类变化历史）；折叠时会往里记，老状态的字段是缺的。
  */
-export const STATE_VERSION = 6
+export const STATE_VERSION = 7
 
 /**
  * 会话状态里**必须**存在的顶层键（zod 降级 shim 与自检都用它）。
@@ -59,7 +61,7 @@ export const STATE_VERSION = 6
  * 老会话的状态里还会有这两个键——`normalizeState` 不认它们，直接忽略，
  * 所以升级不需要迁移脚本，也不会因为"多了两个键"报错。
  */
-export const STATE_KEYS = ['affect', 'persona', 'memory', 'character', 'workspace', 'session', 'progress', 'pulses', 'folded', 'updatedAt'] as const
+export const STATE_KEYS = ['affect', 'persona', 'memory', 'character', 'history', 'workspace', 'session', 'progress', 'pulses', 'folded', 'updatedAt'] as const
 
 /** zod 是否可用（诊断输出要如实报告）。 */
 export const hasZod = (() => {
@@ -102,6 +104,8 @@ export function buildStateSchema(): unknown {
       // 本来就没用了，剥掉正好，而且不会报错（`normalizeState` 也不认它）。
       // 性格（从行为算的五维，带证据条数）
       character: anyNode,
+      // 四类变化历史（2026-12-22）：内部完整性交给 core 的 normalizeState。
+      history: anyNode,
       pulses: z['array']?.(anyNode) ?? anyNode,
       folded: numberNode,
       updatedAt: numberNode,
@@ -165,6 +169,7 @@ export function buildViewSchema(): unknown {
         document: anyNode,
         // `expressEpisodes` 已删（2026-12-01）：表达层整层不做，客户端也没渲染过它。
         character: arrayNode,
+        history: arrayNode,
         folded: z['number']?.(),
         mood: anyNode,
         // 2026-12-02 新增：这一轮的档位（`tight` / `normal` / `loose`）。
@@ -250,6 +255,13 @@ export interface MindView {
    */
   /** 性格五维：数值 + 证据条数（证据不足时面板显示"证据不足"，注入里也不出现）。 */
   character: { key: string; label: string; value: number; evidence: number }[]
+  /**
+   * 四类变化历史（情绪 / 心境 / 性格 / 说话习惯），每条带来源（2026-12-22 新增）。
+   *
+   * 会话内的历史（从会话日志折出来），按时间窗裁剪；心念弹窗的「历史」页
+   * 与将来会话顶部的统计页都读它。
+   */
+  history: HistoryRecord[]
   /** 本会话折叠过多少事件。 */
   folded: number
   /**
@@ -266,12 +278,16 @@ export interface MindView {
    * 情绪读数回答不了"它现在会怎么跟我说话"，这个能。
    */
   tension: 'tight' | 'normal' | 'loose'
-  /** 说话习惯四轴（0–1，出厂 0.5）+ 允许漂移的半径。 */
+  /** 说话习惯六轴（0–1，出厂 0.5）+ 允许漂移的半径。 */
   voice: {
     brevity: number
     warmth: number
     directness: number
     initiative: number
+    /** 较真（2026-11-23 新增；之前漏了没下发，面板永远显示 0.50——2026-12-22 修）。 */
+    rigor: number
+    /** 认错速度（同上）。 */
+    candor: number
     drift: number
   }
   /**
@@ -561,6 +577,8 @@ function makeView(state: MindState, t: MindTunables, allMemory?: MemoryState): M
       value: Number(state.character[key].value.toFixed(3)),
       evidence: state.character[key].evidence,
     })),
+    // 四类变化历史（2026-12-22）：心念的「历史」页与将来的统计 tab 读这份数据。
+    history: state.history,
     folded: state.folded,
     mood: {
       valence: Number(state.affect.mood.valence.toFixed(3)),
@@ -580,6 +598,10 @@ function makeView(state: MindState, t: MindTunables, allMemory?: MemoryState): M
       warmth: Number(state.persona.voice.warmth.toFixed(3)),
       directness: Number(state.persona.voice.directness.toFixed(3)),
       initiative: Number(state.persona.voice.initiative.toFixed(3)),
+      // 2026-12-22 补：2026-11-23 加了这两根轴，但投影一直只送四轴；
+      // 客户端 `?? 0.5` 兜底，于是雷达上的「较真」「认错」永远是 0.50（假数字）。
+      rigor: Number(state.persona.voice.rigor.toFixed(3)),
+      candor: Number(state.persona.voice.candor.toFixed(3)),
       drift: t.voiceDrift,
     },
     // 恒为空：那批"候选自我认知"是从自评提炼的，面板已不用（见类型上的说明）。

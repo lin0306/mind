@@ -303,3 +303,40 @@ test('客户端：设置页注册 settings.section，侧栏左下角注册 sideb
     `客户端要打到宿主的路由前缀 ${SETTINGS_ROUTE_PREFIX} 上（两边各写一份，容易悄悄漂开）`,
   )
 })
+
+test('投影下发六轴与四类变化历史：rigor/candor 不再被漏掉，history 过 viewSchema', () => {
+  const registered = []
+  registerProjection(
+    { register: (definition) => (registered.push(definition), () => {}), stateOf: () => undefined },
+    { tunables: () => DEFAULT_TUNABLES, adoptPersist: (state) => state },
+  )
+  const definition = registered[0]
+  assert.ok(definition !== undefined, '投影没注册上')
+
+  // 2026-12-22 真 bug：投影的 voice 一直只送四轴，客户端 `?? 0.5` 兜底，
+  // 于是雷达上的「较真」「认错」永远显示 0.50（假数字）。这里钉住六轴都下发。
+  const initial = definition.init()
+  const forced = {
+    ...initial,
+    persona: { ...initial.persona, voice: { ...initial.persona.voice, rigor: 0.63, candor: 0.37 } },
+  }
+  const forcedView = definition.wire.view(forced)
+  assert.equal(forcedView.voice.rigor, 0.63, '较真轴没下发（面板会永远显示 0.50）')
+  assert.equal(forcedView.voice.candor, 0.37, '认错轴没下发（面板会永远显示 0.50）')
+
+  // 折一次用户道谢：情绪 / 心境 / 说话习惯都会留下带来源的历史。
+  const next = definition.apply(initial, {
+    type: 'user/message',
+    seq: 1,
+    time: 1_000,
+    data: { text: '谢谢，这个不错' },
+  })
+  const view = definition.wire.view(next)
+  assert.ok(Array.isArray(view.history), '投影必须把 history 送出来（漏字段 = 历史页永远空）')
+  assert.ok(view.history.length > 0, '用户道谢之后应该有历史记录')
+  assert.ok(
+    view.history.some((record) => record.kind === 'voice' && typeof record.source === 'string' && record.source !== ''),
+    '每条历史都必须带来源',
+  )
+  assert.deepEqual(definition.wire.viewSchema.parse(view), view, 'history 必须能过 viewSchema')
+})

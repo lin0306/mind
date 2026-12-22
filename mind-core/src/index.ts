@@ -16,6 +16,7 @@ export * from './affect.js'
 // `./express.js`（表达层）已删（2026-12-01）：只产没人读的状态，见 types.ts 里 `SituationKind` 那段说明。
 export * from './character.js'
 export * from './persona.js'
+export * from './history.js'
 export * from './memory.js'
 export * from './quote.js'
 export * from './render.js'
