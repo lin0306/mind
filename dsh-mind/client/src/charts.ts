@@ -201,8 +201,53 @@ export interface BarItem {
   tick?: number
   /** 条末显示的文字（默认两位小数）。 */
   label?: string
+  /**
+   * 固定在最右侧那一列的文字（性格的证据数）。
+   * 条末的 `label` 留给数值；证据是另一列，所以不跟着条的终点跑。
+   */
+  rightLabel?: string
   /** 悬浮说明：这一项是什么、值从哪来。 */
   tip?: string[]
+}
+
+const BAR_LABEL_MAX_WIDTH = 92
+const BAR_RIGHT_LABEL_MAX_WIDTH = 84
+const BAR_LABEL_GAP = 12
+const BAR_VALUE_GAP = 8
+const BAR_EDGE_PADDING = 2
+
+interface FittedText {
+  text: string
+  width: number
+}
+
+/** 用 canvas 量一段文字的真实像素宽；没有 canvas（例如测试环境）就按字数估。 */
+function textWidth(text: string, font: string, fontSize: number): number {
+  if (text === '') return 0
+  if (typeof document === 'undefined') return Array.from(text).length * fontSize
+  try {
+    const canvas = document.createElement('canvas')
+    const ctx = canvas.getContext('2d')
+    if (ctx === null) return Array.from(text).length * fontSize
+    ctx.font = `${fontSize}px ${font}`
+    return ctx.measureText(text).width
+  } catch {
+    return Array.from(text).length * fontSize
+  }
+}
+
+/** 超过上限就截断并加 `…`；返回的 width 是截断后实际占的宽度。 */
+function fitText(text: string, font: string, fontSize: number, maxWidth: number): FittedText {
+  const full = textWidth(text, font, fontSize)
+  if (full <= maxWidth) return { text, width: full }
+  const chars = Array.from(text)
+  for (let length = chars.length - 1; length > 0; length--) {
+    const candidate = `${chars.slice(0, length).join('')}…`
+    const width = textWidth(candidate, font, fontSize)
+    if (width <= maxWidth) return { text: candidate, width }
+  }
+  const ellipsis = '…'
+  return { text: ellipsis, width: textWidth(ellipsis, font, fontSize) }
 }
 
 /** 一组横条共用一张 ECharts 画布；每行一个 grid，所以每行可以有各自的 min/max。 */
@@ -220,11 +265,35 @@ function barsOption(items: BarItem[], theme: ChartTheme): Record<string, unknown
   const pitch = 40
   const top = 8
   const rowHeight = 28
+  // 左列按最长标签算宽度（封顶后省略号）；右列（证据）也固定成自己的列。
+  // 数值标签留在条末，所以还要给它留出它实际需要的那点宽度。
+  const labels = items.map((item) => fitText(item.name, theme.font, 12, BAR_LABEL_MAX_WIDTH))
+  const valueLabels = items.map((item) =>
+    fitText(item.label ?? item.value.toFixed(2), theme.font, 11, 64),
+  )
+  const hasRightLabels = items.some((item) => item.rightLabel !== undefined)
+  const rightLabels = items.map((item) =>
+    fitText(item.rightLabel ?? '', theme.font, 11, BAR_RIGHT_LABEL_MAX_WIDTH),
+  )
+  const leftWidth = Math.ceil(Math.max(0, ...labels.map((label) => label.width)))
+  // 效价这种跨零的量，负值的数值标签会贴在条的左端往左伸；给它留出同样的数值位。
+  const negativeWidths = items
+    .map((item, index) => (item.value < 0 ? valueLabels[index].width : 0))
+    .filter((width) => width > 0)
+  const negativeWidth =
+    negativeWidths.length === 0 ? 0 : Math.ceil(Math.max(...negativeWidths)) + BAR_VALUE_GAP
+  const rightWidth = hasRightLabels
+    ? Math.ceil(Math.max(0, ...rightLabels.map((label) => label.width)))
+    : 0
+  const valueWidth = Math.ceil(Math.max(0, ...valueLabels.map((label) => label.width))) + BAR_VALUE_GAP
+  const gridLeft = leftWidth + BAR_LABEL_GAP + negativeWidth
+  const gridRight = valueWidth + rightWidth
+  const labelMargin = gridLeft - BAR_EDGE_PADDING
   return {
     animation: false,
     grid: items.map((_, index) => ({
-      left: 76,
-      right: 80,
+      left: gridLeft,
+      right: gridRight,
       top: top + index * pitch,
       height: rowHeight,
       containLabel: false,
@@ -236,22 +305,47 @@ function barsOption(items: BarItem[], theme: ChartTheme): Record<string, unknown
       max: item.max ?? 1,
       show: false,
     })),
-    yAxis: items.map((item, index) => ({
-      type: 'category',
-      gridIndex: index,
-      data: [item.name],
-      axisLine: { show: false },
-      axisTick: { show: false },
-      splitLine: { show: false },
-      axisLabel: {
-        color: theme.text,
-        fontSize: 12,
-        fontFamily: theme.font,
-        margin: 10,
-      },
-    })),
+    // 左边一列是名字（左对齐，按最长标签定列宽）；
+    // 右边的证据是每行第二个 y 轴，固定在右侧那一列，不跟条尾走。
+    yAxis: [
+      ...items.map((_, index) => ({
+        type: 'category',
+        gridIndex: index,
+        data: [labels[index].text],
+        axisLine: { show: false },
+        axisTick: { show: false },
+        splitLine: { show: false },
+        axisLabel: {
+          align: 'left',
+          color: theme.text,
+          fontSize: 12,
+          fontFamily: theme.font,
+          // 轴标签的锚点在轴线上；把 margin 设回列宽，标签就从左边距处开始排。
+          margin: labelMargin,
+        },
+      })),
+      ...(hasRightLabels
+        ? items.map((_, index) => ({
+            type: 'category',
+            gridIndex: index,
+            position: 'right',
+            data: [rightLabels[index].text],
+            axisLine: { show: false },
+            axisTick: { show: false },
+            splitLine: { show: false },
+            axisLabel: {
+              align: 'left',
+              color: theme.sub,
+              fontSize: 11,
+              fontFamily: theme.font,
+              // 条尾数值占住 valueWidth 这段；证据列从右边开始，两者不打架。
+              margin: valueWidth,
+            },
+          }))
+        : []),
+    ],
     series: items.map((item, index) => {
-      const label = item.label ?? item.value.toFixed(2)
+      const label = valueLabels[index].text
       return {
         type: 'bar',
         xAxisIndex: index,

@@ -1316,7 +1316,9 @@ function MindPage(props: { sessionId?: string; ctx?: ClientCtx }): unknown {
                     value: axis.value,
                     // 一条刻线在 0.5：那是"还不知道它是什么样的人"，不是"中等偏上"
                     tick: 0.5,
-                    label:
+                    // 条末显示数值；证据固定在最右一列，不跟着条尾跑。
+                    label: axis.value.toFixed(2),
+                    rightLabel:
                       axis.evidence < 3
                         ? '证据不足'
                         : axis.evidence >= 10
