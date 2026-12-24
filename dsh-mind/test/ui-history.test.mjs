@@ -17,14 +17,17 @@ import { fileURLToPath } from 'node:url'
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const source = readFileSync(path.join(ROOT, 'client/src/index.ts'), 'utf8')
+const charts = readFileSync(path.join(ROOT, 'client/src/charts.ts'), 'utf8')
 const count = (re) => (source.match(re) ?? []).length
 
 test('折线图与分段切换各只有一份公共组件，四类不各写一套', () => {
-  assert.equal(count(/function TrendChart\(/g), 1, '只该有一份 TrendChart')
+  assert.equal((charts.match(/function TrendChart\(/g) ?? []).length, 1, '只该有一份 TrendChart')
   assert.equal(count(/function Segmented</g), 1, '只该有一份 Segmented')
   assert.equal(count(/h\(TrendChart,/g), 4, '情绪 / 心境 / 性格 / 说话习惯四张图都应调用同一份 TrendChart')
   assert.equal(count(/historyCard\(\{/g), 4, '四张历史卡只该用同一段卡片结构')
   assert.ok(!/function EmotionTrend|function VoiceTrend|function MoodTrend/.test(source), '不许给每类各写一张折线图')
+  assert.match(charts, /type: 'line'/, 'ECharts 折线图没有用 line 系列')
+  assert.ok(!/h\('polyline'/.test(source) && !/h\('polyline'/.test(charts), '手绘折线（polyline）还在')
 })
 
 test('人设页有「当前 / 历史」切换；四类都有可见的名字', () => {
@@ -47,7 +50,8 @@ test('历史每条都带来源：曲线数据把 source 传进去，说明里展
   assert.match(source, /sources: characterHistory\.map\(\(record\) => record\.source\)/)
   assert.match(source, /sources: voiceHistory\.map\(\(record\) => record\.source\)/)
   assert.match(source, /来源：\$\{last\.source === '' \? '没记下来源' : last\.source\}/)
-  assert.match(source, /来源：\$\{source === '' \? '这条记录没有来源' : source\}/)
+  // 2026-12-23：折线图换 ECharts 后，tooltip 的"来源"在 charts.ts（ECharts formatter 里）。
+  assert.match(charts, /来源：\$\{escapeHtml\(source === '' \? '这条记录没有来源' : source\)\}/)
 })
 
 test('当前页把四类拆开标名：此刻=心境+情绪，人设=性格+说话习惯', () => {

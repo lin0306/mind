@@ -33,6 +33,15 @@
  * 这样「心念」页的数据与排版一处没变，变的是它出现在哪儿、怎么出现。
  */
 
+import {
+  Bars,
+  RadarChart,
+  stampOf,
+  TrendChart,
+  type BarItem,
+  type RadarAxis,
+} from './charts'
+
 // 客户端 bundle 里没有 Node 类型，`require` 由宿主工厂注入，所以要自己声明。
 // （`window` / `setInterval` 由 DOM lib 提供，别再声明一次，会撞名。）
 declare const require: (name: string) => unknown
@@ -527,202 +536,11 @@ function emotionColor(word: string): string {
 }
 
 /**
- * 雷达图：人设六轴与「此刻」的情绪动态轴共用这一张。
- *
- * ## 为什么合成一份（2026-12-18 用户问）
- *
- * 用户：「你这用的是同一个组件吗，怎么两边的样式完全不一样，不能抽成一个组件？」
- * ——之前确实不是：人设是 360×300 的六轴 `RadarChart`，情绪是另写的 `EmotionRadar`，
- * 画布、字号、粗细、点大小都是各写各的。现在图只画一次，两边只有**数据上的差别**：
- *
- * - `baseline`：人设画出厂 0.5 虚线；情绪没有出厂线（静息是 0），不传不画；
- * - `note`：轴名下面那行小字（"偏短"这类），情绪不传；
- * - `color`：顶点颜色，情绪传每个词的固定色，人设不传就是主色；
- * - `tip`：悬浮说明，谁有谁传；
- * - 轴数：人设固定 6 根；情绪是**动态轴**——只画此刻有数据的词（在 points 里），
- *   顺序按内核词表；轴数会变。
- *
- * 轴数少于 3 时多边形网格会退化（1 个点 / 2 点共线），网格改用同心圆。
- * 轴名一律「名字 + 数值」；名字最多 14 根，字号随轴数压小，免得相邻撞在一起。
- *
- * 历史：情绪那头 2026-12-17 从环图换成雷达（环图把各自独立的 0–1 强度画成了占比，
- * 等于暗示一个不存在的总和），12-17 改成动态轴，12-18 轴名带数值；现在并进这一份。
- */
-interface RadarAxis {
-  label: string
-  value: number
-  /** 轴名下面那行小字（人设的"偏短"）；没有就不画。 */
-  note?: string
-  /** 顶点颜色；缺省主色。 */
-  color?: string
-  /** 悬浮说明。 */
-  tip?: string[]
-}
-
-function RadarChart(props: { axes: RadarAxis[]; baseline?: number }): unknown {
-  // 440×400：名字 + 数值要围一圈；卡片宽度约 340 时缩放 0.77 左右，名字约 11px。
-  const w = 440
-  const hgt = 400
-  const cx = w / 2
-  const cy = hgt / 2
-  const rMax = 124
-  // 名字挂在轴端外侧：太近会压到网格，太远会被卡片裁掉。
-  // +26 而不是 +20：人设的第二行小字要落在最外圈网格的上方，不然会压到顶点。
-  const labelR = rMax + 26
-  const axes = props.axes
-  if (axes.length === 0) return null
-  const n = axes.length
-  const clamp01 = (value: number): number => Math.max(0, Math.min(1, Number.isFinite(value) ? value : 0))
-  /**
-   * 轴名后面直接跟数值（两处同一个格式）。名字一多同样的字号会撞：
-   * 「轴名 0.18」宽约 4.5×字号，标签圈上相邻轴的弧距约 2π×150/n；
-   * 留两成余量 → 字号上限约 167/n（14 根时 11，11 根以内仍是 14）。
-   */
-  const labelSize = Math.max(11, Math.min(14, Math.floor(167 / n)))
-  // 少于 3 根轴时多边形网格会退化，所以网格改用圆形（见下面）。
-  const polygonGrid = n >= 3
-  const angleOf = (index: number): number => -Math.PI / 2 + (Math.PI * 2 * index) / n
-  const pointAt = (index: number, value: number): [number, number] => {
-    const radius = rMax * clamp01(value)
-    return [cx + radius * Math.cos(angleOf(index)), cy + radius * Math.sin(angleOf(index))]
-  }
-  const polygonOf = (values: number[]): string =>
-    values.map((value, index) => pointAt(index, value).map((v) => v.toFixed(1)).join(',')).join(' ')
-
-  const parts: unknown[] = []
-  // 四层网格 + 每根轴一条细线：给"0.62 大概在哪"一个参照。
-  for (const level of [0.25, 0.5, 0.75, 1]) {
-    parts.push(
-      polygonGrid
-        ? h('polygon', {
-            key: `g${level}`,
-            points: polygonOf(axes.map(() => level)),
-            fill: 'none',
-            stroke: 'rgba(140,140,150,0.18)',
-            strokeWidth: 1,
-          })
-        : h('circle', {
-            key: `g${level}`,
-            cx,
-            cy,
-            r: rMax * level,
-            fill: 'none',
-            stroke: 'rgba(140,140,150,0.18)',
-            strokeWidth: 1,
-          }),
-    )
-  }
-  axes.forEach((_, index) => {
-    const [x, y] = pointAt(index, 1)
-    parts.push(
-      h('line', { key: `sp${index}`, x1: cx, y1: cy, x2: x, y2: y, stroke: 'rgba(140,140,150,0.22)', strokeWidth: 1 }),
-    )
-  })
-  // 出厂基线：人设六根轴都是 0.5；情绪没有基线（静息就是 0），所以这是可选的。
-  const baseline = props.baseline
-  if (baseline !== undefined && polygonGrid) {
-    parts.push(
-      h('polygon', {
-        key: 'base',
-        points: polygonOf(axes.map(() => baseline)),
-        fill: 'none',
-        stroke: 'rgba(140,140,150,0.5)',
-        strokeWidth: 1,
-        strokeDasharray: '4 3',
-      }),
-    )
-  }
-  // 当前值：3 根以上连成闭合多边形；2 根时是一条线；1 根时只有一个点（不硬凑形状）。
-  if (n >= 3) {
-    parts.push(
-      h('polygon', {
-        key: 'now',
-        points: polygonOf(axes.map((axis) => axis.value)),
-        fill: 'rgba(90,120,200,0.16)',
-        stroke: '#5A78C8',
-        strokeWidth: 1.8,
-      }),
-    )
-  } else if (n === 2) {
-    const [x1, y1] = pointAt(0, axes[0]?.value ?? 0)
-    const [x2, y2] = pointAt(1, axes[1]?.value ?? 0)
-    parts.push(h('line', { key: 'now', x1, y1, x2, y2, stroke: '#5A78C8', strokeWidth: 1.8 }))
-  }
-  axes.forEach((axis, index) => {
-    const hover = axis.tip === undefined ? {} : hoverTip(axis.tip)
-    const [x, y] = pointAt(index, axis.value)
-    parts.push(h('circle', { key: `d${index}`, cx: x, cy: y, r: 4.5, fill: axis.color ?? '#5A78C8', ...hover }))
-    // 透明热区：4.5px 的圆点几乎没有可点面积（用户原话：「右侧这个人设，也没有任何显示」）。
-    parts.push(h('circle', { key: `h${index}`, cx: x, cy: y, r: 12, fill: 'transparent', ...hover }))
-    // 标签摆在轴端外侧；数值直接跟着标签——雷达读不出精确值，只能靠文字补。
-    const [ex, ey] = pointAt(index, 1)
-    const dx = (ex - cx) / rMax
-    const dy = (ey - cy) / rMax
-    const anchor = Math.abs(dx) < 0.2 ? 'middle' : dx > 0 ? 'start' : 'end'
-    const labelX = cx + dx * labelR
-    const labelY = cy + dy * labelR + 4
-    parts.push(
-      h(
-        'text',
-        {
-          key: `l${index}`,
-          x: labelX,
-          y: labelY,
-          fontSize: labelSize,
-          fontWeight: 500,
-          fill: '#4b5563',
-          textAnchor: anchor,
-          // 轴端文字也是悬浮热区：文字比圆点大得多，最容易命中
-          ...hover,
-        },
-        `${axis.label} ${axis.value.toFixed(2)}`,
-      ),
-    )
-    // 第二行写"这一档是什么样"（偏长 / 偏冷 / 偏铺垫 / 只答所问）：
-    // 光有 0.30 这种数字，读者没法判断它是多是少。情绪没有这一行。
-    if (axis.note !== undefined) {
-      parts.push(
-        h(
-          'text',
-          {
-            key: `n${index}`,
-            x: labelX,
-            y: labelY + 18,
-            fontSize: Math.max(10, labelSize - 2),
-            fill: '#9ca3af',
-            textAnchor: anchor,
-            ...hover,
-          },
-          axis.note,
-        ),
-      )
-    }
-  })
-
-  // 外面套一层 `aspect-ratio` 容器：它的高度由宽度和这个比例算出来，
-  // 里面的 SVG 用 width/height 100% 填满。之前直接给 svg 设 `height: auto`，
-  // 宿主里没按 viewBox 换算，结果图只渲染出 430×260、四周全是空白。
-  return h(
-    'div',
-    { key: 'radar', style: { width: '100%', aspectRatio: `${w} / ${hgt}`, margin: '2px 0 4px' } },
-    h(
-      'svg',
-      {
-        viewBox: `0 0 ${w} ${hgt}`,
-        preserveAspectRatio: 'xMidYMid meet',
-        style: { display: 'block', width: '100%', height: '100%' },
-      },
-      ...parts,
-    ),
-  )
-}
-
-/**
  * 把「此刻」的情绪投影转成雷达的轴：只留**此刻有数据的词**（在 points 里），
  * 顺序按内核词表全序（词表缺省时退回点的顺序），每根轴带自己的固定色与悬浮说明。
  *
  * 有没有数据以投影给的点为准（内核已按 emotionFloor 筛过），面板不自己定第二道门槛。
- * 这里只负责准备数据，画图交给上面的 `RadarChart`（和人设共用）。
+ * 这里只负责准备数据，画图交给 charts.ts 的 `RadarChart`（ECharts；和人设共用）。
  */
 function emotionAxes(
   words: string[],
@@ -747,26 +565,14 @@ function emotionAxes(
         label: word,
         value: strength,
         color: emotionColor(word),
-        tip: [
-          `${word}　强度 ${strength.toFixed(2)}（0–1）`,
-          point?.inner === undefined || point.inner === '' ? '' : point.inner,
-          point?.because === undefined || point.because === ''
-            ? '为什么这么高：这一条是升级前点起来的，当时没记下缘由。'
-            : `为什么这么高：最近一次是「${point.because}」。`,
-          point === undefined
-            ? ''
-            : `这一段被点起过 ${point.count ?? 0} 次${point.lastAt === undefined ? '' : `，最近一次 ${hhmm(point.lastAt)}`}。`,
-        ].filter((line): line is string => line !== ''),
+        brief:
+          point?.because !== undefined && point.because !== ''
+            ? `最近因为：${point.because}`
+            : point?.inner !== undefined && point.inner !== ''
+              ? `「${point.inner}」`
+              : '',
       }
     })
-}
-
-/** 时间戳 → `14:32`（不走 toLocaleTimeString：面板不该被运行环境的语言/时区设置改写格式）。 */
-function hhmm(at: number | undefined): string {
-  if (at === undefined || !Number.isFinite(at) || at <= 0) return ''
-  const date = new Date(at)
-  const pad = (value: number): string => String(value).padStart(2, '0')
-  return `${pad(date.getHours())}:${pad(date.getMinutes())}`
 }
 
 /**
@@ -863,73 +669,6 @@ function dayOf(at: number): string {
   const date = new Date(at)
   const pad = (value: number): string => (value < 10 ? `0${value}` : String(value))
   return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`
-}
-
-/**
- * 一根横条：`value` 落在 `[min, max]` 上的位置。
- *
- * `band` 是"允许漂移的带宽"（说话习惯那种 0.5±0.2）——它在轨道里画成一段半透明区间，
- * 于是"现在偏了多少、还能偏多远"一眼能看出来，不用读数字。
- */
-function Bar(props: {
-  name: string
-  value: number
-  min?: number
-  max?: number
-  band?: { center: number; half: number }
-  /** 一条额外刻线（比如人设的"出厂 0.5"），画在条的最上层。 */
-  tick?: number
-  /** 悬浮说明：这一项是什么、这个值是怎么来的。 */
-  tip?: string[]
-  fmt?: (value: number) => string
-}): unknown {
-  const min = typeof props.min === 'number' ? props.min : 0
-  const max = typeof props.max === 'number' ? props.max : 1
-  const span = max - min === 0 ? 1 : max - min
-  // 值 → [0,1] 的比例。图里所有位置都从这一个函数算，免得条和刻度各算一套。
-  const ratio = (value: number): number => Math.max(0, Math.min(1, (value - min) / span))
-  const at = (value: number): string => `${ratio(value) * 100}%`
-
-  const layers: unknown[] = [h('div', { key: 'track', style: S.barTrack })]
-  // 允许漂移的带宽**只画两条边界刻度**，不画成一段色块。
-  // 画成色块时，带内（0.3–0.7）比带外更"实"，于是填充条看起来像延长到了 0.7，
-  // 右边剩下的那点就觉得不够 0.33（用户就是照这个问的）；而「此刻」那四条没有带宽，
-  // 两张卡于是像两套皮。现在两边共用同一条轨道、同一套填充，带宽只剩两道细刻度。
-  if (props.band !== undefined) {
-    const lo = ratio(props.band.center - props.band.half)
-    const hi = ratio(props.band.center + props.band.half)
-    layers.push(h('div', { key: 'lo', style: { ...S.bandTick, left: `${lo * 100}%` } }))
-    layers.push(h('div', { key: 'hi', style: { ...S.bandTick, left: `${hi * 100}%` } }))
-  }
-  // 跨零的量（效价 −1～1）从**中间**往两边长，并画一条零刻度：
-  // 否则 −1 那半截看着像"没走完的空档"，+0.06 也被画成半个条（用户就是照这个问"最大应该是 1 吧"）。
-  if (min < 0 && max > 0) {
-    const from = ratio(Math.min(0, props.value))
-    const to = ratio(Math.max(0, props.value))
-    // 值贴着 0 时宽度会小到看不见，给 1.2% 的下限，让它至少还是"零刻度旁边的一点"，而不是消失
-    layers.push(h('div', { key: 'fill', style: { ...S.barFill, left: `${from * 100}%`, width: `${Math.max((to - from) * 100, 1.2)}%` } }))
-    layers.push(h('div', { key: 'mid', style: { ...S.barMid, left: at(0) } }))
-  } else {
-    layers.push(h('div', { key: 'fill', style: { ...S.barFill, width: at(props.value) } }))
-  }
-  // 额外刻线画在最上层：它要说的是"出厂线在哪"，被填充条压住就没意义了
-  if (typeof props.tick === 'number') {
-    layers.push(
-      h('div', { key: 'tick', style: { ...S.bandTick, left: at(props.tick), background: 'rgba(130,130,140,0.8)' } }),
-    )
-  }
-
-  return h(
-    'div',
-    { style: S.barRow, ...(props.tip === undefined ? {} : hoverTip(props.tip)) },
-    h(
-      'div',
-      { key: 'label', style: S.barLabel },
-      h('span', { key: 'n' }, props.name),
-      h('span', { key: 'v', style: S.barValue }, props.fmt === undefined ? props.value.toFixed(2) : props.fmt(props.value)),
-    ),
-    h('div', { key: 'wrap', style: S.barWrap }, ...layers),
-  )
 }
 
 /**
@@ -1139,7 +878,7 @@ const TIP_PERSONA = [
   '「人设」是变得慢的两类：性格（五条行为条）和说话习惯（六轴雷达图）。',
   '性格：不是它自己说的，是从实际做的事里数出来的；每条带证据数，不到 3 条就标"证据不足"。',
   '说话习惯：六根轴出厂都是 0.50，灰虚线＝出厂形状、蓝实线＝现在；按周慢慢漂。',
-  '鼠标放到条、顶点或轴端文字上：这一项是什么、现在的值、它是被什么推动的。',
+  '鼠标停在条或雷达上：这一项是什么、现在的值、它是被什么推动的；历史曲线图例可以点掉某条线。',
 ]
 
 /**
@@ -1282,15 +1021,6 @@ function Segmented<T extends string>(props: {
   )
 }
 
-/** 时间戳 → `MM-DD HH:mm` 或 `HH:mm`（不走 toLocale：面板不该被系统语言设置改写格式）。 */
-function stampOf(at: number, withDate: boolean): string {
-  if (!Number.isFinite(at) || at <= 0) return ''
-  const date = new Date(at)
-  const pad = (value: number): string => String(value).padStart(2, '0')
-  const hm = `${pad(date.getHours())}:${pad(date.getMinutes())}`
-  return withDate ? `${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${hm}` : hm
-}
-
 /** 三类固定轴（心境 / 性格 / 说话习惯）的历史曲线配色：同一根轴永远同一个颜色。 */
 const MOOD_AXIS_COLORS: Record<'valence' | 'arousal' | 'dominance', string> = {
   valence: '#5A78C8',
@@ -1311,218 +1041,6 @@ const VOICE_AXIS_COLORS: Record<string, string> = {
   initiative: '#B96BB4',
   rigor: '#C4603C',
   candor: '#6E5470',
-}
-
-interface TrendSeries {
-  label: string
-  color: string
-  values: number[]
-}
-
-/**
- * 折线图（2026-12-22 新增）。**公共组件**：四类历史曲线与将来统计页的曲线都用这一份。
- *
- * - 输入是等长的「时间 + 来源 + 多条序列」；多于 `maxPoints` 时均匀抽稀（保留首尾）；
- * - x 轴是**真实时间**（不是"第几个点"）：隔得久的两次变化在图上就是隔得远；
- * - 每个采样列是一条透明热区，悬浮显示这一刻的**全部系列值**与**来源**；
- * - y 轴范围由调用方给（心境的效价 −1～1、其余 0～1 或 0.5±漂移），不自动缩放——
- *   人设每步只动 0.01，自动缩放会把微小的漂移画成过山车。
- */
-function TrendChart(props: {
-  times: number[]
-  series: TrendSeries[]
-  min: number
-  max: number
-  baseline?: number
-  /** 与 times 对齐：每条记录的来源（为什么变）。 */
-  sources?: string[]
-  yFormat?: (value: number) => string
-  emptyText?: string
-  maxPoints?: number
-}): unknown {
-  const allTimes = props.times
-  if (allTimes.length === 0 || props.series.length === 0) {
-    return h('p', { key: 'empty', style: S.sub }, props.emptyText ?? '还没有历史记录。')
-  }
-  const total = allTimes.length
-  const maxPoints = Math.max(2, props.maxPoints ?? 90)
-  let indices = allTimes.map((_, index) => index)
-  if (total > maxPoints) {
-    const picked: number[] = []
-    const step = (total - 1) / (maxPoints - 1)
-    for (let i = 0; i < maxPoints; i += 1) picked.push(Math.round(i * step))
-    picked[picked.length - 1] = total - 1
-    indices = [...new Set(picked)]
-  }
-  const times = indices.map((index) => allTimes[index] as number)
-  const series = props.series.map((item) => ({
-    label: item.label,
-    color: item.color,
-    values: indices.map((index) => {
-      const value = item.values[index]
-      return typeof value === 'number' && Number.isFinite(value) ? value : 0
-    }),
-  }))
-  const min = Number.isFinite(props.min) ? props.min : 0
-  const max = Number.isFinite(props.max) && props.max > min ? props.max : min + 1
-  const fmt = props.yFormat ?? ((value: number) => value.toFixed(2))
-
-  const w = 440
-  const hgt = 210
-  const padL = 36
-  const padR = 10
-  const padT = 10
-  const padB = 24
-  const plotW = w - padL - padR
-  const plotH = hgt - padT - padB
-  const t0 = times[0] as number
-  const t1 = times[times.length - 1] as number
-  const span = t1 - t0
-  const xAt = (index: number): number =>
-    times.length === 1
-      ? padL + plotW / 2
-      : padL + (span > 0 ? (((times[index] as number) - t0) / span) * plotW : (index / (times.length - 1)) * plotW)
-  const yAt = (value: number): number => {
-    const clamped = Math.max(min, Math.min(max, value))
-    return padT + (1 - (clamped - min) / (max - min)) * plotH
-  }
-
-  const parts: unknown[] = []
-  const ticks = [min, (min + max) / 2, max]
-  for (const value of ticks) {
-    parts.push(
-      h('line', {
-        key: `grid${value}`,
-        x1: padL,
-        y1: yAt(value),
-        x2: padL + plotW,
-        y2: yAt(value),
-        stroke: 'rgba(140,140,150,0.18)',
-        strokeWidth: 1,
-      }),
-    )
-    parts.push(
-      h(
-        'text',
-        {
-          key: `gy${value}`,
-          x: padL - 6,
-          y: yAt(value) + 3.5,
-          fontSize: 10,
-          fill: '#9ca3af',
-          textAnchor: 'end',
-        },
-        fmt(value),
-      ),
-    )
-  }
-  if (typeof props.baseline === 'number' && props.baseline >= min && props.baseline <= max) {
-    parts.push(
-      h('line', {
-        key: 'baseline',
-        x1: padL,
-        y1: yAt(props.baseline),
-        x2: padL + plotW,
-        y2: yAt(props.baseline),
-        stroke: 'rgba(140,140,150,0.5)',
-        strokeWidth: 1,
-        strokeDasharray: '4 3',
-      }),
-    )
-  }
-  // x 轴只标首尾（中间留白）：时间格式跟着跨度走——超过一天带日期，一天内只写时刻。
-  const withDate = span > 86_400_000
-  parts.push(
-    h(
-      'text',
-      { key: 'x0', x: times.length === 1 ? padL + plotW / 2 : padL, y: hgt - 6, fontSize: 10, fill: '#9ca3af', textAnchor: times.length === 1 ? 'middle' : 'start' },
-      stampOf(t0, withDate),
-    ),
-  )
-  if (times.length > 1) {
-    parts.push(
-      h(
-        'text',
-        { key: 'x1', x: padL + plotW, y: hgt - 6, fontSize: 10, fill: '#9ca3af', textAnchor: 'end' },
-        stampOf(t1, withDate),
-      ),
-    )
-  }
-
-  series.forEach((item, si) => {
-    const points = item.values.map((value, i) => `${xAt(i).toFixed(1)},${yAt(value).toFixed(1)}`).join(' ')
-    parts.push(
-      h('polyline', {
-        key: `s${si}`,
-        points,
-        fill: 'none',
-        stroke: item.color,
-        strokeWidth: 1.7,
-        strokeLinejoin: 'round',
-        strokeLinecap: 'round',
-      }),
-    )
-    item.values.forEach((value, i) => {
-      parts.push(h('circle', { key: `p${si}-${i}`, cx: xAt(i), cy: yAt(value), r: 2, fill: item.color }))
-    })
-  })
-
-  // 每一列一个透明热区：悬浮时把这一列的**所有值**和来源一起给出。
-  // 边界取相邻点的中点——按等宽列铺会在间隔不等时互相盖住， hover 到后画的那列上。
-  times.forEach((time, i) => {
-    const left = i === 0 ? padL : (xAt(i - 1) + xAt(i)) / 2
-    const right = i === times.length - 1 ? padL + plotW : (xAt(i) + xAt(i + 1)) / 2
-    const x0 = times.length === 1 ? padL + plotW / 2 - 40 : left
-    const colW = times.length === 1 ? 80 : Math.max(1, right - left)
-    const source = props.sources?.[indices[i] as number] ?? ''
-    const lines = [
-      stampOf(time, true),
-      `来源：${source === '' ? '这条记录没有来源' : source}`,
-      ...series.map((item) => `${item.label} ${fmt(item.values[i] as number)}`),
-    ]
-    parts.push(
-      h('rect', {
-        key: `h${i}`,
-        x: x0,
-        y: padT,
-        width: colW,
-        height: plotH,
-        fill: 'transparent',
-        ...hoverTip(lines),
-      }),
-    )
-  })
-
-  const legend = h(
-    'div',
-    { key: 'legend', style: S.chartLegend },
-    ...series.map((item, index) =>
-      h(
-        'span',
-        { key: `lg${index}`, style: S.legendItem },
-        h('span', { style: { ...S.legendDot, background: item.color } }),
-        item.label,
-      ),
-    ),
-  )
-  return h(
-    'div',
-    { key: 'trend' },
-    h(
-      'div',
-      { style: { width: '100%', aspectRatio: `${w} / ${hgt}`, margin: '2px 0 4px' } },
-      h(
-        'svg',
-        {
-          viewBox: `0 0 ${w} ${hgt}`,
-          preserveAspectRatio: 'xMidYMid meet',
-          style: { display: 'block', width: '100%', height: '100%' },
-        },
-        ...parts,
-      ),
-    ),
-    legend,
-  )
 }
 
 /** 中间那一栏的状态页：一句话现状 + 四区，外加"没话说"时的自查线索。 */
@@ -1653,38 +1171,44 @@ function MindPage(props: { sessionId?: string; ctx?: ClientCtx }): unknown {
         ? h('p', { key: 'stale', style: S.hint }, STALE_HOST)
         : h(
             'div',
-            { key: 'bars', style: S.bars },
-            h(Bar, {
-              key: 'v',
-              name: '效价',
-              value: view.mood.valence,
-              min: -1,
-              max: 1,
-              fmt: signed,
-              tip: [
-                `效价（−1～1）：方向——左边难受、右边舒服。现在是 ${signed(view.mood.valence)}。`,
-                '它不是单独记的：所有被点起的情绪各自往一个方向推，合成一个合力。',
-                '负向情绪多，它就往左；正向多，往右。',
-              ],
-            }),
-            h(Bar, {
-              key: 'a',
-              name: '唤醒',
-              value: view.mood.arousal,
-              tip: [
-                `唤醒（0～1）：松 ↔ 紧。现在是 ${view.mood.arousal.toFixed(2)}。`,
-                '事情在推着它走的程度：连着来的一串工具调用、报错、催促会把它顶高；',
-                '安静下来（长时间没有新信号）会自己回落。',
-              ],
-            }),
-            h(Bar, {
-              key: 'd',
-              name: '支配感',
-              value: view.mood.dominance,
-              tip: [
-                `支配感（0～1）：使不使得上劲。现在是 ${view.mood.dominance.toFixed(2)}。`,
-                '能不能推动局面：连着失败、被驳回会压低它；自己把问题修好、事情推进会抬高它。',
-              ],
+            { key: 'mood-charts' },
+            h(Bars, {
+              key: 'bars',
+              ariaLabel: '心境',
+              items: [
+                {
+                  name: '效价',
+                  value: view.mood.valence,
+                  min: -1,
+                  max: 1,
+                  tick: 0,
+                  label: signed(view.mood.valence),
+                  tip: [
+                    `效价（−1～1）：方向——左边难受、右边舒服。现在是 ${signed(view.mood.valence)}。`,
+                    '它不是单独记的：所有被点起的情绪各自往一个方向推，合成一个合力。',
+                    '负向情绪多，它就往左；正向多，往右。',
+                  ],
+                },
+                {
+                  name: '唤醒',
+                  value: view.mood.arousal,
+                  label: view.mood.arousal.toFixed(2),
+                  tip: [
+                    `唤醒（0～1）：松 ↔ 紧。现在是 ${view.mood.arousal.toFixed(2)}。`,
+                    '事情在推着它走的程度：连着来的一串工具调用、报错、催促会把它顶高；',
+                    '安静下来（长时间没有新信号）会自己回落。',
+                  ],
+                },
+                {
+                  name: '支配感',
+                  value: view.mood.dominance,
+                  label: view.mood.dominance.toFixed(2),
+                  tip: [
+                    `支配感（0～1）：使不使得上劲。现在是 ${view.mood.dominance.toFixed(2)}。`,
+                    '能不能推动局面：连着失败、被驳回会压低它；自己把问题修好、事情推进会抬高它。',
+                  ],
+                },
+              ] satisfies BarItem[],
             }),
             // 2026-11-29：「张力」那条删了——它读的是思想层的 `tension`，那一层整个砍掉。
             // 2026-12-02：换成**这一轮的档位**。它不是思想层的张力，而是注入里那句话的来源
@@ -1706,11 +1230,11 @@ function MindPage(props: { sessionId?: string; ctx?: ClientCtx }): unknown {
         '情绪',
         h(Tip, {
           key: 'tip',
-          lines: [
-            '情绪：雷达图；一根轴一个情绪词，刻度 0–1，离中心越远越强。',
-            '只画此刻在的情绪：没有数据的那根轴不显示，所以轴的数量会变；颜色固定，同一个词永远同一种颜色。',
-            '悬浮圆点或名字：它是什么意思、最近因为什么涨起来、这一段被点起过几次。',
-          ],
+              lines: [
+                '情绪：雷达图；一根轴一个情绪词，刻度 0–1，离中心越远越强。',
+                '只画此刻在的情绪：没有数据的那根轴不显示，所以轴的数量会变；颜色固定，同一个词永远同一种颜色。',
+                '悬浮在图上会列出此刻每个情绪的值与最近缘由。',
+              ],
         }),
       ),
       emotionList.length > 0
@@ -1782,24 +1306,31 @@ function MindPage(props: { sessionId?: string; ctx?: ClientCtx }): unknown {
               }),
             ),
             h(
-              'div',
-              { key: 'bars', style: S.bars },
-              ...(view.character ?? []).map((axis) =>
-                h(Bar, {
-                  key: axis.key,
-                  name: axis.label,
-                  value: axis.value,
-                  // 一条刻线在 0.5：那是"还不知道它是什么样的人"，不是"中等偏上"
-                  tick: 0.5,
-                  fmt: () => (axis.evidence < 3 ? '证据不足' : axis.evidence >= 10 ? '证据充足' : `${axis.evidence} 条证据`),
-                  tip: [
-                    `${axis.label}：${axis.value.toFixed(2)}（0.50 等于"还不知道"）。`,
-                    axis.evidence < 3
-                      ? `证据只有 ${axis.evidence} 条，还不够下结论——所以它不会出现在注入里。`
-                      : `已经有 ${axis.evidence} 条证据，够定性了。`,
-                  ],
-                }),
-              ),
+              Bars,
+              {
+                key: 'bars',
+                ariaLabel: '性格',
+                items: (view.character ?? []).map(
+                  (axis): BarItem => ({
+                    name: axis.label,
+                    value: axis.value,
+                    // 一条刻线在 0.5：那是"还不知道它是什么样的人"，不是"中等偏上"
+                    tick: 0.5,
+                    label:
+                      axis.evidence < 3
+                        ? '证据不足'
+                        : axis.evidence >= 10
+                          ? '证据充足'
+                          : `${axis.evidence} 条证据`,
+                    tip: [
+                      `${axis.label}：${axis.value.toFixed(2)}（0.50 等于"还不知道"）。`,
+                      axis.evidence < 3
+                        ? `证据只有 ${axis.evidence} 条，还不够下结论——所以它不会出现在注入里。`
+                        : `已经有 ${axis.evidence} 条证据，够定性了。`,
+                    ],
+                  }),
+                ),
+              },
             ),
           ),
       // ── 沟通风格：六根轴（各管一件事，没有"综合分"）──
@@ -1816,6 +1347,7 @@ function MindPage(props: { sessionId?: string; ctx?: ClientCtx }): unknown {
                 '说话习惯：说多少 / 什么口气 / 什么顺序 / 给多大范围 / 验不验 / 认不认错。',
                 '六根轴固定，出厂都是 0.50；不是"综合分"，各管一件事。',
                 '它按周慢慢漂：每根轴单次只动 0.01，最多离开出厂值 ±漂移半径。',
+                '谁在推它：简洁←回复太长/太短；温度←道谢/驳回/打断；直给←驳回/重复说；主动←追问/打断；较真←验没验；认错←认错/被否还硬顶。',
               ],
             }),
           ),
@@ -1823,70 +1355,14 @@ function MindPage(props: { sessionId?: string; ctx?: ClientCtx }): unknown {
         ? null
         : h(RadarChart, {
             key: 'radar',
+            ariaLabel: '说话习惯',
             axes: [
-              {
-                label: '简洁',
-                value: voice.brevity,
-                note: voiceWord(voice.brevity, '偏长', '偏短'),
-                tip: [
-                  `简洁：说话说多少。现在是 ${voice.brevity.toFixed(2)}（${voiceWord(voice.brevity, '偏长', '偏短')}）。`,
-                  '低（0.3）：背景、权衡、例子都讲一遍；高（0.7）：能一句就一句。',
-                  '谁在推它：它自己上一轮说了多少字——超过 1200 字往下压，不到 200 字往上抬。',
-                ],
-              },
-              {
-                label: '温度',
-                value: voice.warmth,
-                note: voiceWord(voice.warmth, '偏冷', '偏暖'),
-                tip: [
-                  `温度：说话什么口气。现在是 ${voice.warmth.toFixed(2)}（${voiceWord(voice.warmth, '偏冷', '偏暖')}）。`,
-                  '低（0.3）：只给事实、不寒暄；高（0.7）：先接住你的情绪再说事。',
-                  '谁在推它：你道谢/夸它会暖一点；你驳回或打断它会冷一点。',
-                ],
-              },
-              {
-                label: '直给',
-                value: voice.directness,
-                note: voiceWord(voice.directness, '偏铺垫', '偏直接'),
-                tip: [
-                  `直给：说话什么顺序。现在是 ${voice.directness.toFixed(2)}（${voiceWord(voice.directness, '偏铺垫', '偏直接')}）。`,
-                  '低（0.3）：先铺垫、再给结论；高（0.7）：结论第一、理由随后。',
-                  '谁在推它：被驳回 → 少绕弯直接改；同一件事被重复说 → 上一遍没讲清，得铺垫。',
-                ],
-              },
-              {
-                label: '主动',
-                // 旧宿主没有这一根：按出厂 0.5 显示，而不是画一个 0
-                value: voice.initiative ?? 0.5,
-                note: voiceWord(voice.initiative ?? 0.5, '只答所问', '会多给一层'),
-                tip: [
-                  `主动：说话给多大范围。现在是 ${(voice.initiative ?? 0.5).toFixed(2)}（${voiceWord(voice.initiative ?? 0.5, '只答所问', '会多给一层')}）。`,
-                  '低（0.3）：问什么答什么，不多嘴；高（0.7）：会多提一层——提醒、追问、给建议。',
-                  '谁在推它：你追问 → 多给一层；你打断 → 说明多嘴了，收着点。',
-                ],
-              },
-              {
-                label: '较真',
-                // 旧宿主没有这两根（2026-11-23 新增）：按出厂 0.5 显示
-                value: voice.rigor ?? 0.5,
-                note: voiceWord(voice.rigor ?? 0.5, '交付就算', '没验证不算完'),
-                tip: [
-                  `较真：交付就算，还是没验证不算完。现在是 ${(voice.rigor ?? 0.5).toFixed(2)}。`,
-                  '低（0.3）：改完就说好了；高（0.7）：非跑一遍不算完。',
-                  '谁在推它：它自己的行为——每次跑测试/校验往上抬一点；每次空口说"完成了"往下压一点。',
-                  '所以这根轴跟"它说自己多认真"无关，只看它实际验没验。',
-                ],
-              },
-              {
-                label: '认错',
-                value: voice.candor ?? 0.5,
-                note: voiceWord(voice.candor ?? 0.5, '先解释', '立刻认'),
-                tip: [
-                  `认错速度：先解释，还是立刻认。现在是 ${(voice.candor ?? 0.5).toFixed(2)}。`,
-                  '低（0.3）：先说明原委；高（0.7）：该认的直说，不解释过多。',
-                  '谁在推它：你明确说"这是你弄错的" → 往上抬；被否之后还硬顶 → 往下压。',
-                ],
-              },
+              { label: '简洁', value: voice.brevity, note: voiceWord(voice.brevity, '偏长', '偏短') },
+              { label: '温度', value: voice.warmth, note: voiceWord(voice.warmth, '偏冷', '偏暖') },
+              { label: '直给', value: voice.directness, note: voiceWord(voice.directness, '偏铺垫', '偏直接') },
+              { label: '主动', value: voice.initiative ?? 0.5, note: voiceWord(voice.initiative ?? 0.5, '只答所问', '会多给一层') },
+              { label: '较真', value: voice.rigor ?? 0.5, note: voiceWord(voice.rigor ?? 0.5, '交付就算', '没验证不算完') },
+              { label: '认错', value: voice.candor ?? 0.5, note: voiceWord(voice.candor ?? 0.5, '先解释', '立刻认') },
             ],
             // 人设六轴有出厂线 0.5；情绪那头没有（静息就是 0），所以这个开关是可选的。
             baseline: 0.5,
@@ -2476,9 +1952,6 @@ const S: Record<string, Record<string, unknown>> = {
     fontWeight: 600,
     boxShadow: '0 1px 2px rgba(0, 0, 0, 0.08)',
   },
-  chartLegend: { display: 'flex', flexWrap: 'wrap', gap: '4px 12px', margin: '2px 0', fontSize: '11px', opacity: 0.8 },
-  legendItem: { display: 'inline-flex', alignItems: 'center', gap: '5px' },
-  legendDot: { display: 'inline-block', width: '7px', height: '7px', borderRadius: '999px' },
   // ── 标题右侧的小问号（刻度说明）────────────────────────────────
   tipWrap: { display: 'inline-flex', verticalAlign: 'middle' },
   tipIcon: {
@@ -2553,7 +2026,7 @@ const S: Record<string, Record<string, unknown>> = {
    * 「数据」页的图表网格：**一行两个**（窄屏自己折成一列）。
    *
    * 2026-11-25 用户："图表直接铺满，就会很大，得改成一行两个或者是几个的样式才行"。
-   * 之前每张 SVG 都缩放到卡片满宽，一屏看不完两个数；现在 `minmax(300px, 1fr)`：
+   * 之前每张图都缩放到卡片满宽，一屏看不完两个数；现在 `minmax(300px, 1fr)`：
    * 容器够宽就并排两个，不够就一列——不用写断点，也不会挤成一条缝。
    */
   chartGrid: {
@@ -2582,12 +2055,8 @@ const S: Record<string, Record<string, unknown>> = {
   },
 
   // ── 图表：条 ──────────────────────────────────────────────
-  // 饼图那套样式（pieRow / donutWrap / donutCenter / pieLegend / pieLegendItem /
-  // pieValue / dot）2026-11-28 一起删了：`Donut` 与唯一那处饼图（记忆种类）都撤掉，
-  // 剩下的调用点为零。留着它们是"看不出门道的死代码"，下次谁改布局还得猜它们起不起作用。
-  bars: { display: 'grid', gap: '9px', marginTop: '12px' },
-  // 2026-12-17：环图换成雷达后，图例（色点 + 名称）跟着删了——
-  // 雷达自己把名字标在每根轴端，图例成了重复的第二份。样式在这里只剩注释记录来历。
+  // 2026-12-23：条、折线、雷达全部交给 ECharts（`charts.ts`）；旧的 barRow / barWrap /
+  // barFill / barMid / bars 等手绘样式随实现一起删掉，别在这里留一份会漂的第二套皮。
   // 行动卡：这是「此刻」最上面那块，读者先看"它在干什么"再看"它心情如何"
   actionCard: {
     display: 'grid',
@@ -2612,42 +2081,6 @@ const S: Record<string, Record<string, unknown>> = {
   actionWhat: { fontWeight: 600, fontSize: '13px' },
   // 想法 tab 里的行动卡两行（下一步 / 卡在哪）
   actionLine: { margin: '6px 0 0', fontSize: '13px' },
-  barRow: { display: 'grid', gap: '4px' },
-  barLabel: { display: 'flex', justifyContent: 'space-between', fontSize: '12px', opacity: 0.85 },
-  barValue: { opacity: 0.6, fontVariantNumeric: 'tabular-nums' },
-  barWrap: {
-    position: 'relative',
-    height: '8px',
-    borderRadius: '4px',
-    // 轨道用边框色而不是"抬升面"：`bg-layer-2` 在浅色主题下几乎和卡片同色，
-    // 于是"剩下的那部分"根本看不见，0.67 看着像 0.9。边框色两个主题都够清楚。
-    background: 'var(--dsw-alias-border-l1, rgba(0, 0, 0, 0.10))',
-    // 不能 hidden：零刻度要上下探出轨道才看得见（用户点过一次"高度不够、不明显"）
-    overflow: 'visible',
-  },
-  barTrack: { position: 'absolute', inset: 0 },
-  // 允许漂移的带宽：只留两条边界刻度（0.3 与 0.7），不铺色块——
-  // 铺色块会让带内比带外"更实"，填充条看起来被拉长，右边的空档就不够数了。
-  bandTick: {
-    position: 'absolute',
-    top: 0,
-    bottom: 0,
-    width: '1px',
-    background: 'var(--dsw-alias-border-l2, rgba(0, 0, 0, 0.28))',
-  },
-  barFill: { position: 'absolute', top: 0, bottom: 0, left: 0, borderRadius: '4px', background: 'var(--dsw-alias-brand-primary, #8ab4ff)' },
-  // 零刻度：跨零的量（效价）从中间长出去，得让人看见那个 0 在哪儿。
-  // 上下各探出轨道 3px、加宽到 2px、颜色提到 label-secondary —— 只在轨道内画一条
-  // 1px 的淡线，用户在原尺寸下根本看不见（他点过一次"高度不够、不明显"）。
-  barMid: {
-    position: 'absolute',
-    top: '-3px',
-    bottom: '-3px',
-    width: '2px',
-    borderRadius: '1px',
-    background: 'var(--dsw-alias-label-secondary, rgba(0, 0, 0, 0.55))',
-  },
-
   // ── 记忆 ──────────────────────────────────────────────────────
   memList: { listStyle: 'none', margin: '6px 0 0', padding: 0, display: 'grid', gap: '9px' },
   memRow: {

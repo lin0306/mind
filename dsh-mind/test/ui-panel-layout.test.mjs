@@ -28,7 +28,8 @@ const slice = (from, to) => {
 
 test('此刻：进度条在前、雷达图在后', () => {
   const card = slice('const nowCard = h(', 'const personaCard = h(')
-  const bars = card.indexOf('style: S.bars')
+  // 2026-12-23：条形换成 ECharts（`Bars`）；顺序约束不变。
+  const bars = card.indexOf("ariaLabel: '心境'")
   const chart = card.indexOf('h(RadarChart')
   assert.ok(bars >= 0, '此刻卡里找不到进度条')
   assert.ok(chart >= 0, '此刻卡里找不到雷达图')
@@ -37,7 +38,7 @@ test('此刻：进度条在前、雷达图在后', () => {
 
 test('人设：进度条在前、雷达图在后', () => {
   const card = slice('const personaCard = h(', 'const kernelCard = h(')
-  const bars = card.indexOf('style: S.bars')
+  const bars = card.indexOf("ariaLabel: '性格'")
   const chart = card.indexOf('h(RadarChart')
   assert.ok(bars >= 0, '人设卡里找不到进度条')
   assert.ok(chart >= 0, '人设卡里找不到雷达图')

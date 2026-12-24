@@ -297,9 +297,12 @@ test('客户端：设置页注册 settings.section，侧栏左下角注册 sideb
 
   // 客户端与宿主各写了一份路由前缀常量（客户端 bundle 连 require('./x') 都解析不到，没有共享模块这条路）。
   // 两边漂开的表现是"设置页永远是空的"——这条断言就是把它钉住。
+  // 2026-12-23：客户端改成 ECharts 后加了 minify；`/dsh-mind/api` 因为后面会
+  // `.replace(/^\/+/, '')` 被压缩器折成 `dsh-mind/api`（前导斜杠已事实无用）。
+  // 所以这里比对去掉前导斜杠后的那段；要守的是"包名/前缀一致"，不是斜杠写在哪。
   const bundle = readText(path.join(ROOT, 'client/index.js'))
   assert.ok(
-    bundle.includes(SETTINGS_ROUTE_PREFIX),
+    bundle.includes(SETTINGS_ROUTE_PREFIX.replace(/^\/+/, '')),
     `客户端要打到宿主的路由前缀 ${SETTINGS_ROUTE_PREFIX} 上（两边各写一份，容易悄悄漂开）`,
   )
 })

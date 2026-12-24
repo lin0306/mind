@@ -197,12 +197,17 @@ mind/（仓库）
 │                    纯函数、零 DSH 依赖、可回放
 └── dsh-mind/        插件包（仓库里唯一发布的那个）
     ├── src/         DSH 适配层：只做接线 / 翻译 / 容错
-    ├── client/      左侧栏面板（手绘 SVG，零依赖）
+    ├── client/      左侧栏面板（ECharts 按需打包进单文件；运行时依赖仍为空）
     └── adapters/cli/  第二个 adapter：零 DSH 依赖，跑同一份 core
 ```
 
 **开发时是两个包，发布出去的是一个包。** 构建时 `tsdown` 把内核（连同依赖）内联进
 `lib/index.js`，所以 `dependencies` 是空的、零运行时依赖——
+
+客户端图表用 ECharts：只引 `echarts/core`、`echarts/charts`、`echarts/components`、
+`echarts/renderers` 里用到的模块（折线 / 雷达 / 横条 + 网格 / 图例 / 提示 / 刻线），
+由 `tsdown.client.config.ts` 打进 `client/index.js`。ECharts 只放在 `devDependencies`，
+不留在发布包的运行时依赖里；安装后不需要额外解析任何依赖。
 
 > 插件是被 `dsh plugin add` 装进 profile 的，依赖不一定被解析，
 > 产物里留着外部 import 就是"装上了但不激活"。
@@ -255,4 +260,5 @@ pnpm demo       # 第二个 adapter（不碰 DSH）
 
 ## 许可
 
-MIT
+MIT。客户端内联了 ECharts（Apache-2.0）、zrender（BSD-3-Clause）与 tslib（0BSD），
+见 `THIRD_PARTY_NOTICES.md`。

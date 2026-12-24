@@ -33,15 +33,16 @@
     "icon.svg",
     "cordis.patch.yml",
     "README.md",
+    "THIRD_PARTY_NOTICES.md",
     "LICENSE"
   ],
   "engines": {
     "node": ">=22"
   },
   "scripts": {
-    "build": "node -e \"require('fs').rmSync('lib',{recursive:true,force:true})\" && tsc -b && tsdown && tsc -p client/tsconfig.json && node scripts/build-client.mjs",
+    "build": "node -e \"const fs=require('fs');for(const p of ['lib','client/out'])fs.rmSync(p,{recursive:true,force:true})\" && tsc -b && tsdown && tsc -p client/tsconfig.json --noEmit && tsdown -c tsdown.client.config.ts && node scripts/build-client.mjs",
     "clean": "node -e \"const fs=require('fs');for(const p of ['lib','../mind-core/lib','client/out'])fs.rmSync(p,{recursive:true,force:true})\"",
-    "typecheck": "tsc -b",
+    "typecheck": "tsc -b && tsc -p client/tsconfig.json --noEmit",
     "test": "node --test \"test/**/*.test.mjs\"",
     "pack:check": "pnpm pack --dry-run",
     "publish:check": "node scripts/validate.mjs",
@@ -78,6 +79,7 @@
   "devDependencies": {
     "@deepseek-ai/schemastery": "^3.18.1",
     "@types/node": "^22.10.0",
+    "echarts": "^6.1.0",
     "mind-core": "workspace:^",
     "tsdown": "^0.23.4",
     "typescript": "^5.9.0",

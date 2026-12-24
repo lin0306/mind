@@ -43,7 +43,10 @@ function codeOnly(file) {
 }
 
 test('面板文案里不许有 markdown 星号（这里不渲染 markdown，会原样露出来）', () => {
-  const code = codeOnly(path.join(ROOT, 'client/src/index.ts'))
+  // 2026-12-23：图表抽到 charts.ts（ECharts 打包）后，它的 tooltip 文案也一样会显示给用户。
+  const code = ['client/src/index.ts', 'client/src/charts.ts']
+    .map((file) => codeOnly(path.join(ROOT, file)))
+    .join('\n')
   const bad = []
   for (const line of code.split('\n')) {
     for (const match of line.matchAll(/'([^']*?)'|`([^`]*?)`/g)) {
