@@ -79,7 +79,7 @@ test('轴名一律带数值；轴多时字号自动压小', () => {
 })
 
 test('轴少于 3 根时退化成 ECharts 横条（雷达会退化）', () => {
-  assert.match(charts, /if \(props\.axes\.length < 3\) \{/)
+  assert.match(charts, /if \(axes\.length < 3\) \{/)
   assert.match(charts, /return h\(Bars, \{/)
   assert.match(charts, /return h\(EChart, \{/)
 })

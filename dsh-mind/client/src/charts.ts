@@ -252,12 +252,14 @@ function fitText(text: string, font: string, fontSize: number, maxWidth: number)
 
 /** 一组横条共用一张 ECharts 画布；每行一个 grid，所以每行可以有各自的 min/max。 */
 export function Bars(props: { items: BarItem[]; ariaLabel?: string }): unknown {
-  if (props.items.length === 0) return null
-  const height = 18 + props.items.length * 40
+  // 值为 0 的项不画（用户：像情绪一样，0 不显示）；所有项都是 0 时整块也不占位。
+  const items = props.items.filter((item) => item.value !== 0)
+  if (items.length === 0) return null
+  const height = 18 + items.length * 40
   return h(EChart, {
     height,
     ariaLabel: props.ariaLabel,
-    build: (theme: ChartTheme) => barsOption(props.items, theme),
+    build: (theme: ChartTheme) => barsOption(items, theme),
   })
 }
 
@@ -413,13 +415,15 @@ export function TrendChart(props: {
   yFormat?: (value: number) => string
   emptyText?: string
 }): unknown {
-  if (props.times.length === 0 || props.series.length === 0) {
+  // 整条都为 0 的序列等于"这段没有这个量"：不占图例，也不画一条贴底的空线。
+  const series = props.series.filter((item) => item.values.some((value) => value !== 0))
+  if (props.times.length === 0 || series.length === 0) {
     return h('p', { style: { margin: 0, fontSize: 12, opacity: 0.6 } }, props.emptyText ?? '还没有记录。')
   }
   return h(EChart, {
     height: 250,
     ariaLabel: '历史曲线',
-    build: (theme: ChartTheme) => trendOption(props, theme),
+    build: (theme: ChartTheme) => trendOption({ ...props, series }, theme),
   })
 }
 
@@ -560,13 +564,15 @@ export function RadarChart(props: {
   baseline?: number
   ariaLabel?: string
 }): unknown {
-  if (props.axes.length === 0) return null
+  // 值为 0 的轴不画（与情绪一样只保留当前有值的项）。
+  const axes = props.axes.filter((axis) => axis.value !== 0)
+  if (axes.length === 0) return null
   // ECharts 的雷达至少要 3 根轴才成形状；只有 1–2 个情绪时退化成横条，
   // 比一个退化的三角形（或一条孤线）好读得多。仍然走同一套 ECharts。
-  if (props.axes.length < 3) {
+  if (axes.length < 3) {
     return h(Bars, {
       ariaLabel: props.ariaLabel,
-      items: props.axes.map((axis) => ({
+      items: axes.map((axis) => ({
         name: axis.label,
         value: clamp01(axis.value),
         label: clamp01(axis.value).toFixed(2),
@@ -580,7 +586,7 @@ export function RadarChart(props: {
   return h(EChart, {
     height: 360,
     ariaLabel: props.ariaLabel,
-    build: (theme: ChartTheme) => radarOption(props.axes, props.baseline, theme),
+    build: (theme: ChartTheme) => radarOption(axes, props.baseline, theme),
   })
 }
 
