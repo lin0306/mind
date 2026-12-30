@@ -12,6 +12,8 @@ import { emptyCharacter } from './character.js'
 import type {
   AffectState,
   BigFiveAxis,
+  CategoryKey,
+  CategoryNotes,
   CharacterState,
   HistoryRecord,
   MemoryEntry,
@@ -21,9 +23,11 @@ import type {
   MindStats,
   PersonaState,
   ProgressState,
+  SelfIntro,
   VoiceState,
   PersonaDoc,
 } from './types.js'
+import { PERSONA_SECTIONS, emptyCategoryNotes } from './types.js'
 
 /** 初始情感：就在基线上，没有情绪。 */
 export function emptyAffect(t: MindTunables, now: number): AffectState {
@@ -48,10 +52,12 @@ export function emptyPersona(now: number): PersonaState {
   return {
     voice: emptyVoice(),
     relation: { turns: 0, thanks: 0, pushbacks: 0, firstSeenAt: now, lastSeenAt: now },
-    kernel: { name: '', values: {}, boundaries: [] },
+    kernel: { values: {}, boundaries: [] },
     kernelHistory: [],
-    // 它还没写过"我是谁"（注入侧据此回退到按六轴拼的规则文案）
-    document: null,
+    // 它还没写过自我介绍（注入侧的四类仍然照常注入，只是没有身份这段）
+    selfIntro: null,
+    categoryNotes: emptyCategoryNotes(),
+    profileAt: 0,
     driftCount: 0,
     updatedAt: now,
   }
@@ -238,6 +244,7 @@ export function emptyPersist(now = 0, t: MindTunables = DEFAULT_TUNABLES): MindP
     persona: emptyPersona(now),
     baseline: { ...t.baseline },
     memory: emptyMemory(now),
+    character: emptyCharacter(),
     stats: emptyStats(),
     savedAt: now,
   }
@@ -315,8 +322,181 @@ export function normalizePersonaDoc(raw: unknown): PersonaDoc | null {
   }
 }
 
+/** 规范化自我介绍：字段非空 + 有效时间才算写过；绝不把空串当作"一份自我介绍"。 */
+export function normalizeSelfIntro(raw: unknown, now: number): SelfIntro | null {
+  if (raw === null || typeof raw !== 'object') return null
+  const o = raw as Record<string, unknown>
+  const text = (key: string): string => normalizeDocText(o[key])
+  const intro = {
+    name: text('name'),
+    identity: text('identity'),
+    relationship: text('relationship'),
+    origin: text('origin'),
+    appearance: text('appearance'),
+  }
+  if (Object.values(intro).every((value) => value === '')) return null
+  const at = num(o['at'], now)
+  const source = o['source']
+  const evidence = Array.isArray(o['evidence'])
+    ? o['evidence'].filter((id): id is string => typeof id === 'string' && id.trim() !== '').slice(0, 60)
+    : []
+  return {
+    ...intro,
+    at: at > 0 ? at : now,
+    source: source === 'generated' || source === 'user' ? source : 'self',
+    evidence,
+  }
+}
+
+/** 规范化四类说明。字段一律物化成字符串（缺失 = 空，不能是 undefined）。 */
+export function normalizeCategoryNotes(raw: unknown): CategoryNotes {
+  const o = (raw ?? {}) as Record<string, unknown>
+  return {
+    emotion: normalizeDocText(o['emotion']),
+    mood: normalizeDocText(o['mood']),
+    character: normalizeDocText(o['character']),
+    voice: normalizeDocText(o['voice']),
+  }
+}
+
+/** 从旧文档里找名字（「我叫小希，…」）——只认这个明确句式，猜出来的名字宁可不要。 */
+function legacyNameOf(text: string): string {
+  const matched = /我叫\s*([^，,。！？!?\n；;]{1,20})/.exec(text)
+  return matched?.[1]?.trim() ?? ''
+}
+
+/** 从旧文档里找关系词。拿不准就空着；这只是迁移的起点，不冒充完整身份。 */
+function legacyRelationshipOf(text: string): string {
+  const found = [...new Set(text.match(/同伴|合作者|搭档|朋友|伙伴|恋人|主人|助手|同事/g) ?? [])]
+  return found.join('、')
+}
+
+/** 没写小节标题的旧文本：按句子粗分到四类。宁可粗，不许把用户的文本丢掉。 */
+function classifyLegacySentence(sentence: string): CategoryKey {
+  if (/(说话|语气|措辞|口吻|用语|口头禅|可爱|绕弯|直给|词)/.test(sentence)) return 'voice'
+  if (/(脾气|情绪|生气|发火|不耐烦|委屈|难过|烦躁|紧张|害怕|开心|愉快|火大|崩溃)/.test(sentence)) {
+    return 'emotion'
+  }
+  if (/(心境|底色|低落|平静|松弛|消沉|恢复|状态一直)/.test(sentence)) return 'mood'
+  return 'character'
+}
+
+function notesFromSentences(text: string, into: CategoryNotes): void {
+  const sentences = text
+    .split(/(?<=[。！？!?；;])|\n+|——/)
+    .map((line) => line.replace(/^[-*·・]\s*/, '').trim())
+    .filter((line) => line !== '')
+  for (const sentence of sentences) {
+    // 身份句已经拆进自我介绍固定字段，不再塞进四类说明冒充行为/风格。
+    if (/^我叫/.test(sentence)) continue
+    const key = classifyLegacySentence(sentence)
+    into[key] = into[key] === '' ? `- ${sentence}` : `${into[key]}\n- ${sentence}`
+  }
+}
+
+export interface LegacyProfile {
+  selfIntro: SelfIntro | null
+  notes: CategoryNotes
+}
+
+/**
+ * 旧 `PersonaDoc` → 新的自我介绍 + 四类说明。
+ *
+ * 有 `##` 小节的按小节归；没有小节的（真机上那份一大段）按句子粗分。身份字段只从
+ * 明确句式（「我叫…」）和关系词里拿，拿不准就空着——**迁移不是编造**。
+ */
+export function legacyProfileFromDoc(
+  doc: PersonaDoc | null,
+  kernelName: string,
+  now: number,
+): LegacyProfile {
+  if (doc === null) {
+    return {
+      selfIntro:
+        kernelName === ''
+          ? null
+          : {
+              name: kernelName,
+              identity: '',
+              relationship: '',
+              origin: '',
+              appearance: '',
+              at: now,
+              source: 'user',
+              evidence: [],
+            },
+      notes: emptyCategoryNotes(),
+    }
+  }
+
+  const notes = emptyCategoryNotes()
+  const lines = doc.text.split(/\r?\n/)
+  const preamble: string[] = []
+  const sections = new Map<string, string[]>()
+  let current: string | null = null
+  let sawHeading = false
+
+  for (const rawLine of lines) {
+    const line = rawLine.trim()
+    const heading = /^#{1,6}\s*(.+?)\s*$/.exec(line)
+    if (heading !== null) {
+      const title = heading[1] ?? ''
+      const known = PERSONA_SECTIONS.find((section) => section.title === title)
+      current = known?.key ?? null
+      sawHeading = true
+      if (current !== null) {
+        const bucket = sections.get(current) ?? []
+        bucket.push('')
+        sections.set(current, bucket)
+      }
+      continue
+    }
+    if (line === '') continue
+    if (current === null) preamble.push(line)
+    else sections.get(current)?.push(line)
+  }
+
+  if (!sawHeading) {
+    notesFromSentences(doc.text, notes)
+  } else {
+    if (preamble.length > 0) notesFromSentences(preamble.join('\n'), notes)
+    const categoryOfSection: Record<string, CategoryKey> = {
+      think: 'character',
+      voice: 'voice',
+      banned: 'voice',
+      temper: 'emotion',
+      likes: 'character',
+      contradiction: 'character',
+    }
+    for (const [key, linesInSection] of sections) {
+      const target = categoryOfSection[key]
+      if (target === undefined) continue
+      const body = normalizeDocText(linesInSection.join('\n'))
+      if (body === '') continue
+      notes[target] = notes[target] === '' ? body : `${notes[target]}\n${body}`
+    }
+  }
+
+  const name = legacyNameOf(doc.text) || kernelName
+  const relationship = legacyRelationshipOf(doc.text)
+  const selfIntro: SelfIntro | null =
+    name === '' && relationship === ''
+      ? null
+      : {
+          name,
+          identity: '',
+          relationship,
+          origin: '',
+          appearance: '',
+          at: doc.at,
+          source: doc.source,
+          evidence: [...doc.evidence],
+        }
+  return { selfIntro, notes }
+}
+
 /** 规范化人设。 */
-export function normalizePersona(raw: unknown, now: number): PersonaState {
+export function normalizePersona(raw: unknown, now: number, extraLegacyDoc?: unknown): PersonaState {
   const fallback = emptyPersona(now)
   const o = (raw ?? {}) as Record<string, unknown>
   const voice = (o['voice'] ?? {}) as Record<string, unknown>
@@ -328,6 +508,17 @@ export function normalizePersona(raw: unknown, now: number): PersonaState {
     const n = num(v, Number.NaN)
     if (Number.isFinite(n)) cleanValues[k] = n
   }
+  // 新字段优先；没有才从旧 `document` / `selfPortrait` / `thought.selfPortrait` 迁移。
+  // 两个不同的家同时存在时，按"新位置已经写过就以它为准"处理——重放不能用旧文本
+  // 盖掉后来改过的话。
+  const kernelName = str(kernel['name'])
+  const hasSelfIntro = Object.prototype.hasOwnProperty.call(o, 'selfIntro')
+  const hasNotes = Object.prototype.hasOwnProperty.call(o, 'categoryNotes')
+  const legacyDoc = normalizePersonaDoc(o['document'] ?? o['selfPortrait'] ?? extraLegacyDoc)
+  const legacy = legacyProfileFromDoc(legacyDoc, kernelName, now)
+  const selfIntro = hasSelfIntro ? normalizeSelfIntro(o['selfIntro'], now) : legacy.selfIntro
+  const categoryNotes = hasNotes ? normalizeCategoryNotes(o['categoryNotes']) : legacy.notes
+
   return {
     voice: {
       brevity: num(voice['brevity'], fallback.voice.brevity),
@@ -348,7 +539,6 @@ export function normalizePersona(raw: unknown, now: number): PersonaState {
       lastSeenAt: num(relation['lastSeenAt'], now),
     },
     kernel: {
-      name: str(kernel['name']),
       values: cleanValues,
       boundaries: arr<unknown>(kernel['boundaries']).map((b) => str(b)).filter(Boolean),
     },
@@ -361,9 +551,9 @@ export function normalizePersona(raw: unknown, now: number): PersonaState {
         values: (s['values'] ?? {}) as Record<string, number>,
       }
     }),
-    // 2026-12-01：`selfPortrait` → `document`。老档案的搬迁在 `normalizeState` 里做，
-    // 因为那里手里才有 `thought`（自述更早的家）与 `persona.selfPortrait`（上上个家）。
-    document: normalizePersonaDoc(o['document'] ?? o['selfPortrait']),
+    selfIntro,
+    categoryNotes,
+    profileAt: num(o['profileAt'], selfIntro?.at ?? 0),
     driftCount: num(o['driftCount'], 0),
     updatedAt: num(o['updatedAt'], now),
   }
@@ -531,21 +721,17 @@ export function normalizeProgress(raw: unknown, turn = 0): ProgressState {
  */
 export function normalizeState(raw: unknown, t: MindTunables = DEFAULT_TUNABLES, now = 0): MindState {
   const o = (raw ?? {}) as Record<string, unknown>
-  // 人格文档换过两次家：
+  // 旧人格文档换过两次家：
   //   2026-11-29 之前住在 `thought.selfPortrait`（思想层删掉时搬出来）
   //   2026-11-29 ~ 2026-12-01 住在 `persona.selfPortrait`
   //   2026-12-01 起住在 `persona.document`
-  //
-  // 只在**新位置没有**时读老位置：两个位置各有一份的话以新为准，
-  // 否则每次重放都会用旧文本盖掉它后来改的话。
-  const persona = normalizePersona(o['persona'], now)
-  if (persona.document === null) {
-    const old = o['thought']
-    if (old !== null && typeof old === 'object') {
-      const carried = normalizePersonaDoc((old as Record<string, unknown>)['selfPortrait'])
-      if (carried !== null) persona.document = carried
-    }
-  }
+  // 2026-12-28 起住进自我介绍 + 四类说明；老位置只作为迁移来源。
+  // 只有新字段不存在时才读老位置——重放不许用旧文本盖掉后来改过的话。
+  const old = o['thought']
+  const earlier = old !== null && typeof old === 'object'
+    ? (old as Record<string, unknown>)['selfPortrait']
+    : undefined
+  const persona = normalizePersona(o['persona'], now, earlier)
   return {
     affect: normalizeAffect(o['affect'], t, now),
     persona,
@@ -593,6 +779,7 @@ export function normalizePersist(
     persona: normalizePersona(o['persona'], now),
     baseline: vec(o['baseline'], t.baseline),
     memory: normalizeMemory(o['memory'], now),
+    character: normalizeCharacter(o['character']),
     stats: {
       sessions: num(stats['sessions'], 0),
       turns: num(stats['turns'], 0),
@@ -613,6 +800,7 @@ export function toPersist(state: MindState, stats: MindStats, now: number): Mind
     version: 1,
     persona: state.persona,
     baseline: state.affect.baseline,
+    character: state.character,
     // `digested` 是**这一次会话进行到哪了**，不是记忆本身，所以落盘前清掉（下个会话没有
     // "这一段"）：档案是"这些记忆现在长什么样"的快照。注意这**不是**"可以随便丢"的理由——
     // 运行时它必须完整活着（规范化要接住），丢的只是档案里那一份。

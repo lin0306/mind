@@ -50,26 +50,42 @@ export const RECALL_TOOL = RECALL_TOOL_NAME
 export function innerNoteTool(): ToolSpec {
   return {
     name: INNER_NOTE_TOOL,
-    description: ['写下你自己的两件事之一：重写"我是谁"（persona），或者记一条记忆（remember）。', INNER_NOTE_GUIDE].join('\n'),
+    description: ['写下你自己的两件事之一：改自我介绍与四类说明（persona），或者记一条记忆（remember）。', INNER_NOTE_GUIDE].join('\n'),
     parameters: {
       type: 'object',
       additionalProperties: false,
       properties: {
         // 2026-11-29：思想层的七个参数（intent / nextAction / blocker / workingJudgment /
         // tension / metaCheck / curiosity）连同 `action`（动作日志）一起删了。
-        // 2026-12-01：`selfPortrait` 改名成 `persona`——它写的不是"一段自述"，
-        // 是"我是谁"这份文档本身；同时正文不再被压平成一行，可以按小节写。
+        // 2026-12-28：人格文档拆成自我介绍固定字段 + 四类说明。
         persona: {
-          type: 'string',
+          type: 'object',
+          additionalProperties: false,
           description:
-            '重写"我是谁"这份文档。它决定我每一句话怎么说，会被原样放进系统提示词。\n' +
-            '按这几个小节写，缺哪个就空着（不许编）：\n' +
-            '　## 我怎么想事　　## 我怎么说话　　## 我不用这些词\n' +
-            '　## 我的脾气　　　## 我喜欢什么　　## 我这儿有点矛盾\n' +
-            '每一条都必须是"在什么情况下我怎么做"，**不许**用形容词堆砌（"我认真负责"这种一条都不要写）。\n' +
-            '**人格是慢变量**：它跟着经历一点点变，不是为了这一轮方便就重写的草稿。\n' +
-            '真觉得"我已经不是原来那样了"才写——写了就覆盖掉整份，包括用户当初定下的部分。\n' +
-            '只想改一小处的话，把整份读出来改那一条再写回来（`/mind prompt` 能看到当前全文）。',
+            '改自我介绍和四类说明。自我介绍只写身份：名字 / 我是谁 / 和你的关系 / 来历 / 形象；' +
+            '不要写"我能做什么""我图什么"——那会把能力或任务边界写死。\n' +
+            '四类说明按类别放：emotion（我的脾气、触发点）、mood（心境底色、恢复方式）、' +
+            'character（我怎么想事、喜欢什么、我这儿有点矛盾）、voice（我怎么说话、我不用这些词）。\n' +
+            '只传要改的字段；四类说明要写成"什么情况下我怎么做"，不要形容词堆砌。\n' +
+            '**人格是慢变量**：跟着经历一点点变，不是为这一轮方便重写的草稿。',
+          properties: {
+            name: { type: 'string', description: '名字 / 自称。' },
+            identity: { type: 'string', description: '我是谁（身份 / 角色）。' },
+            relationship: { type: 'string', description: '和你的关系。' },
+            origin: { type: 'string', description: '来历 / 背景；不知道就空着。' },
+            appearance: { type: 'string', description: '形象（可选）。' },
+            notes: {
+              type: 'object',
+              additionalProperties: false,
+              description: '四类说明，按类别归好；只传要改的那一类。',
+              properties: {
+                emotion: { type: 'string', description: '情绪类的说明：脾气、触发点。' },
+                mood: { type: 'string', description: '心境类的说明：底色、恢复方式。' },
+                character: { type: 'string', description: '性格类的说明：怎么想事、喜欢、矛盾。' },
+                voice: { type: 'string', description: '说话习惯的说明：怎么说话、不用哪些词。' },
+              },
+            },
+          },
         },
         remember: {
           type: 'string',
@@ -103,12 +119,11 @@ export function innerNoteTool(): ToolSpec {
         kernel: {
           type: 'object',
           description:
-            '调一下**内核**：我的名字，或我认的理的权重。' +
+            '调一下**内核**：我认的理的权重。' +
             '人不是一成不变的，内核也不是——真想清楚"我是个什么样的人"时写一次，' +
             '单次改动有天花板（一次想通不等于换个人），而且每次都会留一份可回滚的快照。' +
-            '**硬边界（boundaries）不在这里**：那是安全底线，只有用户能改。',
+            '**名字在 persona.name**；**硬边界（boundaries）不在这里**：那是安全底线，只有用户能改。',
           properties: {
-            name: { type: 'string', description: '名字 / 自称。' },
             values: {
               type: 'object',
               description: '我认的理的权重（键 -> 0..1）。只改传上来的那些键，其余不动。',

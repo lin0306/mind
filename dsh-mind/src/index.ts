@@ -21,20 +21,23 @@ import {
   LEGACY_SESSION,
   SEGMENT_LIMITS,
   adoptKernel,
+  applyNote,
   describeEntry,
   finalize,
   findEntries,
   forgetEntries,
-  normalizeDocText,
+  legacyProfileFromDoc,
   normalizePersist,
   rollbackKernel,
   toPersist,
   userCorpus,
   type MemoryEntry,
   type MemoryState,
+  type CategoryNotes,
   type MindPersist,
   type MindState,
   type MindStats,
+  type SelfIntro,
 } from 'mind-core'
 import { Config, describeConfig, flag, str, toTunables, type MindConfig } from './config.js'
 import { mindCommand, type CommandDeps } from './commands.js'
@@ -580,7 +583,12 @@ export async function apply(ctx: MindContext, config?: MindConfig): Promise<void
    *
    * 这不算破坏可回放：磁盘影响状态，但同一个输入同一个输出，与 `/mind restore` 同性质。
    */
-  let pendingDoc: { value: MindState['persona']['document'] } = { value: null }
+  interface PendingProfile {
+    selfIntro: SelfIntro | null
+    categoryNotes: CategoryNotes
+    profileAt: number
+  }
+  let pendingDoc: { value: PendingProfile | null } = { value: null }
 
   /**
    * 设置桥的引用（`apply` 末尾才赋值，见 `registerSettingsBridge` 那一行）。
@@ -739,6 +747,8 @@ export async function apply(ctx: MindContext, config?: MindConfig): Promise<void
           updatedAt: now,
         },
         persona: persist.persona,
+        // 性格跟说话习惯一样是慢变量：跨会话带走，不让新会话从"五根 0.5、零证据"重新开始。
+        character: persist.character,
         memory: withoutForgotten({
           ...state.memory,
           entries: [...merged.values()],
@@ -822,7 +832,7 @@ export async function apply(ctx: MindContext, config?: MindConfig): Promise<void
       if (add.length === 0) return memory
       return { ...memory, entries: [...memory.entries, ...add] }
     },
-    // 人格文档：刚生成/刚被用户改过的那份，下一个事件起就进活状态。
+    // 自我介绍/四类说明：刚生成/刚被用户改过的那份，下一个事件起就进活状态。
     // 与 `revive` 同性质——磁盘影响状态，但同输入同输出，可回放不受损。
     adoptPersona: (persona) => {
       // 用一个可变盒子而不是裸的 `let`：裸 `let` 在没有赋值点时会被 TS 收窄成 `null`，
@@ -837,9 +847,13 @@ export async function apply(ctx: MindContext, config?: MindConfig): Promise<void
       //      不该被外面那份覆盖回去；
       //   ② 同一份已经接过一次了，重复接管会让每个事件都换引用，把 `Object.is` 闸门打掉。
       // 比 `at` 一次解决两件事。
-      const current = persona.document
-      if (current !== null && current.at >= incoming.at) return persona
-      return { ...persona, document: incoming }
+      if (persona.profileAt >= incoming.profileAt) return persona
+      return {
+        ...persona,
+        selfIntro: incoming.selfIntro,
+        categoryNotes: incoming.categoryNotes,
+        profileAt: incoming.profileAt,
+      }
     },
     // 会话 id 不从这里传：它由投影的 `init` 从会话头读（`SessionHeader.id`），
     // 放进状态里跟 `workspace` 一路。这条路由过两次弯路（作用域里没有 agent、
@@ -1419,7 +1433,7 @@ export async function apply(ctx: MindContext, config?: MindConfig): Promise<void
    * 初始化是唯一一个"用户愿意读几行字"的时刻，把这件事说清楚比什么都值。
    */
   const initReport = (): string[] => {
-    const existing = persist.persona.document
+    const existing = persist.persona.selfIntro
     return [
       '# 插件状态',
       '',
@@ -1429,7 +1443,7 @@ export async function apply(ctx: MindContext, config?: MindConfig): Promise<void
       `· 跨会话读取：${crossSessionOn ? '允许' : '不允许'}`,
       `· 档案目录：${root}`,
       `· 人设内核：${kernelPath}`,
-      `· 人格：${existing === null ? '还没有' : `已有一份（${existing.source === 'user' ? '你定的' : existing.source === 'generated' ? '生成的' : '它自己写的'}）`}`,
+      `· 自我介绍：${existing === null ? '还没有' : `已有一份（${existing.source === 'user' ? '你定的' : existing.source === 'generated' ? '生成的' : '它自己写的'}）`}`,
     ]
   }
 
@@ -1449,7 +1463,7 @@ export async function apply(ctx: MindContext, config?: MindConfig): Promise<void
     //
     // 为什么不当场覆盖：人格是最不该"手滑改掉"的东西，而 `/mind init` 是个很容易
     // 被顺手敲的命令。这条纪律和 `/mind clear`（裸写只列不真清）是同一个道理。
-    const existing = persist.persona.document
+    const existing = persist.persona.selfIntro
     const wantsReset = /^(reset|重写|重新|重置)$/.test(tail.trim())
     if (existing !== null && !wantsReset) {
       return [
@@ -1457,7 +1471,7 @@ export async function apply(ctx: MindContext, config?: MindConfig): Promise<void
         '',
         '---',
         '',
-        `人格已经有一份了（${existing.text.split('\n').filter((line) => line.trim() !== '').length} 行）。`,
+        '自我介绍已经有一份了。',
         '要重写它：`/mind init reset`。',
         '只想看它现在写了什么：`/mind prompt`。',
       ].join('\n')
@@ -1522,7 +1536,11 @@ export async function apply(ctx: MindContext, config?: MindConfig): Promise<void
       days: Math.max(0, Math.floor((now - persist.persona.relation.firstSeenAt) / 86_400_000)),
       turns: persist.persona.relation.turns,
       pushbacks: persist.persona.relation.pushbacks,
-      previous: persist.persona.document?.text ?? null,
+      previous: JSON.stringify(
+        { selfIntro: persist.persona.selfIntro, categoryNotes: persist.persona.categoryNotes },
+        null,
+        2,
+      ),
     })
 
     // ④ 生成。失败就退到规则兜底——宁可短、宁可糙，不许编。
@@ -1554,9 +1572,37 @@ export async function apply(ctx: MindContext, config?: MindConfig): Promise<void
     // ⑤ 写档案 + 交给投影，下一个事件进活状态。
     // 走 `persist` 而不是活状态：人格是**档案级**数据（跨会话带走），
     // 活状态由日志派生、没有写入 API。`pendingDoc` 负责让它当前就生效。
-    persist = { ...persist, persona: { ...persist.persona, document: doc } }
+    const profile = legacyProfileFromDoc(doc, persist.persona.selfIntro?.name ?? '', now)
+    // 自我介绍固定字段由初始化提问直接落下来；旧生成器继续负责四类说明。
+    const picked = (id: string): string => (answers[id] ?? '').trim()
+    const legacyIntro = profile.selfIntro
+    const introFields = {
+      name: picked('name') || legacyIntro?.name || '',
+      identity: picked('identity') || legacyIntro?.identity || '',
+      relationship: picked('relationship') || legacyIntro?.relationship || '',
+      origin: picked('origin') || legacyIntro?.origin || '',
+      appearance: picked('appearance') || legacyIntro?.appearance || '',
+    }
+    const selfIntro = Object.values(introFields).some((value) => value !== '')
+      ? {
+          ...introFields,
+          at: now,
+          source: (fellBack ? 'user' : 'generated') as 'user' | 'generated',
+          evidence: [...(legacyIntro?.evidence ?? [])],
+        }
+      : null
+    persist = {
+      ...persist,
+      persona: {
+        ...persist.persona,
+        selfIntro,
+        categoryNotes: profile.notes,
+        profileAt: now,
+        updatedAt: now,
+      },
+    }
     const saved = writeArchive(persist)
-    pendingDoc.value = doc
+    pendingDoc.value = { selfIntro, categoryNotes: profile.notes, profileAt: now }
 
     const head = fellBack
       ? '# 生成没成功，用素材拼了一份（如实标注来源）'
@@ -2406,16 +2452,30 @@ export async function apply(ctx: MindContext, config?: MindConfig): Promise<void
   const bridge = registerSettingsBridge(
     ctx,
     {
-      get: () => persist.persona.document,
-      update: (text) => {
-        const body = normalizeDocText(text)
-        if (body === '') {
-          return { ok: false, reason: '自我介绍不能是空的。要把它整个清掉，用 `/mind reset-archive`。' }
+      get: () => ({
+        selfIntro: persist.persona.selfIntro,
+        categoryNotes: persist.persona.categoryNotes,
+        profileAt: persist.persona.profileAt,
+      }),
+      update: (fields) => {
+        const hasAny = Object.values(fields).some((value) => value.trim() !== '')
+        if (!hasAny) {
+          return {
+            ok: false,
+            reason: '自我介绍不能全是空的。真要把它整个清掉，用 `/mind reset-archive`。',
+          }
         }
-        const doc = { text: body, at: Date.now(), source: 'user' as const, evidence: [] }
-        persist = { ...persist, persona: { ...persist.persona, document: doc } }
+        const now = Date.now()
+        const nextPersona = applyNote(persist.persona, { persona: fields }, now, tunables, 'user')
+        persist = { ...persist, persona: nextPersona }
         const ok = writeArchive(persist)
-        if (ok) pendingDoc.value = doc
+        if (ok) {
+          pendingDoc.value = {
+            selfIntro: nextPersona.selfIntro,
+            categoryNotes: nextPersona.categoryNotes,
+            profileAt: nextPersona.profileAt,
+          }
+        }
         return { ok, reason: ok ? undefined : '写档案失败，什么都没改。' }
       },
     },

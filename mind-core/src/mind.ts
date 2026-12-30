@@ -180,7 +180,7 @@ export function createMind(
     adopt,
     assemble(now = Date.now()): MindSegments {
       return {
-        stable: renderPersonaSection(state.persona, NO_MEMORY, t),
+        stable: renderPersonaSection(state.persona, NO_MEMORY, t, state.character),
         dynamic: renderRealtimeSection(state, now),
       }
     },

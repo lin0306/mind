@@ -24,11 +24,13 @@ import {
   allWords,
   tensionOf,
   wordOf,
+  type CategoryNotes,
   type MemoryEntry,
   type HistoryRecord,
   type MemoryState,
   type MindState,
   type MindTunables,
+  type SelfIntro,
   type SessionEventLike,
 } from 'mind-core'
 import {
@@ -51,8 +53,9 @@ export const PROJECTION_KEY = 'mind'
  * v3：多了 `session`（会话 id）。同样的坑：不升版本，缓存里那份状态没有这个键，
  * 未分组会话写下的记忆就永远标不出出处。
  * v7（2026-12-22）：多了 `history`（四类变化历史）；折叠时会往里记，老状态的字段是缺的。
+ * v8（2026-12-28）：人格文档 → 自我介绍固定字段 + 四类说明。
  */
-export const STATE_VERSION = 7
+export const STATE_VERSION = 8
 
 /**
  * 会话状态里**必须**存在的顶层键（zod 降级 shim 与自检都用它）。
@@ -164,9 +167,10 @@ export function buildViewSchema(): unknown {
         emotionWords: arrayNode,
         // 2026-11-29：`tension` / `thoughtAt` / `nextAction` / `intent` / `blocker` /
         // `actions` 跟着思想层与动作日志一起删了。
-        // 2026-12-01：`selfPortrait` → `document`（字段换来换去，`view` 与 `viewSchema`
-        // **必须成对**，漏一处就是"面板永远看不见"而插件表面一切正常）。
-        document: anyNode,
+        // 2026-12-28：旧人格文档拆成自我介绍（固定字段）+ 四类说明；
+        // `view` 与 `viewSchema` **必须成对**，漏一处就是"面板永远看不见"。
+        selfIntro: anyNode,
+        categoryNotes: anyNode,
         // `expressEpisodes` 已删（2026-12-01）：表达层整层不做，客户端也没渲染过它。
         character: arrayNode,
         history: arrayNode,
@@ -230,24 +234,10 @@ export interface MindView {
    * 客户端不许自己硬编码这份顺序——那是一份会和内核词表漂移的第二真相。
    */
   emotionWords: string[]
-  /**
-   * 人格文档（`inner_note` 的 `persona` 参数 / `/mind init` 生成 / 用户手改）。
-   *
-   * 面板要显示"它怎么看自己"、这份写于何时、以及**是谁写的**（`source`）——
-   * 最后一项不是装饰：`user` 意味着模型改不动它，面板得说清这一点，
-   * 否则用户改完之后发现它又变回去了，会以为设置没生效。
-   *
-   * 没写过就是 null——此时注入侧走六轴兜底，面板如实说"还没写过"。
-   *
-   * 2026-12-01：字段由 `selfPortrait` 换成 `document`（`SelfPortrait` → `PersonaDoc`，
-   * 多了 `source` 与 `evidence`，并且正文不再被压平成一行）。
-   */
-  document: {
-    text: string
-    at: number
-    source: 'self' | 'generated' | 'user'
-    evidence: string[]
-  } | null
+  /** 自我介绍：固定字段（2026-12-28 取代人格文档）。 */
+  selfIntro: SelfIntro | null
+  /** 四类各自的说明：情绪 / 心境 / 性格 / 说话习惯。 */
+  categoryNotes: CategoryNotes
   /**
    * 最近发生过哪些情境转变 —— **已删**（2026-12-01，表达层整层不做）。
    *
@@ -566,8 +556,9 @@ function makeView(state: MindState, t: MindTunables, allMemory?: MemoryState): M
     text: state.affect.emotions.length > 0 ? '有情绪在' : '平静',
     emotions,
     emotionWords: allWords(),
-    // 人格文档现在住在人设里（2026-12-01 由 `selfPortrait` 换过来）；面板上它在「人设」页。
-    document: state.persona.document,
+    // 自我介绍与四类说明（2026-12-28 取代旧人格文档）；面板上在「人设」页。
+    selfIntro: state.persona.selfIntro,
+    categoryNotes: state.persona.categoryNotes,
     // 表达层（`expressEpisodes`）已整层删除（2026-12-01）：它只记"刚才卡住过/刚搞定过"，
     // 客户端从来没渲染过它，注入也不再用它。死数据不值得占 schema。
     // 性格：摊平成数组给面板画条；`label` 走 core 的 `AXIS_LABEL`，措辞只有一处真相

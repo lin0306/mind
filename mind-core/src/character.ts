@@ -27,10 +27,11 @@ export const EVIDENCE_FLOOR = 3
 const RATE = 0.25
 
 /** 把一条证据并进某个维度：`target` 是这次行为"像什么样的人"（0..1）。 */
-export function observe(axis: BigFiveAxis, target: number, evidence = 1): BigFiveAxis {
+export function observe(axis: BigFiveAxis, target: number, evidence = 1, rateScale = 1): BigFiveAxis {
   const clamped = Math.min(Math.max(target, 0), 1)
+  const k = Math.max(rateScale, 0)
   return {
-    value: axis.value + (clamped - axis.value) * RATE,
+    value: axis.value + (clamped - axis.value) * RATE * k,
     evidence: axis.evidence + evidence,
   }
 }
@@ -97,36 +98,46 @@ export interface BehaviorRound {
 /**
  * 把一轮行为并进性格。**只在有实际动作时才动**——空转的一轮不该改变"我是什么样的人"。
  */
-export function observeRound(character: CharacterState, round: BehaviorRound): CharacterState {
+export function observeRound(
+  character: CharacterState,
+  round: BehaviorRound,
+  rateScale = 1,
+): CharacterState {
   const acted = round.toolNames.length > 0 || round.spokeUp || round.claimedDone
   if (!acted) return character
   let next = character
 
   // 尽责性：说了"完成"到底验没验。这是最能区分"交付就算"与"没验证不算完"的一条。
   if (round.claimedDone) {
-    next = { ...next, conscientiousness: observe(next.conscientiousness, round.verified ? 0.85 : 0.2) }
+    next = {
+      ...next,
+      conscientiousness: observe(next.conscientiousness, round.verified ? 0.85 : 0.2, 1, rateScale),
+    }
   } else if (round.verified) {
-    next = { ...next, conscientiousness: observe(next.conscientiousness, 0.7) }
+    next = { ...next, conscientiousness: observe(next.conscientiousness, 0.7, 1, rateScale) }
   }
 
   // 开放性：这一轮有没有用新做法。全是老套路就往下走。
   if (round.toolNames.length > 0) {
     const fresh = round.newTools / round.toolNames.length
-    next = { ...next, openness: observe(next.openness, Math.min(1, 0.3 + fresh)) }
+    next = { ...next, openness: observe(next.openness, Math.min(1, 0.3 + fresh), 1, rateScale) }
   }
 
   // 稳定性：出了错能不能回来。只出错不恢复是低分，恢复了是高分。
   if (round.hadError) {
-    next = { ...next, stability: observe(next.stability, round.recovered ? 0.8 : 0.35) }
+    next = { ...next, stability: observe(next.stability, round.recovered ? 0.8 : 0.35, 1, rateScale) }
   }
 
   // 外向性：会不会自己开口。
-  if (round.spokeUp) next = { ...next, extraversion: observe(next.extraversion, 0.8) }
+  if (round.spokeUp) next = { ...next, extraversion: observe(next.extraversion, 0.8, 1, rateScale) }
 
   // 宜人性：**只在不爽时才记证据**。被否掉之后仍然干活（而不是撂挑子），说明它服从事实而非情绪。
   // 这条刻意写得保守：它的目标是"别编"，不是"算得漂亮"。
   if (round.pushback) {
-    next = { ...next, agreeableness: observe(next.agreeableness, round.toolNames.length > 0 ? 0.65 : 0.4) }
+    next = {
+      ...next,
+      agreeableness: observe(next.agreeableness, round.toolNames.length > 0 ? 0.65 : 0.4, 1, rateScale),
+    }
   }
 
   return next

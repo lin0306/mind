@@ -82,3 +82,19 @@ test('性情基线跨会话带走：toPersist / normalizePersist 往返不丢，
   // 老档案（v1.1 写的、没有 baseline 键）→ 回到出厂基线，而不是 NaN
   assert.deepEqual(normalizePersist({ version: 1 }, 1, T).baseline, SEED)
 })
+
+test('性格跨会话带走：行为证据不许因为新会话就清零', () => {
+  // 2026-12-28：新会话里"自我介绍说较真、性格条却证据不足"的割裂，根因是
+  // `character` 没进档案。慢变量跟说话习惯一样，应该跨会话带走。
+  const state = emptyState(T, 0)
+  state.character = {
+    ...state.character,
+    stability: { value: 0.8, evidence: 7 },
+  }
+  const persist = toPersist(state, emptyStats(), 1)
+  const back = normalizePersist(JSON.parse(JSON.stringify(persist)), 1, T)
+  assert.deepEqual(back.character.stability, { value: 0.8, evidence: 7 })
+  // 老档案没有 character：回到"还不知道"的空性格，不许 NaN/undefined
+  const old = normalizePersist({ version: 1 }, 1, T)
+  assert.deepEqual(old.character.stability, { value: 0.5, evidence: 0 })
+})

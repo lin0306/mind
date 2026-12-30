@@ -110,10 +110,10 @@ test('inner_note 的参数是对象也照样记（对象形态曾让整条链路
   // 思想层删掉之后，同一个工具调用里剩下的另一条腿是**人格文档**，就守它。
   // 守的东西没变：一次调用写了两种东西，解析层的宽容必须让**两种都**落地。
   //
-  // 2026-12-01：`selfPortrait` → `persona` 参数名、`persona.selfPortrait` → `persona.document` 字段。
-  // **原来的断言错在哪**：它守的是"一段自述原文"，而现在落地的是"一份文档"
-  // （带 source / evidence）。语义没变，形状变了。
-  assert.equal(state.persona.document?.text, '我先确认清楚再动手。', '人格那条腿也要落地')
+  // 2026-12-28：人格文档已拆成自我介绍 + 四类说明；旧字符串按句子归到四类说明。
+  // **原来的断言错在哪**：它守的是 `persona.document.text`；那个字段已经按用户要求拆掉，
+  // 这段自述现在落在 character 类说明里（"确认"不是说话/脾气/心境词）。
+  assert.match(state.persona.categoryNotes.character, /我先确认清楚再动手/, '人格那条腿也要落地')
 })
 
 test('参数用老名字 selfPortrait 也认（改名不该让历史习惯静默失效）', () => {
@@ -127,7 +127,9 @@ test('参数用老名字 selfPortrait 也认（改名不该让历史习惯静默
     time: 200,
     data: { name: 'inner_note', arguments: { selfPortrait: '老名字也认。' } },
   })
-  assert.equal(state.persona.document?.text, '老名字也认。')
+  // 2026-12-28：旧字符串迁移后不再有 document；原断言守的字段已拆掉，
+  // 现在守"老参数名仍被解析、内容仍被收下"。
+  assert.match(state.persona.categoryNotes.character, /老名字也认/)
 })
 
 test('参数不是合法 JSON 要说一声，而不是静默什么都不做', () => {

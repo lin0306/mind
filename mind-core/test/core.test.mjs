@@ -194,10 +194,11 @@ test('内核：它自己调才动，单次改动有天花板，每次留快照',
   )
   assert.equal(one.kernelHistory[0].reason, '想通了', '理由要原样存进快照')
 
-  // 改名
-  const two = applyKernelNote(one, { name: '小希' }, 2000, T)
-  assert.equal(two.kernel.name, '小希')
-  assert.equal(two.kernelHistory.length, 2)
+  // 改名：2026-12-28 起名字属于自我介绍，不属于内核。
+  // 原来的断言是 `two.kernel.name`，那是"名字还留在内核"的旧结构；现在走 persona.name。
+  const two = applyNote(one, { persona: { name: '小希' } }, 2000, T)
+  assert.equal(two.selfIntro?.name, '小希')
+  assert.equal(two.kernelHistory.length, 1, '改名不再伪造一条内核快照')
 
   // 硬边界碰不到：传了 boundaries 也不认（只有用户能改）
   const three = applyKernelNote(two, { boundaries: ['随便删东西'] }, 3000, T)
@@ -215,9 +216,16 @@ test('内核走 inner_note 这条路：参数能被解析、真的落到人设�
   })
 
   let state = fresh(0)
-  state = fold(state, call({ kernel: { name: '小希', values: { 服理: 0.9 }, why: '想清楚了' } }, 1, 1000))
+  state = fold(
+    state,
+    call(
+      { kernel: { values: { 服理: 0.9 }, why: '想清楚了' }, persona: { name: '小希' } },
+      1,
+      1000,
+    ),
+  )
 
-  assert.equal(state.persona.kernel.name, '小希', '名字要真的落进内核')
+  assert.equal(state.persona.selfIntro?.name, '小希', '名字要真的落进自我介绍')
   assert.ok(state.persona.kernel.values['服理'] > 0, '价值观权重要真的挪了一点')
   assert.equal(state.persona.kernelHistory.length, 1, '留了快照')
   assert.equal(state.persona.kernelHistory[0].reason, '想清楚了')
@@ -229,8 +237,26 @@ test('内核走 inner_note 这条路：参数能被解析、真的落到人设�
 
   // 可重放：同一份日志折两次得到同一份内核
   let again = fresh(0)
-  again = fold(again, call({ kernel: { name: '小希', values: { 服理: 0.9 }, why: '想清楚了' } }, 1, 1000))
-  assert.deepEqual(again.persona.kernel, fold(fresh(0), call({ kernel: { name: '小希', values: { 服理: 0.9 }, why: '想清楚了' } }, 1, 1000)).persona.kernel, '纯函数，可重放')
+  again = fold(
+    again,
+    call(
+      { kernel: { values: { 服理: 0.9 }, why: '想清楚了' }, persona: { name: '小希' } },
+      1,
+      1000,
+    ),
+  )
+  assert.deepEqual(
+    again.persona.kernel,
+    fold(
+      fresh(0),
+      call(
+        { kernel: { values: { 服理: 0.9 }, why: '想清楚了' }, persona: { name: '小希' } },
+        1,
+        1000,
+      ),
+    ).persona.kernel,
+    '纯函数，可重放',
+  )
 })
 
 // ── 记忆 ────────────────────────────────────────────────
@@ -359,23 +385,51 @@ test('实况段：情绪只用来算档位，同一种情绪强度变了档位�
   assert.match(strong, /紧一点/, '强度够了才推得动')
 })
 
-test('人设段：优先用 document 原文，没写过才走六轴兜底', () => {
-  const state = fresh(0)
-  const fallback = renderPersonaSection(state.persona, state.memory, T)
-  assert.match(fallback, /【我是谁】/)
-  assert.match(fallback, /我说话/, '没写过人格时用六轴拼的兜底文案')
+test('实况段：心境会作为独立的底色调进提示词，不念数值', () => {
+  const state = emptyState(DEFAULT_TUNABLES, 0)
+  state.affect.mood.valence = 0.5
+  const text = renderRealtimeSection(state, 0)
+  assert.match(text, /底色偏高/, '心境偏亮时要有底色句')
+  assert.ok(!/[0-9]+\.[0-9]+/.test(text), '底色是给人看的指令，不是仪表读数')
 
-  // 2026-12-01：`{ text, at }` → `PersonaDoc{ text, at, source, evidence }`，
-  // 正文按小节组织、**换行要保留**（旧版这里传的是一句话，压不压平看不出差别）。
-  const mine = '## 我怎么说话\n- 我说话偏短，先给结论。\n- 没把握就直说。'
-  const withDoc = renderPersonaSection(state.persona, state.memory, T, {
-    text: mine,
-    at: 1_000,
-    source: 'user',
-    evidence: [],
-  })
-  assert.ok(withDoc.includes(mine), '写过人格就直接用原文，不许再拼六轴文案')
-  assert.ok(!withDoc.includes('我说话：'), '有文档时六轴兜底不许出现（两套说话规则会打架）')
+  const low = emptyState(DEFAULT_TUNABLES, 0)
+  low.affect.mood.valence = -0.5
+  assert.match(renderRealtimeSection(low, 0), /底色偏低/)
+})
+
+test('人设段：自我介绍 / 四类说明 / 性格 / 说话习惯各自成段', () => {
+  // 旧版这里断言"有人格文档就用文档原文、说话习惯整段消失"。
+  // 那个结构在 2026-12-28 被拆了：文档的内容归到四类说明，身份进固定字段，
+  // 说话习惯不再被文档顶掉。旧断言守的是一个已经决定取消的行为。
+  const state = fresh(0)
+  state.persona = {
+    ...state.persona,
+    selfIntro: {
+      name: '小希',
+      identity: '同伴',
+      relationship: '合作者',
+      origin: '',
+      appearance: '',
+      at: 1_000,
+      source: 'user',
+      evidence: [],
+    },
+    categoryNotes: {
+      emotion: '- 被一直催会烦。',
+      mood: '- 这一阵底色偏稳。',
+      character: '- 先确认再动手。',
+      voice: '- 说话不绕弯。',
+    },
+  }
+  const text = renderPersonaSection(state.persona, state.memory, T, state.character)
+  assert.match(text, /【自我介绍】/)
+  assert.match(text, /名字：小希/)
+  assert.match(text, /【情绪】/)
+  assert.match(text, /【心境】/)
+  assert.match(text, /【性格】/)
+  assert.match(text, /【说话习惯】/)
+  assert.match(text, /我说话：/)
+  assert.match(text, /被一直催会烦/)
 })
 
 test('人设段：价值观不许以「标签(数值)」的形式出现', () => {
@@ -555,7 +609,7 @@ test('性格：什么都不做的一轮不改变"我是什么样的人"', () => 
 test('性格：人设段用行为证据，不再用"我说过什么"', () => {
   const character = train({ verified: true, toolNames: ['bash'] }, 5)
   const state = fresh(0)
-  const text = renderPersonaSection(state.persona, state.memory, T, null, character)
+  const text = renderPersonaSection(state.persona, state.memory, T, character)
   assert.match(text, /我这个人：/, '有证据时要出现"我这个人"')
   assert.ok(!text.includes('我对自己有数的几点'), '不再从自评提炼（那是原来的根本性错误）')
 })
@@ -563,7 +617,7 @@ test('性格：人设段用行为证据，不再用"我说过什么"', () => {
 test('性格：注入里不许出现证据条数或数值', () => {
   const character = train({ verified: true, toolNames: ['bash'] }, 9)
   const state = fresh(0)
-  const text = renderPersonaSection(state.persona, state.memory, T, null, character)
+  const text = renderPersonaSection(state.persona, state.memory, T, character)
   assert.ok(!/evidence|证据\s*\d/.test(text), '不许把证据条数印给模型')
   assert.ok(!/[0-9]+\.[0-9]+/.test(text), '不许出现小数读数')
 })

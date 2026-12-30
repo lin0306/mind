@@ -45,25 +45,27 @@ test('人设：进度条在前、雷达图在后', () => {
   assert.ok(bars < chart, '人设卡不是条在前、图在后')
 })
 
-test('人设的另外两项各自成卡：内核、我是谁', () => {
+test('人设的另外两项各自成卡：内核、自我介绍', () => {
   // 内核那几行（内核 / 内核变化历史 / 硬边界）从人设节的文字里拆出来
   assert.match(source, /const isKernelLine = \(line: string\): boolean => line\.startsWith\('内核'\) \|\| line\.startsWith\('硬边界'\)/)
   assert.match(source, /const kernelLines = personaLines\.filter\(isKernelLine\)/)
   // 两张新卡各有自己的标题
   assert.match(source, /key: 'kernel', style: \{ \.\.\.S\.card, marginTop: 0 \}/, '没有内核卡')
   assert.match(source, /h\('h2', \{ key: 'h', style: S\.cardTitle \}, '内核'\)/, '内核卡没标题')
-  assert.match(source, /key: 'who', style: \{ \.\.\.S\.card, marginTop: 0 \}/, '没有我是谁卡')
-  assert.match(source, /h\('h2', \{ key: 'h', style: S\.cardTitle \}, '我是谁'\)/, '我是谁卡没标题')
+  assert.match(source, /key: 'who', style: \{ \.\.\.S\.card, marginTop: 0 \}/, '没有自我介绍卡')
+  assert.match(source, /h\('h2', \{ key: 'h', style: S\.cardTitle \}, '自我介绍'\)/, '自我介绍卡没标题')
   // 标题已是「内核」，行首的「内核：」去掉（别的行照原样）
   assert.match(source, /line\.startsWith\('内核：'\) \? line\.slice\('内核：'\.length\) : line/)
 })
 
-test('人设卡不再抱着「我是谁」的文档正文', () => {
+test('人设卡不再抱着「自我介绍」的文档正文', () => {
   const card = slice('const personaCard = h(', 'const kernelCard = h(')
-  assert.ok(!/style: S\.doc/.test(card), '人设卡里还有我是谁的文档 pre（应该挪到 who 卡）')
-  // 文档正文现在在 who 卡里
+  assert.ok(!/style: S\.doc/.test(card), '人设卡里还有旧文档 pre')
+  // 固定字段现在在 who 卡里，不再是文档 pre
   const who = slice('const whoCard = h(', '// ⚠️ 这里原来有一块')
-  assert.match(who, /style: S\.doc/, '我是谁卡里没有文档 pre')
+  assert.match(who, /introRows/, '自我介绍卡没有读固定字段')
+  assert.match(source, /const intro = view\.selfIntro/, '没有从 view.selfIntro 读固定字段')
+  assert.ok(!/style: S\.doc/.test(who), '自我介绍卡还在用旧文档 pre')
 })
 
 test('四张卡同在一个两列网格里', () => {

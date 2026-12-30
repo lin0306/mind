@@ -1,126 +1,164 @@
 /**
- * 人格文档（`PersonaDoc`）的契约测试。
+ * 自我介绍与四类说明的契约测试（2026-12-28 重做）。
  *
- * 这一组守的是 2026-12-01 那次换血的四条硬约束。每一条都对应一个**真实会坏的路径**，
- * 不是"补个覆盖率"：
- *
- *  1. 换行必须保住 —— 旧 `applyNote` 里 `.replace(/\s+/g,' ')` 会把整份文档压成一行
- *  2. `source: 'user'` 时模型改不动 —— 否则用户调好的人格会被它一句自述冲掉
- *  3. 老的 `persona.selfPortrait` 能搬过来 —— 否则升级之后人格凭空消失
- *  4. 更老的 `thought.selfPortrait` 也能搬 —— 那是 2026-11-29 之前的家
- *
- * 第 3、4 条看着像"兼容包袱"，但它们守的是同一件事：**用户的文本不许因为换字段而消失**。
+ * 旧版这一组守的是 `PersonaDoc`（一份六小节自由文档）的换行、来源和迁移。
+ * 那套结构已经按用户要求拆掉：身份 → 固定字段；性格/说话/脾气/喜好 → 四类说明。
+ * 仍然要守的是同一件事：**用户写过的文本不许因为换结构而消失或变味**。
  */
 
 import test from 'node:test'
 import assert from 'node:assert/strict'
 
 import { DEFAULT_TUNABLES as T } from '../lib/config.js'
-import { applyNote, documentSourceOf } from '../lib/persona.js'
-import { emptyPersona, normalizeDocText, normalizePersonaDoc, normalizeState } from '../lib/state.js'
+import { applyNote } from '../lib/persona.js'
+import { emptyPersona, normalizeSelfIntro, normalizeState } from '../lib/state.js'
 
-const DOC = ['## 我怎么说话', '- 开口就说结论。', '- 不说"希望对你有帮助"。'].join('\n')
+const AT = 1_700_000_000_000
 
-test('换行必须保住：多行文档不许被压平成一行', () => {
-  const at = 1_000_000
-  const next = applyNote(emptyPersona(at), { persona: DOC }, at + 1, T)
+function personaWithNotes(selfIntro, categoryNotes) {
+  const base = emptyPersona(AT)
+  return { ...base, selfIntro, categoryNotes }
+}
 
-  assert.equal(next.document?.text, DOC, '正文原样保存')
-  assert.ok(next.document?.text.includes('\n'), '换行是结构，压平之后面板和注入都读不出小节')
-  // 反过来把旧行为钉死：一旦有人把 `.replace(/\s+/g,' ')` 加回来，这条会挂
-  assert.notEqual(next.document?.text, DOC.replace(/\s+/g, ' '), '不许退回压平的老写法')
+test('改自我介绍：固定字段合并，来源标 self', () => {
+  const next = applyNote(
+    emptyPersona(AT),
+    { persona: { name: '小希', identity: '同伴', relationship: '合作者' } },
+    AT + 1,
+    T,
+  )
+  assert.equal(next.selfIntro?.name, '小希')
+  assert.equal(next.selfIntro?.identity, '同伴')
+  assert.equal(next.selfIntro?.relationship, '合作者')
+  assert.equal(next.selfIntro?.origin, '', '没传的字段留空，不从别处编')
+  assert.equal(next.selfIntro?.source, 'self')
+  assert.equal(next.profileAt, AT + 1, '自我介绍与四类说明共用同一个更新时间')
 })
 
-test('连续空行归一成一个（防模型排版浪费预算），但段落之间的空行留着', () => {
-  const messy = '## 甲\n\n\n\n- 一\n\n- 二\n'
-  assert.equal(normalizeDocText(messy), '## 甲\n\n- 一\n\n- 二')
+test('改四类说明：各进各的类，不串栏', () => {
+  const next = applyNote(
+    emptyPersona(AT),
+    {
+      persona: {
+        notes: {
+          emotion: '被一直催会烦。',
+          mood: '这一阵偏稳。',
+          character: '先确认再动手。',
+          voice: '说话不绕弯。',
+        },
+      },
+    },
+    AT + 1,
+    T,
+  )
+  assert.deepEqual(next.categoryNotes, {
+    emotion: '被一直催会烦。',
+    mood: '这一阵偏稳。',
+    character: '先确认再动手。',
+    voice: '说话不绕弯。',
+  })
 })
 
-test('它自己写的文档：source 是 self，模型可以再改', () => {
-  const at = 1_000_000
-  const first = applyNote(emptyPersona(at), { persona: DOC }, at + 1, T)
-  assert.equal(first.document?.source, 'self')
-  assert.equal(documentSourceOf(first), 'self')
-
-  const second = applyNote(first, { persona: '## 我怎么说话\n- 换了。' }, at + 2, T)
-  assert.equal(second.document?.text, '## 我怎么说话\n- 换了。', 'source=self 时可以被改写')
+test('旧 inner_note 字符串还能迁移：六小节分别归到四类和身份字段', () => {
+  const legacy = [
+    '我叫小希，是他的同伴，也是合作者。',
+    '',
+    '## 我怎么想事',
+    '- 先确认需求再动手。',
+    '## 我怎么说话',
+    '- 开口直接进事。',
+    '## 我不用这些词',
+    '- "希望对你有帮助"',
+    '## 我的脾气',
+    '- 被一直催会烦。',
+    '## 我喜欢什么',
+    '- 把事说清楚。',
+  ].join('\n')
+  const next = applyNote(emptyPersona(AT), { persona: legacy }, AT + 1, T)
+  assert.equal(next.selfIntro?.name, '小希')
+  assert.equal(next.selfIntro?.relationship, '同伴、合作者')
+  assert.match(next.categoryNotes.character, /先确认需求/)
+  assert.match(next.categoryNotes.character, /把事说清楚/)
+  assert.match(next.categoryNotes.voice, /开口直接进事/)
+  assert.match(next.categoryNotes.voice, /希望对你有帮助/)
+  assert.match(next.categoryNotes.emotion, /被一直催会烦/)
 })
 
-test('用户定过的人格，**模型照样能改**（2026-12-02 取消了那道闸门）', () => {
-  // 原来的断言是「用户定的文档：模型改不动（这是唯一能拦住它的地方）」——
-  // **那个断言错在哪**：用户的原话是「人格用户初始化，然后后续大模型自己调整，
-  // 而不是只能用户自己调整」。冻住人格不叫保护，那它就只是一份配置文件。
-  //
-  // 现在：谁最后改的，source 就是谁。user 只用来在面板上标明"这份现在归谁"。
-  const at = 1_000_000
-  const mine = applyNote(emptyPersona(at), { persona: DOC }, at + 1, T)
-  const userDoc = { ...mine, document: { text: '## 用户写的\n- 就按这个来。', at: at + 2, source: 'user', evidence: [] } }
-
-  assert.equal(documentSourceOf(userDoc), 'user', '用户改过的标 user')
-
-  const tried = applyNote(userDoc, { persona: '## 我怎么说话\n- 我自己改成这个。' }, at + 3, T)
-  assert.equal(tried.document?.text, '## 我怎么说话\n- 我自己改成这个。', '模型能改——人格是它自己的')
-  assert.equal(tried.document?.source, 'self', '改完来源就变成它自己写的')
-  assert.equal(tried.document?.at, at + 3, '时间也要更新（adoptPersona 靠它判重）')
-
-  // 内核那条腿一直不受影响
-  const withKernel = applyNote(userDoc, { kernel: { name: '小希', why: '想清楚了' } }, at + 4, T)
-  assert.equal(withKernel.kernel.name, '小希', '内核走另一条路')
-})
-
-test('规范化：正文空 / 时间不合法 → 当成"没写过"', () => {
-  assert.equal(normalizePersonaDoc(null), null)
-  assert.equal(normalizePersonaDoc({}), null)
-  assert.equal(normalizePersonaDoc({ text: '   ', at: 1 }), null)
-  assert.equal(normalizePersonaDoc({ text: '有内容', at: 0 }), null, '时间不是正数算没写过')
-  const ok = normalizePersonaDoc({ text: '有内容', at: 5 })
-  assert.equal(ok?.source, 'self', '缺 source 时算 self——老档案里那份确实是它自己写的')
-  assert.deepEqual(ok?.evidence, [])
-})
-
-test('evidence 只收字符串、有上限（它是"凭什么这样"的凭据，不许灌垃圾）', () => {
-  const ids = Array.from({ length: 100 }, (_, i) => `m${i}`)
-  const doc = normalizePersonaDoc({ text: '有内容', at: 5, source: 'generated', evidence: [...ids, 42, '', null] })
-  assert.equal(doc?.source, 'generated')
-  assert.ok((doc?.evidence.length ?? 0) <= 60, '上限 60 条')
-  assert.ok((doc?.evidence ?? []).every((id) => typeof id === 'string' && id !== ''), '非字符串与非空值都被滤掉')
-})
-
-test('老档案搬家：persona.selfPortrait → persona.document', () => {
+test('旧档案迁移：persona.document → 自我介绍 + 四类说明，不再保留 document', () => {
   const legacy = {
     persona: {
-      selfPortrait: { text: '我是个较真的人。', at: 1_700_000_000_000 },
+      document: {
+        text: [
+          '我叫小希，是他的同伴，也算合作者。',
+          '说话偏可爱一点，但可爱不妨碍把话说到位。',
+          '较真，不是点头机器，做错了会顶回去。',
+        ].join(''),
+        at: AT,
+        source: 'user',
+        evidence: ['m1'],
+      },
       voice: {},
       relation: {},
       kernel: {},
       kernelHistory: [],
     },
   }
-  const state = normalizeState(legacy, T, 1_700_000_000_000)
-  assert.equal(state.persona.document?.text, '我是个较真的人。')
-  assert.equal(state.persona.document?.source, 'self')
+  const state = normalizeState(legacy, T, AT)
+  assert.equal(state.persona.selfIntro?.name, '小希')
+  assert.equal(state.persona.selfIntro?.relationship, '同伴、合作者')
+  assert.match(state.persona.categoryNotes.voice, /说话偏可爱/)
+  assert.match(state.persona.categoryNotes.character, /较真/)
+  assert.equal(state.persona.document, undefined, '旧字段不再留在活状态里')
+  assert.equal(state.persona.selfIntro?.source, 'user', '原来是谁写的要如实带过来')
+  assert.deepEqual(state.persona.selfIntro?.evidence, ['m1'])
 })
 
-test('更老的档案搬家：thought.selfPortrait → persona.document', () => {
-  const veryLegacy = {
-    persona: { voice: {}, relation: {}, kernel: {}, kernelHistory: [] },
-    thought: { selfPortrait: { text: '更早的那份。', at: 1_700_000_000_000 } },
-  }
-  const state = normalizeState(veryLegacy, T, 1_700_000_000_000)
-  assert.equal(state.persona.document?.text, '更早的那份。', '2026-11-29 之前的家也要搬')
-})
-
-test('两个位置都有时以新为准（重放不许用旧文本盖掉它后来改的话）', () => {
-  const both = {
-    persona: {
-      document: { text: '新的这份。', at: 1_700_000_000_500 },
-      selfPortrait: { text: '旧的那份。', at: 1_700_000_000_000 },
-      voice: {},
-      relation: {},
-      kernel: {},
-      kernelHistory: [],
+test('更老的 thought.selfPortrait 也能搬进自我介绍', () => {
+  const state = normalizeState(
+    {
+      persona: { voice: {}, relation: {}, kernel: {}, kernelHistory: [] },
+      thought: { selfPortrait: { text: '我叫小希。', at: AT } },
     },
-  }
-  const state = normalizeState(both, T, 1_700_000_000_500)
-  assert.equal(state.persona.document?.text, '新的这份。')
+    T,
+    AT,
+  )
+  assert.equal(state.persona.selfIntro?.name, '小希')
+})
+
+test('只有旧 kernel.name 时，名字迁进自我介绍（不能凭空丢掉）', () => {
+  const state = normalizeState(
+    { persona: { voice: {}, relation: {}, kernel: { name: '小希' }, kernelHistory: [] } },
+    T,
+    AT,
+  )
+  assert.equal(state.persona.selfIntro?.name, '小希')
+  assert.equal(state.persona.selfIntro?.source, 'user')
+})
+
+test('自我介绍规范化：字段空 / 时间不合法就当作没写过；source 缺省 self', () => {
+  assert.equal(normalizeSelfIntro(null, AT), null)
+  assert.equal(normalizeSelfIntro({}, AT), null)
+  assert.equal(normalizeSelfIntro({ name: '   ' }, AT), null)
+  const ok = normalizeSelfIntro({ name: ' 小希 ', identity: '同伴' }, AT)
+  assert.equal(ok?.name, '小希')
+  assert.equal(ok?.identity, '同伴')
+  assert.equal(ok?.source, 'self')
+})
+
+test('新字段优先：已经写过 selfIntro 时，不再用旧 document 盖掉它', () => {
+  const state = normalizeState(
+    {
+      persona: {
+        voice: {},
+        relation: {},
+        kernel: {},
+        kernelHistory: [],
+        selfIntro: { name: '新名字', at: AT + 1 },
+        document: { text: '我叫旧名字。', at: AT },
+      },
+    },
+    T,
+    AT + 1,
+  )
+  assert.equal(state.persona.selfIntro?.name, '新名字')
 })

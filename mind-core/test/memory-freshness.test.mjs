@@ -74,67 +74,35 @@ test('describeEntry（给人看的那份）与 speakEntry 口径一致', () => {
   assert.ok(describeEntry(old, 1, NOW).includes(speakEntry(old, NOW)), '两份输出必须含同一句正文')
 })
 
-/* ───────────────── 人格回声（参考 dsh-agent-soul） ───────────────── */
+/* ───────────────── 自我介绍回声 ───────────────── */
 
-const { personaEchoLine, PERSONA_SECTIONS } = core
+// 2026-12-28：人格文档拆成自我介绍固定字段后，回声从字段抽（名字/我是谁/关系），
+// 不再从「我怎么说话」那一节抠原句。原来的 `personaEchoLine` 断言守的是文档结构，
+// 文档结构已经不存在了，旧断言不能原样保留。
+const { introEchoLine } = core
 
-function docWith(text) {
-  return { text, at: NOW, source: 'self', evidence: [] }
+function introWith(fields) {
+  return { name: '', identity: '', relationship: '', origin: '', appearance: '', at: NOW, source: 'self', evidence: [], ...fields }
 }
 
-test('人格回声：从「我怎么说话」抽第一条原句', () => {
-  const doc = docWith(
-    [
-      '## 我怎么想事',
-      '- 先确认需求再动手。',
-      '',
-      '## 我怎么说话',
-      '- 开口直接进事。"行"、"这个不行"都是我的开头。',
-      '- 不说"希望对你有帮助"。',
-    ].join('\n'),
-  )
-  const echo = personaEchoLine(doc)
-  assert.ok(echo !== null)
-  assert.ok(echo.includes('开口直接进事'), '要取「我怎么说话」的第一条，不是「我怎么想事」')
-  assert.ok(!echo.includes('先确认需求'), '不许串到别的小节')
+test('自我介绍回声：从名字 / 身份 / 关系抽一句', () => {
+  const echo = introEchoLine({
+    selfIntro: introWith({ name: '小希', identity: '同伴', relationship: '合作者' }),
+  })
+  assert.equal(echo, '小希，同伴，合作者')
 })
 
-test('人格回声：只给一句，长句截断（注入里不该出现长段）', () => {
-  const long = '这一条特别长，' + '啰嗦'.repeat(40) + '。'
-  const echo = personaEchoLine(docWith(['## 我怎么说话', `- ${long}`].join('\n')))
+test('自我介绍回声：只给一句，长句截断', () => {
+  const echo = introEchoLine({
+    selfIntro: introWith({ name: '小希', identity: '啰嗦'.repeat(40) }),
+  })
   assert.ok(echo !== null)
   assert.ok(echo.length <= 42, `回声要短，实际 ${echo.length} 字`)
 })
 
-test('人格回声：抽不到就返回 null（不是空串、不编一句）', () => {
-  assert.equal(personaEchoLine(null), null, '没有文档')
-  assert.equal(personaEchoLine(docWith('')), null, '空文档')
-  assert.equal(personaEchoLine(docWith('   \n  ')), null, '只有空白')
-  // 那一节存在但空的，且后面没有可用正文 → 抽不到
-  assert.equal(personaEchoLine(docWith('## 我怎么说话\n\n## 我的脾气\n- 别催。')), null)
-})
-
-test('人格回声：**纯文本大段**也要能抽（2026-12-06 真机抓到的漏）', () => {
-  // 用户当前那份人格是一大段手写文本，没有任何 `##` 小节。
-  // 旧实现只认六小节结构，于是回声一次都没出现过，而且没有任何报错。
-  // 六小节是 `/mind init` 生成的格式，手写的是另一回事——两种都得支持。
-  const plain = docWith(
-    '我叫小希，是他的同伴，也算合作者——他做什么我都得跟着一起较真，不是点头机器。他哪里做错了我会直接顶回去。',
-  )
-  const echo = personaEchoLine(plain)
-  assert.ok(echo !== null, '纯文本文档必须也能抽出回声')
-  assert.ok(echo.startsWith('我叫小希'), '取正文第一句')
-  assert.ok(echo.length <= 42, `回声要短，实际 ${echo.length} 字`)
-  // 第一句在第一个句号结束
-  assert.ok(echo.endsWith('。'), '截在句号上，不是半句')
-})
-
-test('人格回声：小节名从 PERSONA_SECTIONS 取，不写死字符串', () => {
-  // 写死会在改小节名时静默失效——回声永远抽不到，而没有任何报错。
-  const voice = PERSONA_SECTIONS.find((s) => s.key === 'voice')
-  assert.ok(voice !== undefined)
-  const echo = personaEchoLine(docWith([`## ${voice.title}`, '- 短句。'].join('\n')))
-  assert.equal(echo, '短句。')
+test('自我介绍回声：没有自我介绍 / 字段全空就返回 null', () => {
+  assert.equal(introEchoLine({ selfIntro: null }), null)
+  assert.equal(introEchoLine({ selfIntro: introWith({}) }), null)
 })
 
 /* ───────────────── 实况段里的回声 ───────────────── */
@@ -169,34 +137,37 @@ test('实况段：一个数字都不出现（回声也不许带数字）', () =>
 
 const { renderPersonaSection } = core
 
-/** 造一份只差 `name` 的人格状态。 */
-function stateWithName(name, doc) {
+/** 造一份只差名字的自我介绍状态。 */
+function stateWithName(name) {
   const base = core.emptyState(NOW, DEFAULT_TUNABLES)
   return {
     ...base,
     persona: {
       ...base.persona,
-      kernel: { ...base.persona.kernel, name },
-      document: doc,
+      selfIntro: {
+        name,
+        identity: '',
+        relationship: '',
+        origin: '',
+        appearance: '',
+        at: NOW,
+        source: 'user',
+        evidence: [],
+      },
     },
   }
 }
 
-test('自称：没写名字时**整行不出现**，不许填占位', () => {
-  // 参考 dsh-agent-soul 的做法：`ownerName` 空着就整句省略，不猜、不编。
-  // 原来这条只靠实现自觉（`if (persona.kernel.name)`），没有断言守着，
-  // 下次重构很容易变成"填个默认名"——而一个默认名会让人以为它认错人。
-  const doc = docWith('## 我怎么说话\n- 开口直接进事。')
-  for (const empty of ['', '   ', '\n']) {
-    const text = renderPersonaSection(stateWithName(empty, doc).persona, { entries: [], pendingSignals: 0, forgotten: [], updatedAt: 0 }, DEFAULT_TUNABLES)
-    assert.ok(!text.includes('自称'), `名字是 ${JSON.stringify(empty)} 时不许出现「自称」，实际：${text.slice(0, 80)}`)
-  }
-})
-
-test('自称：写了名字就进人设段，而且单独一行在前', () => {
-  const doc = docWith('## 我怎么说话\n- 开口直接进事。')
-  const text = renderPersonaSection(stateWithName('小希', doc).persona, { entries: [], pendingSignals: 0, forgotten: [], updatedAt: 0 }, DEFAULT_TUNABLES)
-  assert.ok(text.includes('自称：小希'), `写了名字必须进人设段，实际：${text.slice(0, 80)}`)
-  // 名字丢了，它就不叫那个名字了——这条 2026-12-01 漏过一次
-  assert.ok(text.startsWith('自称：小希'), '自称永远在最前')
+test('自我介绍：字段写进固定那段，说话习惯也始终在', () => {
+  // 旧版的名字走 `自称：` 单独一行；现在名字属于自我介绍固定字段。
+  // 旧版有人格文档时说话习惯整段被跳过；现在两段各自独立，永远都在。
+  const text = renderPersonaSection(
+    stateWithName('小希').persona,
+    { entries: [], pendingSignals: 0, forgotten: [], updatedAt: 0 },
+    DEFAULT_TUNABLES,
+  )
+  assert.match(text, /【自我介绍】/)
+  assert.match(text, /名字：小希/)
+  assert.match(text, /【说话习惯】/)
+  assert.match(text, /我说话：/)
 })

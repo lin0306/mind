@@ -28,7 +28,9 @@ test('第二个 adapter 能独立跑完整条链路（没有 DSH）', () => {
 
   assert.match(out, /命令行 adapter（没有一行 DSH）/)
   // stable：人设段（给系统提示词的那一段）
-  assert.match(out, /【我是谁】/)
+  // 2026-12-28：人格文档拆成自我介绍 + 四类说明；demo 没有自我介绍，但说话习惯
+  // 不再被文档顶掉，所以 stable 里现在一定有【说话习惯】。
+  assert.match(out, /【说话习惯】/)
   // dynamic：这一轮怎么调（给请求末尾的那一段）
   //
   // 2026-12-01：这一段从「【此刻】…【此刻结束】」改成了单行「【这一轮】…」。
@@ -49,7 +51,7 @@ test('第二个 adapter 能独立跑完整条链路（没有 DSH）', () => {
 test('第二个 adapter 也能吃外部事件流（JSONL）', () => {
   const json = runCli(['--demo', '--json'])
   const parsed = JSON.parse(json)
-  assert.ok(parsed.stable.includes('【我是谁】'))
+  assert.ok(parsed.stable.includes('【说话习惯】'))
   assert.equal(parsed.turns.length, 3)
   assert.ok(parsed.recall.length > 0, '道谢那轮之后，「包管理器 pnpm」应该查得到')
   assert.equal(parsed.persist.stats.turns, 3)

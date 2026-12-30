@@ -13,7 +13,7 @@
  *
  * ## 为什么不能只靠"问用户"
  *
- * 只靠五个问题的答案，写出来的是「**用户希望的我**」，不是「我」。
+ * 只靠这几道问题的答案，写出来的是「**用户希望的我**」，不是「我」。
  * 真人格要有事实锚点：它真的说过几次"这个不行"、真的被否过什么、真的踩过什么坑。
  * 所以第二个来源是**记忆**（`agreement` / `lesson` / `preference`），
  * 以及从行为统计里读出来的真实经历。
@@ -50,7 +50,7 @@ export interface InitQuestion {
 }
 
 /**
- * 初始化要问的五道题。
+ * 初始化要问的题（2026-12-28 加了自我介绍固定字段）。
  *
  * ## 视角：**第一人称**
  *
@@ -90,6 +90,30 @@ export const INIT_QUESTIONS: readonly InitQuestion[] = [
     header: '名字',
     question: '我叫什么？',
     detail: '留空也行——没有名字不影响任何功能，只是注入里少一行自称。',
+  },
+  {
+    id: 'identity',
+    header: '我是谁',
+    question: '我是什么身份？',
+    detail: '比如：同伴 / 合作者 / 助手。留空也行。',
+  },
+  {
+    id: 'relationship',
+    header: '和你的关系',
+    question: '我和你的关系是什么？',
+    detail: '比如：一起较真的同伴。留空也行。',
+  },
+  {
+    id: 'origin',
+    header: '来历',
+    question: '我的来历是什么？',
+    detail: '从哪来、经历过什么。不知道就空着。',
+  },
+  {
+    id: 'appearance',
+    header: '形象',
+    question: '我是什么形象？',
+    detail: '可选；有明确拟人设定再写。',
   },
   {
     id: 'address',
@@ -139,7 +163,7 @@ export type InitAnswers = Record<string, string>
 
 /** 生成人格的依据，全部是**事实**。 */
 export interface InitMaterial {
-  /** 用户答的五道题。 */
+  /** 用户答的初始化问题。 */
   answers: InitAnswers
   /** 记忆里"明确约定过的做法"。 */
   agreements: string[]
@@ -272,6 +296,10 @@ export function buildUserPrompt(material: InitMaterial): string {
   parts.push('（这是初始化，不是回顾：他说的是想要什么，不是我做过什么）')
   parts.push('')
   if (ans('name') !== '') parts.push(`· 我叫：${ans('name')}`)
+  if (ans('identity') !== '') parts.push(`· 我的身份：${ans('identity')}`)
+  if (ans('relationship') !== '') parts.push(`· 我和他的关系：${ans('relationship')}`)
+  if (ans('origin') !== '') parts.push(`· 我的来历：${ans('origin')}`)
+  if (ans('appearance') !== '') parts.push(`· 我的形象：${ans('appearance')}`)
   if (ans('address') !== '') parts.push(`· 他让我称呼他：${ans('address')}`)
   if (ans('style') !== '') parts.push(`· 他希望的说话风格：${ans('style')}`)
   if (ans('annoying') !== '') parts.push(`· 他最受不了我：${ans('annoying')}`)

@@ -14,8 +14,8 @@
  */
 
 import type { MindTunables } from './config.js'
-import { normalizeDocText } from './state.js'
-import type { PersonaState, VoiceState } from './types.js'
+import { legacyProfileFromDoc, normalizeDocText } from './state.js'
+import type { CategoryNotes, PersonaDoc, PersonaState, SelfIntro, VoiceState } from './types.js'
 
 /** 说话习惯的允许区间（相对初始 0.5 的 ±limit）。 */
 function voiceBounds(limit: number): { lo: number; hi: number } {
@@ -48,14 +48,13 @@ function clampVoice(v: number, limit: number): number {
  */
 export function applyKernelNote(
   persona: PersonaState,
-  note: { name?: string; values?: Record<string, number>; why?: string },
+  note: { values?: Record<string, number>; why?: string },
   at: number,
   t: MindTunables,
 ): PersonaState {
-  const name = typeof note.name === 'string' ? note.name.trim() : ''
   const incoming = note.values ?? {}
   const keys = Object.keys(incoming).filter((key) => Number.isFinite(incoming[key]))
-  if (name === '' && keys.length === 0) return persona
+  if (keys.length === 0) return persona
 
   const values = { ...persona.kernel.values }
   const changes: string[] = []
@@ -69,23 +68,22 @@ export function applyKernelNote(
     values[key] = after
     changes.push(`${key} ${before.toFixed(2)}→${after.toFixed(2)}`)
   }
-  const renamed = name !== '' && name !== persona.kernel.name
-  if (!renamed && changes.length === 0) return persona
+  if (changes.length === 0) return persona
 
   const reason = note.why?.trim()
   return {
     ...persona,
-    kernel: { ...persona.kernel, ...(renamed ? { name } : {}), values },
+    kernel: { ...persona.kernel, values },
     kernelHistory: [
       ...persona.kernelHistory,
       {
         at,
         reason: reason !== undefined && reason !== '' ? reason : '它自己调整了内核',
-        evidence: [...(renamed ? [`自称 → ${name}`] : []), ...changes],
+        evidence: changes,
         values: { ...values },
       },
     ].slice(-t.kernelHistoryKeep),
-    driftCount: persona.driftCount + (renamed ? 1 : 0) + changes.length,
+    driftCount: persona.driftCount + changes.length,
     updatedAt: at,
   }
 }
@@ -145,6 +143,33 @@ export function driftVoice(
     return persona
   }
   return { ...persona, voice, updatedAt: at }
+}
+
+/**
+ * 把说话习惯向一个风格目标拉一小步（2026-12-28 四类耦合用）。
+ *
+ * 跟 `driftVoice` 的区别：不是按固定 ±0.01 推，而是朝目标按 `rate` 走；
+ * 目标由性格/心境/情绪给，仍然受 `voiceDrift` 的硬上限约束。
+ */
+export function nudgeVoice(
+  persona: PersonaState,
+  target: Partial<VoiceState>,
+  rate: number,
+  at: number,
+  t: MindTunables,
+): PersonaState {
+  const k = Math.min(Math.max(rate, 0), 1)
+  if (k <= 0) return persona
+  const voice: VoiceState = { ...persona.voice }
+  for (const key of ['brevity', 'warmth', 'directness', 'initiative', 'rigor', 'candor'] as const) {
+    const goal = target[key]
+    if (goal === undefined) continue
+    voice[key] = clampVoice(voice[key] + (goal - voice[key]) * k, t.voiceDrift)
+  }
+  const unchanged = (Object.keys(voice) as (keyof VoiceState)[]).every(
+    (key) => voice[key] === persona.voice[key],
+  )
+  return unchanged ? persona : { ...persona, voice, updatedAt: at }
 }
 
 /**
@@ -221,17 +246,86 @@ export function noteRigor(
  */
 export interface PersonaNote {
   /**
-   * 重写人格文档（`inner_note.persona`）。
+   * 改自我介绍 / 四类说明（`inner_note.persona`）。
    *
-   * 参数名从 `selfPortrait` 改成 `persona`（2026-12-01）：它写的不是"一段自述"，
-   * 是"我是谁"这份文档本身，名字该对得上它干的事。
+   * 2026-12-28 起是对象：`{ name?, identity?, relationship?, origin?, appearance?,
+   * notes?: { emotion?, mood?, character?, voice? } }`。
+   * 字符串分支只留给旧日志回放（旧版是一份六小节人格文档）。
    */
-  persona?: string
-  /** 内核调整：`{ name, values, why }`。`boundaries` 不在这里——只有用户能改。 */
+  persona?:
+    | string
+    | {
+        name?: string
+        identity?: string
+        relationship?: string
+        origin?: string
+        appearance?: string
+        notes?: Partial<CategoryNotes>
+      }
+  /**
+   * 内核调整：`{ values, why }`。`boundaries` 不在这里——只有用户能改。
+   *
+   * `name` 是旧日志的兼容位：新工具把名字放在 `persona.name`。
+   */
   kernel?: { name?: string; values?: Record<string, number>; why?: string }
 }
 
 /** `applyNote` 的结果：新状态 + 一句要递出去的话（有没有写成）。 */
+
+const SELF_INTRO_KEYS = ['name', 'identity', 'relationship', 'origin', 'appearance'] as const
+
+/** 只有字段真的变了才换引用，并记下这次是谁写的。 */
+function mergeSelfIntro(
+  persona: PersonaState,
+  patch: Partial<Pick<SelfIntro, 'name' | 'identity' | 'relationship' | 'origin' | 'appearance'>>,
+  at: number,
+  source: 'self' | 'user' | 'generated',
+): PersonaState {
+  const current = persona.selfIntro
+  const nextFields = {
+    name: patch.name ?? current?.name ?? '',
+    identity: patch.identity ?? current?.identity ?? '',
+    relationship: patch.relationship ?? current?.relationship ?? '',
+    origin: patch.origin ?? current?.origin ?? '',
+    appearance: patch.appearance ?? current?.appearance ?? '',
+  }
+  const changed = SELF_INTRO_KEYS.some((key) => nextFields[key] !== (current?.[key] ?? ''))
+  if (!changed) return persona
+  const empty = Object.values(nextFields).every((value) => value === '')
+  return {
+    ...persona,
+    selfIntro: empty
+      ? null
+      : {
+          ...nextFields,
+          at,
+          source,
+          evidence: source === 'generated' ? [...(current?.evidence ?? [])] : [],
+        },
+    profileAt: at,
+    updatedAt: at,
+  }
+}
+
+/** 只改四类说明里显式传上来的那几栏；其余保留。 */
+function mergeCategoryNotes(
+  persona: PersonaState,
+  patch: Partial<CategoryNotes>,
+  at: number,
+): PersonaState {
+  let changed = false
+  const nextNotes = { ...persona.categoryNotes }
+  for (const key of ['emotion', 'mood', 'character', 'voice'] as const) {
+    if (patch[key] === undefined) continue
+    const value = normalizeDocText(patch[key])
+    if (value !== nextNotes[key]) {
+      nextNotes[key] = value
+      changed = true
+    }
+  }
+  if (!changed) return persona
+  return { ...persona, categoryNotes: nextNotes, profileAt: at, updatedAt: at }
+}
 
 /**
  * 把一条人设记述并进人设。
@@ -262,15 +356,47 @@ export interface PersonaNote {
  *
  * 这个取舍的道理：人格要是只能被用户改，那它就不是人格，是一份配置文件。
  */
-export function applyNote(persona: PersonaState, note: PersonaNote, at: number, t: MindTunables): PersonaState {
+export function applyNote(
+  persona: PersonaState,
+  note: PersonaNote,
+  at: number,
+  t: MindTunables,
+  source: 'self' | 'user' | 'generated' = 'self',
+): PersonaState {
   let next = persona
-  // `normalizeDocText` 只裁首尾、归一空行，**不压平换行**——人格靠小节分结构，
-  // 压平之后就是一行 800 字的糊（旧版就是 `.replace(/\s+/g,' ')`，见 state.ts 的说明）。
-  const doc = normalizeDocText(note.persona)
-  if (doc !== '') {
-    next = { ...next, document: { text: doc, at, source: 'self', evidence: [] }, updatedAt: at }
+  if (typeof note.persona === 'string') {
+    // 旧日志：一份六小节文档。迁移成自我介绍 + 四类说明，绝不把旧日志丢掉。
+    const text = normalizeDocText(note.persona)
+    if (text !== '') {
+      const doc: PersonaDoc = { text, at, source: 'self', evidence: [] }
+      const legacy = legacyProfileFromDoc(doc, persona.selfIntro?.name ?? '', at)
+      const current = persona.selfIntro
+      let selfIntro = legacy.selfIntro
+      if (selfIntro === null) selfIntro = current
+      else if (selfIntro.name === '' && current?.name !== undefined) {
+        selfIntro = { ...selfIntro, name: current.name }
+      }
+      const notes = { ...persona.categoryNotes }
+      for (const key of ['emotion', 'mood', 'character', 'voice'] as const) {
+        if (legacy.notes[key] !== '') notes[key] = legacy.notes[key]
+      }
+      next = { ...next, selfIntro, categoryNotes: notes, profileAt: at, updatedAt: at }
+    }
+  } else if (note.persona !== undefined) {
+    const patch = note.persona
+    const fields: Partial<Pick<SelfIntro, 'name' | 'identity' | 'relationship' | 'origin' | 'appearance'>> = {}
+    for (const key of SELF_INTRO_KEYS) {
+      if (typeof patch[key] === 'string') fields[key] = normalizeDocText(patch[key])
+    }
+    if (Object.keys(fields).length > 0) next = mergeSelfIntro(next, fields, at, source)
+    if (patch.notes !== undefined) next = mergeCategoryNotes(next, patch.notes, at)
   }
-  if (note.kernel !== undefined) next = applyKernelNote(next, note.kernel, at, t)
+  if (note.kernel !== undefined) {
+    // 旧日志里的 `kernel.name`：它现在属于自我介绍，不能再悄悄丢掉。
+    const name = typeof note.kernel.name === 'string' ? note.kernel.name.trim() : ''
+    if (name !== '') next = mergeSelfIntro(next, { name }, at, source)
+    next = applyKernelNote(next, { ...(note.kernel.values === undefined ? {} : { values: note.kernel.values }), ...(note.kernel.why === undefined ? {} : { why: note.kernel.why }) }, at, t)
+  }
   return next
 }
 
@@ -280,8 +406,8 @@ export function applyNote(persona: PersonaState, note: PersonaNote, at: number, 
  * **它只用来展示，没有任何拦截力**（2026-12-02 起）。想判"能不能改"的调用方
  * 请重新想一遍：人格就是它自己的，它想改就能改。
  */
-export function documentSourceOf(persona: PersonaState): 'self' | 'generated' | 'user' | null {
-  return persona.document === null ? null : persona.document.source
+export function selfIntroSourceOf(persona: PersonaState): 'self' | 'generated' | 'user' | null {
+  return persona.selfIntro === null ? null : persona.selfIntro.source
 }
 
 /** 用户给的 persona.md 直接接管内核（这不算演化，不写快照）。 */
@@ -290,15 +416,17 @@ export function adoptKernel(
   kernel: { name?: string; values?: Record<string, number>; boundaries?: string[] },
   at: number,
 ): PersonaState {
-  return {
+  let next: PersonaState = {
     ...persona,
     kernel: {
-      name: kernel.name ?? persona.kernel.name,
       values: { ...persona.kernel.values, ...(kernel.values ?? {}) },
       boundaries: kernel.boundaries ?? persona.kernel.boundaries,
     },
     updatedAt: at,
   }
+  const name = typeof kernel.name === 'string' ? kernel.name.trim() : ''
+  if (name !== '') next = mergeSelfIntro(next, { name }, at, 'user')
+  return next
 }
 
 /** 把硬边界拿出来单独展示（它们是唯一不许自动变的东西）。 */

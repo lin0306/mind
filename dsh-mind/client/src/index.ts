@@ -124,18 +124,24 @@ interface MindView {
   }
   /** 候选中的自我认知（旧宿主不送就是空）。 */
   voiceTraits?: { label: string; hits: number; spanDays: number }[]
-  /**
-   * 人格文档（2026-12-01 由 `selfPortrait` 换过来）。null = 还没写过。
-   *
-   * `source` 决定面板怎么说：`user` 意味着模型改不动它（设置里改过的），
-   * 面板要标明这一点——否则用户改完发现又变回去了，会以为设置没生效。
-   */
-  document?: {
-    text: string
+  /** 自我介绍：固定字段（2026-12-28 取代旧人格文档）。 */
+  selfIntro?: {
+    name: string
+    identity: string
+    relationship: string
+    origin: string
+    appearance: string
     at: number
     source: 'self' | 'generated' | 'user'
     evidence: string[]
   } | null
+  /** 四类说明：情绪 / 心境 / 性格 / 说话习惯。 */
+  categoryNotes?: {
+    emotion: string
+    mood: string
+    character: string
+    voice: string
+  }
   /** 性格五维（后加）：数值 + 证据条数。 */
   character?: { key: string; label: string; value: number; evidence: number }[]
   /**
@@ -1107,6 +1113,8 @@ function MindPage(props: { sessionId?: string; ctx?: ClientCtx }): unknown {
     )
   } else {
     const view = normalizeView(found.view)
+    const categoryNotes = view.categoryNotes ?? { emotion: '', mood: '', character: '', voice: '' }
+    const noteStyle = Object.assign({}, S.sub, { whiteSpace: 'pre-wrap' as const })
     // 四区的**文字**仍然来自中枢（措辞只有一处真相）；这里另外把结构化数据画成图。
     const linesOf = (title: string): string[] => {
       const section = view.sections.find((item) => item.title === title)
@@ -1210,6 +1218,9 @@ function MindPage(props: { sessionId?: string; ctx?: ClientCtx }): unknown {
                 },
               ] satisfies BarItem[],
             }),
+            categoryNotes.mood === ''
+              ? null
+              : h('p', { key: 'moodnote', style: noteStyle }, `我的心境说明：${categoryNotes.mood}`),
             // 2026-11-29：「张力」那条删了——它读的是思想层的 `tension`，那一层整个砍掉。
             // 2026-12-02：换成**这一轮的档位**。它不是思想层的张力，而是注入里那句话的来源
             // （`tensionOf` 算出来的紧/松），所以它才是"它现在会怎么跟我说话"的答案。
@@ -1240,6 +1251,9 @@ function MindPage(props: { sessionId?: string; ctx?: ClientCtx }): unknown {
       emotionList.length > 0
         ? h(RadarChart, { key: 'emotions', axes: emotionList })
         : h('p', { key: 'calm', style: S.sub }, '此刻没有情绪在。'),
+      categoryNotes.emotion === ''
+        ? null
+        : h('p', { key: 'emotionnote', style: noteStyle }, `我的情绪说明：${categoryNotes.emotion}`),
     )
 
     // ── ② 人设：三条刻度条（当前值 + 出厂线 0.5 + 漂移带 ±drift）──
@@ -1249,10 +1263,20 @@ function MindPage(props: { sessionId?: string; ctx?: ClientCtx }): unknown {
     // 出厂基线不进档案（见 types.ts：「出厂基线不在档案里」），所以画的是 0.5 这条出厂线
     // 加允许漂移带，**不编一个"档案基线"**。
     const voice = view.voice
-    // 人格文档（2026-12-01 由 `selfPortrait` 换过来）。没写过就是 null——
-    // 那时注入侧走六轴兜底，这里如实说"还没写过"，不编一段出来。
-    const doc = view.document ?? null
-    const docDays = doc === null ? 0 : Math.floor((Date.now() - doc.at) / 86_400_000)
+    // 自我介绍固定字段（2026-12-28 取代人格文档）。没写过就是 null——
+    // 面板如实说"还没写过"，不编。
+    const intro = view.selfIntro ?? null
+    const introDays = intro === null ? 0 : Math.floor((Date.now() - intro.at) / 86_400_000)
+    const introRows =
+      intro === null
+        ? []
+        : [
+            ['名字', intro.name],
+            ['我是谁', intro.identity],
+            ['和你的关系', intro.relationship],
+            ['来历', intro.origin],
+            ['形象', intro.appearance],
+          ].filter(([, value]) => value.trim() !== '')
     /**
      * 人设那节的文字行：分成"内核"（内核 / 内核变化历史 / 硬边界）与其余两类。
      *
@@ -1334,6 +1358,13 @@ function MindPage(props: { sessionId?: string; ctx?: ClientCtx }): unknown {
                 ),
               },
             ),
+            categoryNotes.character === ''
+              ? null
+              : h(
+                  'p',
+                  { key: 'charnote', style: noteStyle },
+                  `我的性格说明：${categoryNotes.character}`,
+                ),
           ),
       // ── 沟通风格：六根轴（各管一件事，没有"综合分"）──
       // 用雷达是因为这是**少数固定轴**；五维那条用条，因为要同时看证据数。
@@ -1377,6 +1408,9 @@ function MindPage(props: { sessionId?: string; ctx?: ClientCtx }): unknown {
             { key: 'voicenote', style: S.sub },
             '六条轴出厂都是 0.50：说多少 / 什么口气 / 什么顺序 / 给多大范围 / 验不验 / 认不认错。它们之间没有"综合分"。',
           ),
+      categoryNotes.voice === ''
+        ? null
+        : h('p', { key: 'voicenotes', style: noteStyle }, `我的说话习惯说明：${categoryNotes.voice}`),
       // 2026-12-18：人设卡只留**进度条 + 雷达图**（用户：「两边的顺序都固定一下，
       // 进度条然后是图，人设的另外两项，单独开两个卡片」）。
       // 内核和「我是谁」搬到下面各自一张卡；这张卡只剩非内核、且雷达已画过语气的文字行
@@ -1408,27 +1442,29 @@ function MindPage(props: { sessionId?: string; ctx?: ClientCtx }): unknown {
     const whoCard = h(
       'section',
       { key: 'who', style: { ...S.card, marginTop: 0 } },
-      h('h2', { key: 'h', style: S.cardTitle }, '我是谁'),
-      // 人格文档全文（2026-12-01 由一段自述换成一份文档）。它一直是**人设**的东西
-      // （变化以天/月计）。现在是分小节的 Markdown，必须 `pre-wrap`——HTML 默认把换行
-      // 折成空格，那份文档一旦被折成一行，面板上就没法读了。
-      doc === null
+      h('h2', { key: 'h', style: S.cardTitle }, '自我介绍'),
+      introRows.length === 0
         ? h(
             'p',
             { key: 'doc-empty', style: S.sub },
-            '它还没写过"我是谁"。注入里用的是按六条轴拼出来的兜底文案——敲 `/mind init` 可以让它问几个问题再写一份。',
+            '它还没写过自我介绍。敲 `/mind init` 可以让它问几个问题再写一份。',
           )
-        : h('pre', { key: 'pt', style: S.doc }, doc.text),
-      doc === null
+        : h(
+            'ul',
+            { key: 'intro', style: S.list },
+            ...introRows.map(([label, value]) =>
+              h('li', { key: label }, `${label}：${value}`),
+            ),
+          ),
+      intro === null
         ? null
         : h(
             'p',
             { key: 'pn', style: S.sub },
-            // 来源必须写出来：`user` 意味着模型改不动它，这是用户看得见的一处实际差别
-            doc.source === 'user' ? '你定的' : doc.source === 'generated' ? '生成的' : '它自己写的',
+            intro.source === 'user' ? '你定的' : intro.source === 'generated' ? '生成的' : '它自己写的',
             '｜',
-            docDays <= 0 ? '今天' : `${docDays} 天前`,
-            doc.evidence.length > 0 ? `｜依据 ${doc.evidence.length} 条记忆` : '',
+            introDays <= 0 ? '今天' : `${introDays} 天前`,
+            intro.evidence.length > 0 ? `｜依据 ${intro.evidence.length} 条记忆` : '',
           ),
     )
 
@@ -2577,16 +2613,27 @@ interface SettingsSnapshot {
   logDir?: string
 }
 
-/** 人格文档的数据部分。 */
+/** 自我介绍与四类说明的数据部分。 */
 interface PersonaPayload {
-  /** 还没写过。 */
+  /** 自我介绍与四类说明都没有写。 */
   empty: boolean
-  text: string
-  at: number
-  /** 谁最后写的：`user`（你改的）/ `generated`（初始化生成的）/ `self`（它自己改的）。 */
-  source: 'self' | 'generated' | 'user' | null
-  /** 生成时依据的记忆条数（"凭什么这样"）。 */
-  evidence: string[]
+  selfIntro: {
+    name: string
+    identity: string
+    relationship: string
+    origin: string
+    appearance: string
+    at: number
+    source: 'self' | 'generated' | 'user'
+    evidence: string[]
+  } | null
+  categoryNotes: {
+    emotion: string
+    mood: string
+    character: string
+    voice: string
+  }
+  profileAt: number
 }
 
 /** 一次调用失败。`code` 原样来自宿主，用来分辨"没保存上"是哪种没保存上。 */
@@ -2942,42 +2989,62 @@ function Spinner(props: { size?: number; tone?: 'onKnob' } = {}): unknown {
  *    不该是"把文本框删空然后保存"——那太容易误操作了。
  */
 function PersonaBlock(props: { snapshot: SettingsSnapshot | null }): unknown {
-  const [text, setText] = react.useState<string>('')
+  type Fields = {
+    name: string
+    identity: string
+    relationship: string
+    origin: string
+    appearance: string
+  }
+  const emptyFields = (): Fields => ({ name: '', identity: '', relationship: '', origin: '', appearance: '' })
+  const fieldsOf = (p: PersonaPayload | undefined): Fields => {
+    const intro = p?.selfIntro
+    return {
+      name: intro?.name ?? '',
+      identity: intro?.identity ?? '',
+      relationship: intro?.relationship ?? '',
+      origin: intro?.origin ?? '',
+      appearance: intro?.appearance ?? '',
+    }
+  }
+  const [fields, setFields] = react.useState<Fields>(emptyFields)
   const [loaded, setLoaded] = react.useState<boolean>(false)
   const [note, setNote] = react.useState<SettingsNote | null>(null)
   const [busy, setBusy] = react.useState<boolean>(false)
 
   const payload = props.snapshot?.persona
-  const serverText = payload?.text ?? ''
+  const serverFields = fieldsOf(payload)
 
   // 首次拿到数据时灌一次草稿。之后**不跟着服务端刷新**——否则用户正在打字时被覆盖。
   react.useEffect(() => {
     if (loaded || payload === undefined) return
-    setText(serverText)
+    setFields(fieldsOf(payload))
     setLoaded(true)
-  }, [payload, serverText, loaded])
+  }, [payload, loaded])
 
-  const dirty = loaded && text !== serverText
+  const dirty =
+    loaded &&
+    (Object.keys(serverFields) as (keyof Fields)[]).some((key) => fields[key] !== serverFields[key])
   const sourceLabel =
-    payload === undefined || payload.source === null
+    payload === undefined || payload.selfIntro === null
       ? '还没有'
-      : payload.source === 'user'
+      : payload.selfIntro.source === 'user'
         ? '你定的'
-        : payload.source === 'generated'
+        : payload.selfIntro.source === 'generated'
           ? '初始化生成的'
           : '它自己写的'
 
   const save = (): void => {
     if (busy || !dirty) return
-    if (text.trim() === '') {
-      setNote({ kind: 'bad', text: '人格不能是空的。真要把它整个清掉，用 `/mind reset-archive`。' })
+    if (Object.values(fields).every((value) => value.trim() === '')) {
+      setNote({ kind: 'bad', text: '自我介绍不能全是空的。真要把它整个清掉，用 `/mind reset-archive`。' })
       return
     }
     setBusy(true)
     setNote(null)
-    void callSettings('persona.update', { text })
+    void callSettings('persona.update', { fields })
       .then((next) => {
-        setText(next.persona?.text ?? text)
+        setFields(fieldsOf(next.persona))
         setNote({ kind: 'ok', text: '已写进档案，下一个事件起生效（不用换会话）。' })
       })
       .catch((error: unknown) => {
@@ -2996,29 +3063,52 @@ function PersonaBlock(props: { snapshot: SettingsSnapshot | null }): unknown {
       h(
         'span',
         { key: 'src', style: Object.assign({}, S.setDesc, { marginLeft: '8px' }) },
-        `${sourceLabel}${payload === undefined || payload.at === 0 ? '' : `｜${agoTextOf(payload.at)}`}` +
-          (payload !== undefined && payload.evidence.length > 0 ? `｜依据 ${payload.evidence.length} 条记忆` : ''),
+        `${sourceLabel}${payload?.selfIntro === undefined || payload.selfIntro === null || payload.selfIntro.at === 0 ? '' : `｜${agoTextOf(payload.selfIntro.at)}`}` +
+          (payload !== undefined && payload.selfIntro !== null && payload.selfIntro.evidence.length > 0
+            ? `｜依据 ${payload.selfIntro.evidence.length} 条记忆`
+            : ''),
       ),
     ),
     h(
       'div',
       { key: 'n', style: S.setGroupNote },
-      '这段话会被原样放进系统提示词，决定它每一句话怎么说。按小节写（## 我怎么说话 之类），' +
-        '每一条都要是"什么情况下怎么做"，不要写"我认真负责"这种形容词。' +
-        '你改了之后它仍然可以自己调整——这本就是它自己的，你只是给个更好的起点。',
+      '固定的几格身份资料，会进系统提示词。不要写"我能做什么 / 我图什么"——' +
+        '那会把能力或任务边界写死；性格、情绪、心境、说话习惯各自在四类里，不在这里重复。',
     ),
     h(
-      'textarea',
+      'div',
       {
-        key: 'box',
-        style: S.setTextarea,
-        value: text,
-        spellcheck: false,
-        placeholder:
-          '## 我怎么想事\n- ...\n\n## 我怎么说话\n- 开口直接进事。"行"、"这个不行"都是我的开头。\n\n## 我不用这些词\n总之、希望对你有帮助',
-        onInput: (event: unknown) => setText(inputTextOf(event)),
-        onChange: (event: unknown) => setText(inputTextOf(event)),
+        key: 'fields',
+        style: { display: 'flex', flexDirection: 'column', gap: '8px', marginBottom: '10px' },
       },
+      ...[
+        ['name', '名字', '小希'],
+        ['identity', '我是谁', '他的同伴'],
+        ['relationship', '和你的关系', '同伴、合作者'],
+        ['origin', '来历', '可空'],
+        ['appearance', '形象', '可空'],
+      ].map(([key, label, placeholder]) =>
+        h(
+          'label',
+          {
+            key,
+            style: { display: 'flex', alignItems: 'center', gap: '8px' },
+          },
+          h('span', { key: 'l', style: { width: '76px', flex: '0 0 auto', fontSize: '12px' } }, label),
+          h('input', {
+            key: 'i',
+            type: 'text',
+            style: Object.assign({}, S.setInput, { width: '100%', height: '30px', minWidth: '0' }),
+            value: fields[key as keyof Fields],
+            spellcheck: false,
+            placeholder,
+            onInput: (event: unknown) =>
+              setFields({ ...fields, [key]: inputTextOf(event) }),
+            onChange: (event: unknown) =>
+              setFields({ ...fields, [key]: inputTextOf(event) }),
+          }),
+        ),
+      ),
     ),
     // 按钮靠右：**主动作在最右**（保存），破坏性的在它左边。这是设置面板的通用习惯，
     // 也让人不会手滑——左右两侧的顺序和"读→改→存"的视线方向一致。
@@ -3047,7 +3137,7 @@ function PersonaBlock(props: { snapshot: SettingsSnapshot | null }): unknown {
           style: Object.assign({}, S.setBtn, S.setBtnGhost),
           disabled: busy || !dirty,
           onClick: () => {
-            setText(serverText)
+            setFields(serverFields)
             setNote({ kind: 'warn', text: '已丢弃还没保存的改动。' })
           },
         },
@@ -3445,19 +3535,10 @@ function SettingsSection(): unknown {
   }
 
   /**
-   * 有没有写过自我介绍（人格文档）。
-   *
-   * 2026-12-20 用户：「这个说话习惯，一旦有自我介绍了，这个就不显示了」。
-   * 「说话习惯（只在没写过自我介绍时用）」那一组是**兜底**：文档一旦存在，注入与面板
-   * 用的都是文档，这组「漂移上限」就不再是现在生效的东西。所以有文档时整组不渲染。
-   *
-   * 判据用快照里的 `persona.empty`（服务端 `doc === null` 的结论），
-   * 不在前端自己看文本长度——那是第二份真相。
+   * 说话习惯现在**始终注入**，不再被自我介绍顶掉（2026-12-28）。
+   * 所以「说话习惯」那组漂移参数不能再隐藏——它一直是生效的。
    */
-  const hasPersonaDoc = snapshot !== null && snapshot.persona !== undefined && snapshot.persona.empty === false
   const groups = (snapshot?.groups ?? []).map((group) => {
-    // 有自我介绍了：「说话习惯」那组兜底整组不显示（2026-12-20 用户要求）。
-    if (hasPersonaDoc && group.id === 'fallback') return null
     /**
      * 这一组装的是**记忆开关**吗？关着时其余记忆设置收起（2026-12-16 用户要求）。
      *

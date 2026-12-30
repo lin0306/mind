@@ -469,14 +469,38 @@ function messageOf(error: unknown): string {
  * 而那是它最不该丢的东西。
  */
 export interface PersonaBridgeLike {
-  /** 读当前人格；没写过就是 null。 */
-  get(): { text: string; at: number; source: 'self' | 'generated' | 'user'; evidence: string[] } | null
+  /** 读当前自我介绍与四类说明。 */
+  get(): {
+    selfIntro: {
+      name: string
+      identity: string
+      relationship: string
+      origin: string
+      appearance: string
+      at: number
+      source: 'self' | 'generated' | 'user'
+      evidence: string[]
+    } | null
+    categoryNotes: {
+      emotion: string
+      mood: string
+      character: string
+      voice: string
+    }
+    profileAt: number
+  }
   /**
-   * 用用户给的文本覆盖人格（来源标 `user`）。
+   * 用用户给的固定字段覆盖自我介绍（来源标 `user`）。名字/身份/关系等一起传。
    *
    * `ok: false` 表示**写盘失败**——那时页面必须如实说，不能假装存住了。
    */
-  update(text: string): { ok: boolean; reason?: string }
+  update(fields: {
+    name: string
+    identity: string
+    relationship: string
+    origin: string
+    appearance: string
+  }): { ok: boolean; reason?: string }
 }
 
 /**
@@ -486,13 +510,19 @@ export interface PersonaBridgeLike {
  * 分两次请求会出现"配置是新的、人格是旧的"的中间态。
  */
 function personaData(persona: PersonaBridgeLike | undefined): Record<string, unknown> {
-  const doc = persona?.get() ?? null
+  const profile = persona?.get()
+  const intro = profile?.selfIntro ?? null
+  const notes = profile?.categoryNotes ?? { emotion: '', mood: '', character: '', voice: '' }
   return {
-    empty: doc === null,
-    text: doc?.text ?? '',
-    at: doc?.at ?? 0,
-    source: doc?.source ?? null,
-    evidence: doc?.evidence ?? [],
+    empty:
+      intro === null &&
+      notes.emotion === '' &&
+      notes.mood === '' &&
+      notes.character === '' &&
+      notes.voice === '',
+    selfIntro: intro,
+    categoryNotes: notes,
+    profileAt: profile?.profileAt ?? 0,
   }
 }
 
@@ -597,7 +627,7 @@ export function createSettingsApi(
     'persona.get': () => personaSnapshotOf(persona, actions),
 
     /**
-     * 用用户给的文本覆盖人格。
+     * 用用户给的固定字段覆盖自我介绍。
      *
      * 来源会变成 `user`——但那**不是锁**（2026-12-02 起 `source` 没有任何拦截力）。
      * 它只是让面板能如实显示"这份现在是你定的"。
@@ -609,11 +639,19 @@ export function createSettingsApi(
       const record = payload !== null && typeof payload === 'object' && !Array.isArray(payload)
         ? (payload as Record<string, unknown>)
         : {}
-      const text = record['text']
-      if (typeof text !== 'string') {
-        throw new RouteFailure('bad-request', 'text 必须是字符串。', 400)
+      const fieldsRaw = record['fields']
+      if (fieldsRaw === null || typeof fieldsRaw !== 'object' || Array.isArray(fieldsRaw)) {
+        throw new RouteFailure('bad-request', 'fields 必须是对象。', 400)
       }
-      const result = persona.update(text)
+      const f = fieldsRaw as Record<string, unknown>
+      const fields = {
+        name: typeof f['name'] === 'string' ? f['name'] : '',
+        identity: typeof f['identity'] === 'string' ? f['identity'] : '',
+        relationship: typeof f['relationship'] === 'string' ? f['relationship'] : '',
+        origin: typeof f['origin'] === 'string' ? f['origin'] : '',
+        appearance: typeof f['appearance'] === 'string' ? f['appearance'] : '',
+      }
+      const result = persona.update(fields)
       if (!result.ok) {
         throw new RouteFailure('persona-rejected', result.reason ?? '写档案失败，什么都没改。', 400)
       }

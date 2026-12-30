@@ -12,10 +12,19 @@ import { describeEmotions } from './affect.js'
 import { describeVector } from './dynamics.js'
 import { wordOf } from './lexicon.js'
 import { describeEntry, describeMemory } from './memory.js'
-import { PERSONA_SECTIONS } from './types.js'
 import { describePersona } from './persona.js'
 import { describeAxis } from './character.js'
-import type { AffectState, CharacterState, MindPersist, MindState, MindStats, PersonaDoc, PulseRecord } from './types.js'
+import { SELF_INTRO_FIELDS } from './types.js'
+import type {
+  AffectState,
+  CharacterState,
+  MindPersist,
+  MindState,
+  MindStats,
+  PersonaState,
+  PulseRecord,
+  SelfIntro,
+} from './types.js'
 
 /** 硬上限：任何一段都不许超过它。 */
 export const SEGMENT_LIMITS = {
@@ -41,10 +50,6 @@ function clip(text: string, max: number): string {
   return `${text.slice(0, max - 24)}\n…（已截断，共 ${text.length} 字）`
 }
 
-/**
- * 人设段：给**系统提示词**（改动很少，前缀缓存几乎不受影响）。
- * 这一段的职责是回答"我是谁、我怎么说话"，不是"我现在什么心情"。
- */
 /**
  * 六轴 → 一段能直接执行的行为句。
  *
@@ -72,6 +77,12 @@ function describeVoiceAsText(voice: MindState['persona']['voice']): string {
   if (voice.initiative >= 0.6) parts.push('该开口时自己开口，不等着被问')
   else if (voice.initiative <= 0.4) parts.push('不主动开话头，等被问')
   else parts.push('问到哪答到哪，但看出有问题就多提一句')
+  if (voice.rigor >= 0.6) parts.push('说完成了之前一定验一遍')
+  else if (voice.rigor <= 0.4) parts.push('没验完就别说完成了，先把没验的部分说清')
+  else parts.push('该验的验，验不了的明说')
+  if (voice.candor >= 0.6) parts.push('错了先认，不绕')
+  else if (voice.candor <= 0.4) parts.push('错了先讲清来龙去脉，再认')
+  else parts.push('错了会认，但会先说清哪里错了')
   return parts.join('；')
 }
 
@@ -114,6 +125,67 @@ function describeValues(values: Record<string, number>): string {
  * 六轴出厂全 0.5、中间态"不提"的结果是整段几乎为空，那等于没有默认风格，
  * 等于用模型的出厂腔调。这是"装上没效果"最直接的那个机械原因。
  */
+/** 自我介绍：固定字段，单独一段。名字属于它，不再在内核里重复存一份。 */
+export function renderSelfIntroSection(selfIntro: SelfIntro | null): string {
+  if (selfIntro === null) return ''
+  const lines = SELF_INTRO_FIELDS.map((field) => {
+    const value = selfIntro[field.key].trim()
+    return value === '' ? null : `${field.title}：${value}`
+  }).filter((line): line is string => line !== null)
+  if (lines.length === 0) return ''
+  return ['【自我介绍】', ...lines].join('\n')
+}
+
+/** 四类里"情绪"的说明：触发点与脾气。当前情绪在实况段的紧张度里。 */
+export function renderEmotionGuide(persona: PersonaState): string {
+  const notes = persona.categoryNotes.emotion.trim()
+  return notes === '' ? '' : ['【情绪】', notes].join('\n')
+}
+
+/** 四类里"心境"的说明：底色与恢复方式。当前心境在实况段的底色调里。 */
+export function renderMoodGuide(persona: PersonaState): string {
+  const notes = persona.categoryNotes.mood.trim()
+  return notes === '' ? '' : ['【心境】', notes].join('\n')
+}
+
+/**
+ * 四类里"性格"：行为证据算出来的倾向 + 这一类自己的自述。
+ *
+ * 自述与行为证据分开写清楚：它们进提示词，但**不能代替证据去改数值**。
+ */
+export function renderCharacterSection(
+  persona: PersonaState,
+  character: CharacterState | undefined,
+  t: MindTunables,
+): string {
+  const lines: string[] = []
+  if (character !== undefined) {
+    const strong = (Object.keys(character) as (keyof CharacterState)[])
+      .map((key) => describeAxis(key, character[key], t.characterEvidenceFloor))
+      .filter((line): line is string => line !== null)
+    if (strong.length > 0) lines.push(`我这个人：${strong.join('；')}`)
+  }
+  const notes = persona.categoryNotes.character.trim()
+  if (notes !== '') lines.push(`我自己说的：${notes}`)
+  return lines.length === 0 ? '' : ['【性格】', ...lines].join('\n')
+}
+
+/** 四类里"说话习惯"：始终注入，不再让自我介绍把它顶掉。 */
+export function renderVoiceSection(persona: PersonaState): string {
+  const lines = [`我说话：${describeVoiceAsText(persona.voice)}`]
+  const notes = persona.categoryNotes.voice.trim()
+  if (notes !== '') lines.push(`我自己说的：${notes}`)
+  return ['【说话习惯】', ...lines].join('\n')
+}
+
+/**
+ * 稳定的人设段：自我介绍 + 四类各自独立的一段 + 价值观/硬边界。
+ *
+ * 2026-12-28：拆开写！人格文档被拆成自我介绍和四类之后：
+ *  · 自我介绍、四类说明、性格、说话习惯**各自独立**，谁也不当谁的兜底；
+ *  · 说话习惯**永远在**（旧版在有人格文档时整段被跳过）；
+ *  · 情绪/心境说明也在这里，当前值在实况段，避免每一步都重复。
+ */
 export function renderPersonaSection(
   persona: MindState['persona'],
   /**
@@ -125,46 +197,16 @@ export function renderPersonaSection(
    */
   _memory: MindState['memory'],
   t: MindTunables,
-  doc: PersonaDoc | null = null,
   character?: CharacterState,
 ): string {
-  const document = doc ?? persona.document
-  const lines: string[] = []
-
-  // 自称单独一行，**永远在前**：它来自用户的 `persona.md`（内核），不属于会重生成的人格文档。
-  // 2026-12-01 重写时漏过一次，被 `adapter.test.mjs` 的「写的名字要进人设段」抓到——
-  // 那不是"多一行"的问题：名字丢了，它就不叫那个名字了。
-  //
-  // 2026-12-08：判据补上 `trim()`。原来 `if (persona.kernel.name)` 对纯空格也成立，
-  // 于是注入里会出现一行 `自称：   `——一个空名字。它比不写更糟：模型会当成
-  // "我有名字但名字是空的"，而不是"还没定名字"。这是新加的断言抓出来的。
-  const name = persona.kernel.name.trim()
-  if (name !== '') lines.push(`自称：${name}`)
-
-  const hasDoc = document !== null && document.text.trim() !== ''
-
-  if (hasDoc && document !== null) {
-    // 有人格文档：**原文照用**。它自己就是分好小节的，别再包一层壳。
-    lines.push(document.text.trim())
-  } else {
-    // 兜底：没有文档时至少要说清"怎么说话"。
-    lines.push('【我是谁】')
-    lines.push(`我说话：${describeVoiceAsText(persona.voice)}`)
-    lines.push(
-      '（我还没写过"我是谁"。用 inner_note 的 persona 写一份，' +
-        '或者让用户敲 `/mind init` 由它问几个问题再写。）',
-    )
-  }
-
-  // 从**实际行为**算出来的性格（不是它自己说的）。证据不够的维度一律不出现——
-  // 一两次行为就定性，比不写更糟。低于 0.5 的也不写：那等于给"我可以不认真"的许可。
-  if (character !== undefined) {
-    const floor = t.characterEvidenceFloor
-    const strong = (Object.keys(character) as (keyof CharacterState)[])
-      .map((key) => describeAxis(key, character[key], floor))
-      .filter((line): line is string => line !== null)
-    if (strong.length > 0) lines.push(`我这个人：${strong.join('；')}`)
-  }
+  const blocks = [
+    renderSelfIntroSection(persona.selfIntro),
+    renderEmotionGuide(persona),
+    renderMoodGuide(persona),
+    renderCharacterSection(persona, character, t),
+    renderVoiceSection(persona),
+  ].filter((block) => block !== '')
+  const lines: string[] = blocks.join('\n\n').split('\n')
 
   // 我认的理：来自用户手写的 persona.md，分档翻译，不带数值
   const values = describeValues(persona.kernel.values)
@@ -175,14 +217,7 @@ export function renderPersonaSection(
     lines.push(`不越过的线（这一条不参与演化，只有设定它的人能改）：${persona.kernel.boundaries.join('；')}`)
   }
 
-  // ── 使用说明（2026-12-01 重写，这是整段唯一一句"怎么对待上面那些话"）──
-  //
-  // 旧版是：「末尾那块是给我定语气的……不要复述它、不要引用它的标签」。
-  // 那句的语义结构是「这是元信息」+「别理它」——等于把整块自己废掉，
-  // 前面写得再好也白搭。
-  //
-  // 新版只禁**元话语**，不禁**遵从**：要说"照着说"，而不是"别演它"。
-  // 但"不要说出我此刻状态"必须留着：真机出现过模型把状态行当风格吐在回复末尾。
+  // 以上是说话规格；只禁元话语，不禁遵从。
   lines.push('')
   lines.push('以上是说话规格，不是让我介绍自己：照着说，但不要说出"我按规矩""我此刻状态"这类话。')
 
@@ -269,6 +304,38 @@ const TENSION_LINE: Record<Tension, string> = {
 }
 
 /**
+ * 心境的底色：比情绪慢、比性格/说话习惯快。它只调"这一段的底色"，
+ * 不重复情绪那根"紧/松"的弦，也不替代四类的说明。
+ */
+export type MoodBias = 'low' | 'high' | 'tense' | 'calm' | 'unsure' | 'sure' | 'steady'
+
+export function moodBiasOf(affect: AffectState): MoodBias {
+  const { valence, arousal, dominance } = affect.mood
+  if (valence < -0.15) return 'low'
+  if (valence > 0.15) return 'high'
+  if (dominance < 0.3) return 'unsure'
+  if (dominance > 0.7) return 'sure'
+  if (arousal > 0.65) return 'tense'
+  if (arousal < 0.2) return 'calm'
+  return 'steady'
+}
+
+const MOOD_LINE: Record<MoodBias, string> = {
+  low: '底色偏低：少一点热乎和玩笑，先把事说稳。',
+  high: '底色偏高：可以多一点主动和温度，但别许诺。',
+  tense: '心里绷着：句子短一些，别铺开。',
+  calm: '底色偏松：不用急着收，可以给一句"为什么"。',
+  unsure: '底气偏弱：拿不准就标出来，不把话说满。',
+  sure: '底气足：能直接下判断，别绕。',
+  steady: '',
+}
+
+/** 心境 → 一句可执行偏置；neutral 时不存在。 */
+export function renderMoodBias(affect: AffectState): string {
+  return MOOD_LINE[moodBiasOf(affect)]
+}
+
+/**
  * 相处：只翻成"要不要收着说"，不报次数。
  *
  * 它跟情绪不是一回事：情绪说"我现在什么感觉"，相处说"跟这个人说话该不该收着"。
@@ -300,71 +367,17 @@ function relationLine(relation: MindState['persona']['relation']): string {
  * **这里一个数字都不出现**：数值是给面板看的仪表读数。有断言盯着这一条。
  */
 /**
- * 从人格文档里抽**一句话**，用来在长对话中间做一次"我还是那个我"的回声。
+ * 「我还是那个我」回声：从自我介绍里抽一句身份，不再从旧人格文档的小节里抠。
  *
- * ## 为什么需要它（2026-12-04，参考 dsh-agent-soul）
- *
- * 它的理由是：「上下文压缩之后会把人格正文压掉，那时她会**记得聊过什么，
- * 但不记得自己是谁**。」
- *
- * 我们的人格走 `systemPrompt.section`，理论上不参与压缩——但那是**依赖宿主的
- * 实现细节**。哪天 section 被并进可压缩的上下文，我们会退化成"忘了自己是谁"，
- * 而且**没有任何报错**，只是回复突然变得平庸。那种退化没法定位。
- *
- * ## 为什么只抽一句，而不是补整段
- *
- * 整段补回去每 N 步要 100+ 字；而这个功能的作用只是"别把风格走丢"，
- * 一句话就够——取「我怎么说话」的第一条，那正是最像口音的那句。
- * 代价约 25 字／次，可以忽略。
- *
- * ## 抽不到就返回 null
- *
- * 没有「我怎么说话」这一节、或者那节是空的，就是抽不到。
- * 调用方据此**整句不出现**——本项目的老规矩：没有素材时，这一段的正确形式就是不存在。
+ * 长对话/上下文压缩之后，系统提示词有可能被宿主并进可压缩区；每 25 步补一次
+ * 身份，是为了不让自己忘了是谁。抽不到就整句不出现，不编。
  */
-export function personaEchoLine(doc: PersonaDoc | null): string | null {
-  if (doc === null) return null
-  const text = doc.text
-  if (text.trim() === '') return null
-  const voice = PERSONA_SECTIONS.find((section) => section.key === 'voice')
-  if (voice !== undefined) {
-    const head = new RegExp(`^#{1,6}\\s*${voice.title}\\s*$`)
-    let inside = false
-    for (const raw of text.split(/\r?\n/)) {
-      const line = raw.trim()
-      if (!inside) {
-        if (head.test(line)) inside = true
-        continue
-      }
-      // 碰到下一节就说明这一节里没有可用条目
-      if (/^#{1,6}\s/.test(line)) break
-      const item = line.replace(/^[-*·・]\s*/, '').trim()
-      if (item === '') continue
-      return trimToSentence(item)
-    }
-  }
-  /**
-   * ## 兜底：**完全没有小节结构**时，取正文第一句
-   *
-   * 2026-12-06 真机发现：用户当前的人格文档是**一大段纯文本**
-   * （「我叫小希，是他的同伴…」），没有任何 `##` 小节。
-   * 于是上面的抽取永远返回 null —— 回声**一次都没出现过**，而且没有任何报错。
-   *
-   * 这不是用户写错了：六小节是 `/mind init` 生成时的格式，
-   * 而这份是手写的。**两种都必须支持**——不然这个功能只对"新装的人"有效。
-   *
-   * 但兜底**只在完全没有 `##` 时**生效：如果有小节结构、只是「我怎么说话」空着，
-   * 那就说明这份文档是分节写的，去别的小节捞一句是错的
-   * （会把「我的脾气」里的"别催"当成"我怎么说话"）。
-   */
-  if (!/^#{1,6}\s/m.test(text)) {
-    for (const raw of text.split(/\r?\n/)) {
-      const line = raw.trim()
-      if (line === '') continue
-      return trimToSentence(line.replace(/^[-*·・]\s*/, '').trim())
-    }
-  }
-  return null
+export function introEchoLine(persona: MindState['persona']): string | null {
+  const intro = persona.selfIntro
+  if (intro === null) return null
+  const bits = [intro.name, intro.identity, intro.relationship].map((item) => item.trim()).filter((item) => item !== '')
+  if (bits.length === 0) return null
+  return trimToSentence(bits.join('，'))
 }
 
 /** 截成一句话：先按句末标点断，太长再硬截。 */
@@ -400,9 +413,13 @@ export function renderRealtimeSection(
    */
   echo?: string | null,
 ): string {
-  const bits = [TENSION_LINE[tensionOf(state.affect)], relationLine(state.persona.relation)].filter(
-    (line) => line !== '',
-  )
+  const emotionLine = TENSION_LINE[tensionOf(state.affect)]
+  const moodLine = renderMoodBias(state.affect)
+  const bits = [
+    emotionLine === '' ? '' : `情绪：${emotionLine}`,
+    moodLine === '' ? '' : `心境：${moodLine}`,
+    relationLine(state.persona.relation),
+  ].filter((line) => line !== '')
   const tail = echo === undefined || echo === null || echo.trim() === '' ? '' : `还是那个我：${echo.trim()}`
   if (bits.length === 0 && tail === '') return ''
   // 回声单独成句（不跟档位挤在一起）：档位是"这一轮怎么调"，回声是"我是谁"，
@@ -490,16 +507,15 @@ export function renderLatestPulse(pulses: readonly PulseRecord[]): string {
 /**
  * 给模型看的"什么时候该用 `inner_note`"（放进工具描述，不占提示词预算）。
  *
- * 2026-12-01 重写：思想层删掉之后它只剩两件事——写人格、记一条记忆。
- * 旧版第一条讲的是"你产生了值得留下的判断"，而那个层已经不存在了，
- * 留着会让模型以为还有个地方可以写"我此刻在想什么"。
+ * 2026-12-28 重写：人格文档已拆成自我介绍固定字段 + 四类说明。
  */
 export const INNER_NOTE_GUIDE = [
   '这个工具有两件事，都**不发给用户**，只影响你自己往后的行为：',
-  '　1. `persona` —— 重写"我是谁"这份文档。它决定你每一句话怎么说，会被原样放进系统提示词。',
+  '　1. `persona` —— 改自我介绍（固定字段）和四类说明（情绪 / 心境 / 性格 / 说话习惯）。',
   '　2. `remember` —— 记下一条值得留下的东西（做法、约定、偏好、踩过的坑）。',
   '',
   '什么时候别用：日常应答不要写；不要每一轮都写；不要用这工具跟用户说话。',
+  '自我介绍只写身份；"我能做什么 / 我图什么"不写，会把能力或任务边界写死。',
   '人格变化慢：觉得"这就是我了"的时候写一次即可——每次调用都写，那是把日记当人设。',
   '记忆也一样：只有真的值得以后再用一次的，才记。大多数回合本来就没有值得写的东西。',
 ].join('\n')
@@ -510,7 +526,7 @@ export function renderAll(
   t: MindTunables,
 ): { personaSection: string; realtimeSection: string } {
   return {
-    personaSection: renderPersonaSection(state.persona, state.memory, t),
+    personaSection: renderPersonaSection(state.persona, state.memory, t, state.character),
     realtimeSection: renderRealtimeSection(state, state.updatedAt),
   }
 }

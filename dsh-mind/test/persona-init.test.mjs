@@ -289,8 +289,10 @@ test('兜底：一条素材都没有 → 返回 null（不许编一份空的出�
 
 /* ─────────────────── 问题 ─────────────────── */
 
-test('五道题：都有 id 与问句，且**不问"你希望我什么样"**（那会得到平均态人格）', () => {
-  assert.equal(INIT_QUESTIONS.length, 5)
+test('九道题：都有 id 与问句，且**不问"你希望我什么样"**（那会得到平均态人格）', () => {
+  // 2026-12-28：自我介绍拆成固定字段后，初始化多了身份/关系/来历/形象四问。
+  // 旧断言是 5；现在必须把固定字段问齐，否则初始化的自我介绍会空着。
+  assert.equal(INIT_QUESTIONS.length, 9)
   const ids = INIT_QUESTIONS.map((q) => q.id)
   assert.equal(new Set(ids).size, ids.length, 'id 不许重复')
   for (const q of INIT_QUESTIONS) {
@@ -316,12 +318,14 @@ test('视角：提问的主体是"我"——它自己在问关于自己的事，
   // 正例：关键几问都要以"我"当主语
   const questions = INIT_QUESTIONS.map((q) => q.question)
   assert.ok(questions.some((q) => q.startsWith('我叫什么')), '名字那一问要是"我叫什么"')
+  assert.ok(questions.some((q) => q.includes('我是什么身份')), '身份那一问要落进固定字段')
+  assert.ok(questions.some((q) => q.includes('我和你的关系')), '关系那一问要落进固定字段')
   assert.ok(questions.some((q) => q.includes('我该怎么称呼你')), '称谓那一问要是"我该怎么称呼你"')
   assert.ok(questions.some((q) => q.includes('我怎么说话')), '风格那一问要是"你希望我怎么说话"')
   assert.ok(questions.some((q) => q.includes('要我') || q.includes('我得')), '规矩那一问要是"要我守着"')
 })
 
-test('五道题都能立刻答上——不许出现需要"回忆共同经历"的问题', () => {
+test('九道题都能立刻答上——不许出现需要"回忆共同经历"的问题', () => {
   // 第一版问「我上次说错话是哪一次」，用户的原话是「有些都回答不上来」。
   // 这类问题的共同特征是：指向一次具体的历史事件，而刚装好时不存在那个事件。
   for (const q of INIT_QUESTIONS) {

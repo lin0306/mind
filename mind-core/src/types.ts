@@ -86,19 +86,70 @@ export interface AffectState {
 }
 
 /**
- * 人格文档：**唯一的"我是谁"**。
+ * 自我介绍：**固定字段的身份资料**，不再是自由文本。
  *
- * ## 它跟旧版 `SelfPortrait` 的区别（2026-12-01 重做）
+ * 2026-12-28 重做：旧版 `PersonaDoc` 把身份、性格、说话方式、脾气、喜好全塞进
+ * 一份六小节的自由文档，结果"我是谁"既说不清也推不出具体行为。现在：
  *
- * 旧版只是一段"两三句自我介绍"，字段是 `{ text, at }`。两个问题：
+ *  · 身份只留这几个固定字段（名字、我是谁、和你的关系、来历、形象）；
+ *  · 性格 / 说话习惯 / 情绪 / 心境里的描述，分别归到 `CategoryNotes`；
+ *  · `source / at / evidence` 仍然保留——它们回答"这份更新归谁、凭什么"。
  *
- *  1. **装不下结构**。人格要表达的是"语言指纹 / 判断顺序 / 态度 / 一处矛盾"这些东西，
- *     而一段没有结构的自由文本只能写出"我是个随和的人"——那推不出任何具体选择。
- *  2. **换行会被压平**。旧 `applyNote` 里有一句 `.replace(/\s+/g, ' ')`，
- *     当年定位是"两三句话"，一行正好；现在定位是"这份对话的说话规格"，压平就毁了。
+ * 这里没有"我能做什么"或"我图什么"：前者会把能力写死，后者会被任务边界顶掉。
+ */
+export interface SelfIntro {
+  /** 名字 / 自称。 */
+  name: string
+  /** 我是谁：身份、角色。 */
+  identity: string
+  /** 和你的关系。 */
+  relationship: string
+  /** 来历 / 背景。 */
+  origin: string
+  /** 形象（可选）：有明确拟人设定才填。 */
+  appearance: string
+  at: number
+  /** 谁最后改的：`self` 自己、`generated` 初始化、`user` 用户。 */
+  source: 'self' | 'generated' | 'user'
+  /** 生成时依据的记忆 id，可空。 */
+  evidence: string[]
+}
+
+/** 自我介绍的固定字段（渲染、表单、校验都按它认）。 */
+export const SELF_INTRO_FIELDS = [
+  { key: 'name', title: '名字', hint: '我叫什么；留空就还没定' },
+  { key: 'identity', title: '我是谁', hint: '一句话身份 / 角色' },
+  { key: 'relationship', title: '和你的关系', hint: '我们怎么称呼、怎么一起做事' },
+  { key: 'origin', title: '来历', hint: '我从哪来、经历过什么；没有就空着' },
+  { key: 'appearance', title: '形象', hint: '可选；有明确拟人形象再填' },
+] as const
+
+/** 自我介绍里可以填文本的字段名。 */
+export type SelfIntroFieldKey = (typeof SELF_INTRO_FIELDS)[number]['key']
+
+/** 四类各自的自我描述。它们跟动态数值分开存：数值由行为算，说明由自述来。 */
+export type CategoryKey = 'emotion' | 'mood' | 'character' | 'voice'
+
+export interface CategoryNotes {
+  /** 情绪：什么容易点着我、我的脾气。 */
+  emotion: string
+  /** 心境：底色、恢复方式。 */
+  mood: string
+  /** 性格：我怎么想事、我喜欢什么、我这儿有点矛盾。 */
+  character: string
+  /** 说话习惯：我怎么说话、我不用这些词。 */
+  voice: string
+}
+
+/** 自我介绍字段的空值。 */
+export function emptyCategoryNotes(): CategoryNotes {
+  return { emotion: '', mood: '', character: '', voice: '' }
+}
+
+/**
+ * 旧版人格文档。**只用于老档案迁移与 `/mind init` 的旧素材解析**，不再进提示词。
  *
- * 新版按**固定小节**组织（见 `PERSONA_SECTIONS`），并且带 `source`——
- * 那是"谁写的"的权威标记，也是唯一能阻止"用户调好的人格被模型一句自述冲掉"的东西。
+ * 字段和 `PersonaDoc` 一样（text / at / source / evidence），这样旧数据不用变形就能读。
  */
 export interface PersonaDoc {
   /** 正文。多行；保留换行与空行（只裁首尾空白、把连续空行归一成一个）。 */
@@ -123,7 +174,7 @@ export interface PersonaDoc {
 }
 
 /**
- * 人格文档的固定小节。
+ * 旧版人格文档的固定小节（只用于迁移旧自述到四类说明 + 自我介绍）。
  *
  * **为什么固定**：①生成时逐节校验，哪节空了一眼看得见；②渲染时可以只取某一节
  * （实况段要引用"我的脾气"那一条）；③用户改的时候知道该往哪儿写。
@@ -225,8 +276,6 @@ export interface VoiceState {
 
 /** 人设内核。变化最慢的一档（年尺度），且**只有用户能直接改**。 */
 export interface KernelState {
-  /** 名字/自称，空串表示还没定。 */
-  name: string
   /** 价值观排序：键 -> 权重。 */
   values: Record<string, number>
   /** 硬边界：安全底线、破坏性操作纪律。**任何演化路径都不得触碰**。 */
@@ -252,13 +301,12 @@ export interface PersonaState {
   kernel: KernelState
   /** 内核变化历史，只留最近若干条。 */
   kernelHistory: KernelSnapshot[]
-  /**
-   * 人格文档；没写过就是 null。
-   *
-   * 2026-12-01 从 `selfPortrait` 换过来（见 `PersonaDoc` 的说明）。
-   * 渲染顺序：有内容就**原文照用**；没有才回退到按六轴拼的规则文案。
-   */
-  document: PersonaDoc | null
+  /** 自我介绍：固定字段；没写过就是 null。 */
+  selfIntro: SelfIntro | null
+  /** 四类各自的说明（自述），按类归好。 */
+  categoryNotes: CategoryNotes
+  /** 自我介绍 / 四类说明最后一次被外部写入的时刻（用于接管磁盘快照）。 */
+  profileAt: number
   /** 自我认知被提升过的总次数，用于面板展示"我变了几次"。 */
   driftCount: number
   updatedAt: number
@@ -688,6 +736,11 @@ export interface MindPersist {
    * （`adopt`）只带回全局层，绝不让上一次会话的日记串进新会话。
    */
   memory: MemoryState
+  /**
+   * 性格五维（含证据条数）。它跟说话习惯一样是慢变量，应该跨会话带走；
+   * 2026-12-28 之前没存，导致新会话里"自我介绍/说明说较真、性格条却证据不足"。
+   */
+  character: CharacterState
   /** 累计统计，面板用。 */
   stats: MindStats
   savedAt: number

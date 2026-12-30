@@ -18,8 +18,8 @@
 
 import {
   SEGMENT_LIMITS,
+  introEchoLine,
   memoryCounts,
-  personaEchoLine,
   renderPersonaSection,
   renderRealtimeSection,
   type MemoryState,
@@ -89,10 +89,7 @@ export interface InjectDeps {
 
 /** 人设段正文：人格文档原文优先，没写过就按六轴规则兜底。**变化很慢**。 */
 export function personaText(state: MindState, t: MindTunables): string {
-  // 人格文档 2026-12-01 取代了 `selfPortrait`（见 core 的 `PersonaDoc`）。
-  // `renderPersonaSection` 内部还会再看一次 `persona.document`，这里显式传是为了
-  // 让调用方能替换（测试与"预览还没落地的那份"都用得上）。
-  return renderPersonaSection(state.persona, NO_MEMORY, t, state.persona.document, state.character)
+  return renderPersonaSection(state.persona, NO_MEMORY, t, state.character)
 }
 
 /**
@@ -137,7 +134,7 @@ export function realtimeText(
   // 取模的副作用：多个 pre-step 连续触发时只有恰好那一步为真，不会连发。
   const echo =
     state.progress.steps > 0 && state.progress.steps % PERSONA_ECHO_STEPS === 0
-      ? personaEchoLine(state.persona.document)
+      ? introEchoLine(state.persona)
       : null
   const base = renderRealtimeSection(state, now, undefined, echo)
   if (base !== '') parts.push(base)

@@ -64,7 +64,7 @@ export const CONFIG_FIELDS: readonly ConfigField[] = [
   // 2026-12-04 改名：总开关 → 总控制。用户点出来"总开关"读着像一个普通开关，
   // 而它的作用是"整页的总闸"——关掉下面全部收起。名字要说明它管的是范围，不是一个功能。
   { key: 'enabled', kind: 'boolean', fallback: true, label: '总控制', description: '关掉之后所有行为停用，下面全部收起（状态仍继续折叠）。' },
-  { key: 'injectPersona', kind: 'boolean', fallback: true, label: '注入人设段', description: '把「我是谁、我怎么说话」放进系统提示词。' },
+  { key: 'injectPersona', kind: 'boolean', fallback: true, label: '注入人设段', description: '把「自我介绍、四类说明、性格、说话习惯」放进系统提示词。' },
   { key: 'injectRealtime', kind: 'boolean', fallback: true, label: '注入实况段', description: '把「这一轮怎么说话」放在每次请求末尾；关掉就没有这份开销。' },
   // 2026-12-01：`allowExpose`（允许流露情绪）删了。
   // 它控制的是旧版那句情绪味道（"这条走不通""总算通了"），而整块味道已经不进提示词
@@ -170,13 +170,13 @@ export const CONFIG_GROUPS: readonly ConfigGroup[] = [
   {
     id: 'mood',
     title: '情绪',
-    note: '情绪不进提示词。它只决定"这一轮紧一点还是松一点"，以及长期影响人格怎么长。',
+    note: '情绪与心境各有一段注入：情绪决定"这一轮紧一点还是松一点"，心境决定这一段的底色。',
     keys: ['baselineValence', 'baselineArousal', 'baselineDominance', 'halfLifeMin', 'moodHalfLifeHours', 'gain', 'heavyTokens', 'longUserChars'],
   },
   {
     id: 'fallback',
-    title: '说话习惯（只在没写过自我介绍时用）',
-    note: '自我介绍一旦写了就由它说了算；这一组是"还没写"时的兜底，以及它允许漂移的幅度。',
+    title: '说话习惯',
+    note: '说话习惯始终独立注入，不被自我介绍顶掉；这一组控制它允许漂移的幅度。',
     keys: ['voiceDrift'],
   },
   // 2026-12-04 改名：进阶 → 调试配置。用户点出来"进阶"这个词看不出是干什么的，

@@ -15,6 +15,7 @@
 
 import { appraise, type Observation, type TurnEndReasonKind } from './appraise.js'
 import { driftBaseline, evolveAffect, tickAffect } from './affect.js'
+import { characterRateScale, coupleMood, coupleVoice, tuneSignals } from './coupling.js'
 import type { MindTunables } from './config.js'
 import {
   FORGET_TOOL_NAME,
@@ -30,8 +31,8 @@ import {
   worthRemembering,
   type RecallScope,
 } from './memory.js'
-import { LEGACY_SESSION, normalizeDocText } from './state.js'
-import { noteInteraction, applyNote, documentSourceOf, driftVoice, noteRigor, type PersonaNote } from './persona.js'
+import { LEGACY_SESSION } from './state.js'
+import { noteInteraction, applyNote, selfIntroSourceOf, driftVoice, noteRigor, type PersonaNote } from './persona.js'
 import { appendHistory, emotionsChanged, moodChanged } from './history.js'
 // `express`（表达层）整层已删（2026-12-01）：它只记"什么时候卡住过/刚搞定过"，
 // 唯一的读者是渲染层里的 `describeFlavor`（"可以松一口气"那种味道）。
@@ -243,10 +244,29 @@ function toRecord(raw: unknown): Record<string, unknown> | null {
 export function parseNote(raw: unknown): PersonaNote | null {
   const o = toRecord(raw)
   if (o === null) return null
-  const pick = (k: string): string | undefined => (typeof o[k] === 'string' ? (o[k] as string) : undefined)
   const note: PersonaNote = {}
-  const doc = pick('persona') ?? pick('selfPortrait')
-  if (doc !== undefined) note.persona = doc
+  const personaRaw = o['persona'] ?? o['selfPortrait']
+  if (typeof personaRaw === 'string') {
+    note.persona = personaRaw
+  } else if (personaRaw !== null && typeof personaRaw === 'object') {
+    const p = personaRaw as Record<string, unknown>
+    const fields = ['name', 'identity', 'relationship', 'origin', 'appearance'] as const
+    type PersonaPatch = NonNullable<Exclude<PersonaNote['persona'], string>>
+    const personaPatch: PersonaPatch = {}
+    for (const key of fields) {
+      if (typeof p[key] === 'string') personaPatch[key] = p[key] as string
+    }
+    const notesRaw = p['notes']
+    if (notesRaw !== null && typeof notesRaw === 'object') {
+      const n = notesRaw as Record<string, unknown>
+      const notes: NonNullable<PersonaPatch['notes']> = {}
+      for (const key of ['emotion', 'mood', 'character', 'voice'] as const) {
+        if (typeof n[key] === 'string') notes[key] = n[key] as string
+      }
+      if (Object.keys(notes).length > 0) personaPatch.notes = notes
+    }
+    if (Object.keys(personaPatch).length > 0) note.persona = personaPatch
+  }
   // 内核：对象形状（`{ name, values, why }`）。`boundaries` 不在这里认——
   // 那是安全底线，只有用户能改（`applyKernelNote` 也压根不读它）。
   const kernelRaw = toRecord(o['kernel'])
@@ -343,7 +363,11 @@ function locationOf(
  */
 function withSignals(state: MindState, signals: Signal[], now: number, t: MindTunables): MindState {
   if (signals.length === 0) return state
-  const { affect, pulses } = evolveAffect(state.affect, signals, now, t)
+  // 2026-12-28：信号先被另外三类调制（心境/性格/说话习惯），再进情感层。
+  const tuned = tuneSignals(state, signals)
+  const { affect: rawAffect, pulses } = evolveAffect(state.affect, tuned, now, t)
+  // 心境再向当下情绪靠一点；这一步用上了 情绪 + 性格 + 说话习惯。
+  const affect = coupleMood({ ...state, affect: rawAffect }).affect
   const records = affectHistory(state.affect, affect, now, sourceOfPulses(signals, pulses))
   const next: MindState = {
     ...state,
@@ -483,7 +507,7 @@ function onUserMessage(state: MindState, event: SessionEventLike, t: MindTunable
   )
 
   const has = (kind: Signal['kind']) => signals.some((s) => s.kind === kind)
-  const persona = noteInteraction(
+  const interacted = noteInteraction(
     { ...state.persona, relation: { ...state.persona.relation, lastSeenAt: event.time } },
     {
       thanks: has('user_thanks') || has('user_praise'),
@@ -498,6 +522,8 @@ function onUserMessage(state: MindState, event: SessionEventLike, t: MindTunable
     event.time,
     t,
   )
+  // 说话习惯的这次互动变化，还要向 性格/心境/情绪 的当前状态靠一点。
+  const persona = coupleVoice(interacted, state, event.time, t)
 
   const next: MindState = {
     ...state,
@@ -539,8 +565,8 @@ function onToolCall(state: MindState, event: SessionEventLike, opts: FoldOptions
   const note = parseNote(o['arguments'])
   if (!note) return { ...state, progress, folded: state.folded + 1, updatedAt: event.time }
 
-  // 人格文档与内核调整：**写在这里**。
-  // 思想层删掉之后 `inner_note` 只剩两件事——重写人格、调内核，两件都是人设的。
+  // 自我介绍 / 四类说明与内核调整：**写在这里**。
+  // 思想层删掉之后 `inner_note` 只剩两件事——改自我介绍与四类说明、调内核，两件都是人设的。
   //
   // 2026-12-02：这里原来有一道闸门（用户定的人格不许模型改），已经删掉。
   // 用户的原话是「人格用户初始化，然后后续大模型自己调整」——
@@ -548,13 +574,13 @@ function onToolCall(state: MindState, event: SessionEventLike, opts: FoldOptions
   //
   // 但**改人格是大事，要留痕**：它什么时候把自己改成了什么样，
   // 这条日志是将来唯一能回看的线索（面板只显示"最近一版"）。
-  if (note.persona !== undefined && normalizeDocText(note.persona) !== '') {
-    const was = documentSourceOf(state.persona)
-    const beforeChars = state.persona.document?.text.length ?? 0
-    const afterChars = normalizeDocText(note.persona).length
+  if (note.persona !== undefined) {
+    const was = selfIntroSourceOf(state.persona)
+    const beforeChars = JSON.stringify(state.persona.selfIntro ?? {}).length
+    const afterChars = JSON.stringify(note.persona).length
     const from =
       was === 'user' ? '原来那份是用户定的' : was === 'generated' ? '原来那份是生成的' : was === 'self' ? '原来那份是它自己写的' : '原来还没写过'
-    opts.note?.(`[人格] 它重写了自己的人格（${from}，${beforeChars} 字 → ${afterChars} 字）`)
+    opts.note?.(`[人格] 它改了自我介绍/四类说明（${from}，${beforeChars} 字 → ${afterChars} 字）`)
   }
   const persona = applyNote(state.persona, note, event.time, t)
 
@@ -741,6 +767,7 @@ function onTurnEnd(state: MindState, event: SessionEventLike, t: MindTunables): 
 
   // 较真这一根：回合收尾时才判得准（这一轮到底验没验、有没有空口说完成）。
   persona = noteRigor(persona, state.progress.verifiedThisTurn, state.progress.claimedDoneThisTurn, event.time, t)
+  persona = coupleVoice(persona, state, event.time, t)
   const rigorSource = state.progress.verifiedThisTurn
     ? '这一轮验过了'
     : state.progress.claimedDoneThisTurn
@@ -779,7 +806,8 @@ function onTurnEnd(state: MindState, event: SessionEventLike, t: MindTunables): 
     spokeUp: false,
   }
   const beforeCharacter = next.character
-  next.character = observeRound(beforeCharacter, round)
+  // 性格的证据仍然只来自这一轮行为；另外三类只调证据的权重（2026-12-28 耦合）。
+  next.character = observeRound(beforeCharacter, round, characterRateScale(next))
   next.history = appendHistory(
     next.history,
     characterHistory(beforeCharacter, next.character, event.time, characterSource(round)),

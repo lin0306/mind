@@ -159,7 +159,8 @@ test('接线：投影、人设段、实况段、工具、命令都挂上了', as
   // 于是 every event 都在一个缺字段的对象上折叠——那种错是静默的。
   // v6 加了记忆出处（`MemoryEntry.quote` / `orphaned`）。
   // v7（2026-12-22）：加了四类变化历史 `history`。
-  assert.equal(host.registry.get('mind').stateVersion, 7, 'v7 加了变化历史 history')
+  // v8（2026-12-28）：人格文档 → 自我介绍固定字段 + 四类说明。
+  assert.equal(host.registry.get('mind').stateVersion, 8, 'v8 加了自我介绍 + 四类说明')
   assert.equal(host.contexts.length, 1, '实况段注册一次')
   birth(host)
   assert.equal(host.sections.length, 1, '人设段按 agent 注册')
@@ -217,8 +218,9 @@ test('人设段：在系统提示词里，且记忆一个字都不进去（会�
   })
 
   const text = host.sections[0].text()
-  assert.match(text, /【我是谁】/)
-  // 没有 selfPortrait 时走规则兜底，输出是"我说话：…"而不是老的"说话习惯：偏短、温度适中"
+  // 2026-12-28：人格文档拆掉后不再有【我是谁】；没有自我介绍时，说话习惯也照样独立注入。
+  // 旧断言守的是"没文档才走说话兜底"，现在四类各自注入，这个断言按新结构改。
+  assert.match(text, /【说话习惯】/)
   assert.match(text, /我说话/)
   assert.ok(!text.includes('用户的工作区在 E 盘'), '记忆不能进系统提示词')
   assert.equal(host.sections[0].interpolate, false)
@@ -236,11 +238,8 @@ test('人设段：在系统提示词里，且记忆一个字都不进去（会�
 // 2026-11-29 重写：原来这条测的是「inner_note 折成思想」——思想层整个删了。
 // 同一个工具调用现在只剩两件正经事：写人格文档、记一条记忆。就测这两件。
 //
-// 2026-12-01 再改：参数名 `selfPortrait` → `persona`，字段 `persona.selfPortrait` → `persona.document`。
-// **原来的断言错在哪**：它断言的是"一段自述"，而现在写进去的是"一份人格文档"
-// （带 source 与 evidence，正文按小节组织、换行不再被压平）。
-// 旧断言只对"一句话"成立，对结构化文档不成立——所以这里同时补了"换行要保住"这一条，
-// 因为那正是这次改动要解决的第一个问题（旧 `applyNote` 会 `.replace(/\s+/g,' ')`）。
+// 2026-12-28 再改：人格文档拆成自我介绍固定字段 + 四类说明；本用例仍喂旧字符串，
+// 守的是"旧日志里的 `inner_note.persona` 不丢"，迁移后「我怎么说话」落在 voice 类说明。
 test('inner_note：人格进人设、记住的进记忆，两样都不进注入正文', async () => {
   const host = makeHost()
   await apply(host.ctx, { memoryEnabled: true, debugLog: false })
@@ -262,11 +261,8 @@ test('inner_note：人格进人设、记住的进记忆，两样都不进注入�
   })
 
   const state = host.states.get(session.id)
-  // ① 人格落在人设里，正文**多行保持原样**（压平过一次的话这条会挂）
-  assert.equal(state.persona.document?.text, DOC)
-  assert.ok(state.persona.document?.text.includes('\n'), '换行必须保住——人格靠小节分结构')
-  // 它自己写的那份，来源标 self
-  assert.equal(state.persona.document?.source, 'self')
+  // ① 旧字符串按小节迁移；「我怎么说话」进 voice 类说明，原文不丢
+  assert.match(state.persona.categoryNotes.voice, /开口就说结论/)
   // ② 记忆落在记忆表里，并且归这一段
   assert.equal(state.memory.entries.length, 1)
   assert.equal(state.memory.entries[0].text, '这个项目的测试要跑全量')
@@ -349,7 +345,9 @@ test('人设内核文件：首次运行生成模板，写进去的内核能进�
   const { session } = birth(host, 's-persona')
 
   const text = host.sections[0].text()
-  assert.match(text, /自称：小和/)
+  // 2026-12-28：名字从 `自称：` 进了自我介绍的固定字段——旧断言守的行不再存在。
+  assert.match(text, /【自我介绍】/)
+  assert.match(text, /名字：小和/)
   assert.match(text, /诚实/)
   assert.match(text, /不做破坏性操作/)
   assert.ok(host.states.get(session.id).persona.kernel.boundaries.includes('不做破坏性操作'))
