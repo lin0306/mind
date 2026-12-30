@@ -2981,12 +2981,12 @@ function Spinner(props: { size?: number; tone?: 'onKnob' } = {}): unknown {
  * 两者生命周期完全不同：配置改了就定死，人格会随经历演化。所以它有自己的读写路由
  * （`persona.get` / `persona.update`），不走 `settings.update`。
  *
- * ## 三条行为约定
+ * ## 行为约定（2026-12-30 用户改）
  *
- * 1. **保存前不动任何东西**——草稿只活在这个组件里，点保存才写档案。
- * 2. **写盘失败要说出来**：`ok:false` 就红字报，绝不写个"已保存"糊过去。
- * 3. **空着不给存**：人格不能是空的。真要清掉它有个明确的入口（`/mind reset-archive`），
- *    不该是"把文本框删空然后保存"——那太容易误操作了。
+ * 1. **没有保存按钮**：输入框失焦时自动保存，不留“丢弃改动 / 保存”两件套。
+ * 2. **没有撤销**：改错了直接改回去；不提供回滚草稿。
+ * 3. **写盘失败要说出来**：`ok:false` 就红字报，绝不写个“已保存”糊过去。
+ * 4. **空着不给存**：自我介绍不能全空；真要清掉它用 `/mind reset-archive`。
  */
 function PersonaBlock(props: { snapshot: SettingsSnapshot | null }): unknown {
   type Fields = {
@@ -3010,21 +3010,23 @@ function PersonaBlock(props: { snapshot: SettingsSnapshot | null }): unknown {
   const [fields, setFields] = react.useState<Fields>(emptyFields)
   const [loaded, setLoaded] = react.useState<boolean>(false)
   const [note, setNote] = react.useState<SettingsNote | null>(null)
-  const [busy, setBusy] = react.useState<boolean>(false)
+  const fieldsRef = react.useRef<Fields>(emptyFields())
+  const savedRef = react.useRef<Fields>(emptyFields())
+  const savingRef = react.useRef<boolean>(false)
+  const queuedRef = react.useRef<Fields | null>(null)
 
   const payload = props.snapshot?.persona
-  const serverFields = fieldsOf(payload)
 
   // 首次拿到数据时灌一次草稿。之后**不跟着服务端刷新**——否则用户正在打字时被覆盖。
   react.useEffect(() => {
     if (loaded || payload === undefined) return
-    setFields(fieldsOf(payload))
+    const next = fieldsOf(payload)
+    fieldsRef.current = next
+    savedRef.current = next
+    setFields(next)
     setLoaded(true)
   }, [payload, loaded])
 
-  const dirty =
-    loaded &&
-    (Object.keys(serverFields) as (keyof Fields)[]).some((key) => fields[key] !== serverFields[key])
   const sourceLabel =
     payload === undefined || payload.selfIntro === null
       ? '还没有'
@@ -3034,23 +3036,56 @@ function PersonaBlock(props: { snapshot: SettingsSnapshot | null }): unknown {
           ? '初始化生成的'
           : '它自己写的'
 
-  const save = (): void => {
-    if (busy || !dirty) return
-    if (Object.values(fields).every((value) => value.trim() === '')) {
+  const same = (a: Fields, b: Fields): boolean =>
+    (Object.keys(a) as (keyof Fields)[]).every((key) => a[key] === b[key])
+
+  const saveNow = (snapshot: Fields): void => {
+    if (savingRef.current) {
+      queuedRef.current = snapshot
+      return
+    }
+    if (same(snapshot, savedRef.current)) return
+    if (Object.values(snapshot).every((value) => value.trim() === '')) {
       setNote({ kind: 'bad', text: '自我介绍不能全是空的。真要把它整个清掉，用 `/mind reset-archive`。' })
       return
     }
-    setBusy(true)
+    savingRef.current = true
     setNote(null)
-    void callSettings('persona.update', { fields })
+    void callSettings('persona.update', { fields: snapshot })
       .then((next) => {
-        setFields(fieldsOf(next.persona))
-        setNote({ kind: 'ok', text: '已写进档案，下一个事件起生效（不用换会话）。' })
+        const accepted = fieldsOf(next.persona)
+        savedRef.current = accepted
+        // 保存期间用户又改了：别拿服务端回包覆盖他正在写的内容。
+        if (same(fieldsRef.current, snapshot)) {
+          fieldsRef.current = accepted
+          setFields(accepted)
+        }
+        setNote({ kind: 'ok', text: '已保存。' })
       })
       .catch((error: unknown) => {
         setNote({ kind: 'bad', text: `没存上：${describeSettingsError(error)}` })
       })
-      .finally(() => setBusy(false))
+      .finally(() => {
+        savingRef.current = false
+        const queued = queuedRef.current
+        queuedRef.current = null
+        if (queued !== null) saveNow(queued)
+      })
+  }
+
+  const blur = (key: keyof Fields, event: unknown): void => {
+    const value = inputTextOf(event)
+    const next = { ...fieldsRef.current, [key]: value }
+    fieldsRef.current = next
+    setFields(next)
+    saveNow(next)
+  }
+
+  const updateField = (key: keyof Fields, event: unknown): void => {
+    const next = { ...fieldsRef.current, [key]: inputTextOf(event) }
+    fieldsRef.current = next
+    setFields(next)
+    if (note !== null) setNote(null)
   }
 
   return h(
@@ -3102,16 +3137,14 @@ function PersonaBlock(props: { snapshot: SettingsSnapshot | null }): unknown {
             value: fields[key as keyof Fields],
             spellcheck: false,
             placeholder,
-            onInput: (event: unknown) =>
-              setFields({ ...fields, [key]: inputTextOf(event) }),
-            onChange: (event: unknown) =>
-              setFields({ ...fields, [key]: inputTextOf(event) }),
+            onBlur: (event: unknown) => blur(key as keyof Fields, event),
+            onInput: (event: unknown) => updateField(key as keyof Fields, event),
+            onChange: (event: unknown) => updateField(key as keyof Fields, event),
           }),
         ),
       ),
     ),
-    // 按钮靠右：**主动作在最右**（保存），破坏性的在它左边。这是设置面板的通用习惯，
-    // 也让人不会手滑——左右两侧的顺序和"读→改→存"的视线方向一致。
+    // 没有保存/丢弃按钮：失焦自动保存，改错了直接改回去（没有撤销）。
     h(
       'div',
       { key: 'bar', style: S.setBarRight },
@@ -3129,31 +3162,6 @@ function PersonaBlock(props: { snapshot: SettingsSnapshot | null }): unknown {
             },
             note.text,
           ),
-      h(
-        'button',
-        {
-          key: 'reload',
-          type: 'button',
-          style: Object.assign({}, S.setBtn, S.setBtnGhost),
-          disabled: busy || !dirty,
-          onClick: () => {
-            setFields(serverFields)
-            setNote({ kind: 'warn', text: '已丢弃还没保存的改动。' })
-          },
-        },
-        '丢弃改动',
-      ),
-      h(
-        'button',
-        {
-          key: 'save',
-          type: 'button',
-          style: Object.assign({}, S.setBtn, busy || !dirty ? { opacity: 0.55 } : {}),
-          disabled: busy || !dirty,
-          onClick: () => save(),
-        },
-        busy ? '保存中……' : dirty ? '保存' : '保存',
-      ),
     ),
     h(
       'div',
@@ -3167,7 +3175,7 @@ function PersonaBlock(props: { snapshot: SettingsSnapshot | null }): unknown {
 function tensionTextOf(t: 'tight' | 'normal' | 'loose' | undefined): string {
   if (t === 'tight') return '紧一点：短句、不寒暄、拿不准的标出来'
   if (t === 'loose') return '松一点：可以多给一句为什么，该下判断就下'
-  return '正常：照人格文档说，没有额外加减'
+  return '正常：照四类说明说，没有额外加减'
 }
 
 /** 一个时间戳 → "3 天前"这种。0 表示没有。 */
