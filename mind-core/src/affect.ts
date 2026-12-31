@@ -23,6 +23,8 @@ const SECONDARY_GAIN = 0.6
 
 /** 一个信号点亮哪个词：取该信号的主要词条。 */
 export function wordForSignal(signal: Signal): EmotionWord | undefined {
+  // 第一人称自述直接点名一个词，不走信号→词表的固定映射。
+  if (signal.emotion !== undefined) return wordOf(signal.emotion)
   const words = SIGNAL_INDEX.get(signal.kind)
   if (!words || words.length === 0) return undefined
   return wordOf(words[0] as string)
@@ -59,7 +61,13 @@ export function evolveAffect(
     current = regressVector(current, affect.baseline, signal.at - clock, t.halfLifeMin * MIN)
     clock = signal.at
 
-    const matched = wordsForSignal(SIGNAL_INDEX, signal.kind)
+    const matched =
+      signal.emotion !== undefined
+        ? (() => {
+            const word = wordOf(signal.emotion)
+            return word === undefined ? [] : [word]
+          })()
+        : wordsForSignal(SIGNAL_INDEX, signal.kind)
     if (matched.length === 0) continue
 
     // 一个信号可以同时点亮"主要情绪 + 若干次要情绪"：这才有多情绪并存的样子。

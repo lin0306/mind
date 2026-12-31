@@ -25,6 +25,10 @@ import {
   KIND_LABEL,
   LEGACY_SESSION,
   RECALL_TOOL_NAME,
+  SELF_REPORT_INTENSITIES,
+  SELF_REPORT_MOODS,
+  SELF_REPORT_VOICES,
+  allWords,
   findEntries,
   recall,
   speakEntry,
@@ -50,7 +54,7 @@ export const RECALL_TOOL = RECALL_TOOL_NAME
 export function innerNoteTool(): ToolSpec {
   return {
     name: INNER_NOTE_TOOL,
-    description: ['写下你自己的两件事之一：改自我介绍与四类说明（persona），或者记一条记忆（remember）。', INNER_NOTE_GUIDE].join('\n'),
+    description: ['写下你自己的三件事之一：改自我介绍与四类说明（persona）、第一人称自述（feel）、记一条记忆（remember）。', INNER_NOTE_GUIDE].join('\n'),
     parameters: {
       type: 'object',
       additionalProperties: false,
@@ -84,6 +88,40 @@ export function innerNoteTool(): ToolSpec {
                 character: { type: 'string', description: '性格类的说明：怎么想事、喜欢、矛盾。' },
                 voice: { type: 'string', description: '说话习惯的说明：怎么说话、不用哪些词。' },
               },
+            },
+          },
+        },
+        feel: {
+          type: 'object',
+          additionalProperties: false,
+          description:
+            '第一人称自述（可空）：此刻是什么感受、这段底色往哪偏、说话习惯想往哪变。' +
+            '只在真的有感受或变化时写；不是每轮打分。不填数字，不改性格。\n' +
+            '情绪词只能从词表里选：' + allWords().join('、') + '。\n' +
+            '它和监听层并存：监听层观察事件，这一条是你自己说出来的。',
+          properties: {
+            emotions: {
+              type: 'string',
+              description: '1–3 个情绪词，用顿号或逗号分开；只从词表里选。例如：挫败、烦躁。',
+            },
+            intensity: {
+              type: 'string',
+              enum: [...SELF_REPORT_INTENSITIES],
+              description: '这次感受有多重：轻 / 中 / 重。不填按中。',
+            },
+            mood: {
+              type: 'string',
+              enum: [...SELF_REPORT_MOODS],
+              description: '这一段底色往哪偏；只选一个方向，不写就不改。',
+            },
+            voice: {
+              type: 'string',
+              enum: [...SELF_REPORT_VOICES],
+              description: '说话习惯想往哪变；只选一个方向，不写就不改。较真/认错仍由行为推。',
+            },
+            why: {
+              type: 'string',
+              description: '为什么有这种感受/变化；给将来回看用。',
             },
           },
         },

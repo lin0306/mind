@@ -17,7 +17,14 @@ import { clamp, follow } from './dynamics.js'
 import { wordForSignal } from './affect.js'
 import { nudgeVoice } from './persona.js'
 import type { MindTunables } from './config.js'
-import type { MindState, PersonaState, Signal } from './types.js'
+import type {
+  AffectState,
+  MindState,
+  PersonaState,
+  SelfReportMood,
+  SelfReportVoice,
+  Signal,
+} from './types.js'
 
 /**
  * 事件信号进入情绪前的增益。只动**与当前效价同向/反向**的那部分：
@@ -45,6 +52,8 @@ export function signalGain(state: MindState, signal: Signal): number {
 export function tuneSignals(state: MindState, signals: readonly Signal[]): Signal[] {
   if (signals.length === 0) return []
   return signals.map((signal) => {
+    // 第一人称自述是它自己的话，不再被外部状态二次打折；它仍然会进后面的耦合。
+    if (signal.kind === 'self_report') return signal
     const gain = signalGain(state, signal)
     if (gain === 1) return signal
     return { ...signal, weight: clamp(signal.weight * gain, 0, 1) }
@@ -125,4 +134,56 @@ export function characterRateScale(state: MindState): number {
   const emotionDev = state.affect.current.valence - base
   const voiceDev = state.persona.voice.warmth - 0.5
   return clamp(1 + 0.25 * moodDev + 0.2 * emotionDev + 0.1 * voiceDev, 0.5, 1.5)
+}
+
+const MOOD_INTENT: Record<SelfReportMood, { axis: 'valence' | 'arousal' | 'dominance'; direction: 1 | -1 }> = {
+  偏低: { axis: 'valence', direction: -1 },
+  偏高: { axis: 'valence', direction: 1 },
+  绷着: { axis: 'arousal', direction: 1 },
+  松: { axis: 'arousal', direction: -1 },
+  没底: { axis: 'dominance', direction: -1 },
+  有底: { axis: 'dominance', direction: 1 },
+}
+
+/** 第一人称心境自述：只说一个方向，走一小步；不填数。 */
+export function nudgeMoodForSelfReport(
+  affect: AffectState,
+  mood: SelfReportMood,
+  t: MindTunables,
+): AffectState {
+  const intent = MOOD_INTENT[mood]
+  const step = t.selfReportMoodStep
+  const next = { ...affect.mood }
+  if (intent.axis === 'valence') {
+    next.valence = clamp(next.valence + intent.direction * step, -1, 1)
+  } else if (intent.axis === 'arousal') {
+    next.arousal = clamp(next.arousal + intent.direction * step, 0, 1)
+  } else {
+    next.dominance = clamp(next.dominance + intent.direction * step, 0, 1)
+  }
+  return { ...affect, mood: next }
+}
+
+const VOICE_INTENT: Record<SelfReportVoice, { axis: 'brevity' | 'warmth' | 'directness' | 'initiative'; direction: 1 | -1 }> = {
+  更短: { axis: 'brevity', direction: 1 },
+  更展开: { axis: 'brevity', direction: -1 },
+  更暖: { axis: 'warmth', direction: 1 },
+  更冷: { axis: 'warmth', direction: -1 },
+  更直给: { axis: 'directness', direction: 1 },
+  更铺垫: { axis: 'directness', direction: -1 },
+  更主动: { axis: 'initiative', direction: 1 },
+  更收着: { axis: 'initiative', direction: -1 },
+}
+
+/** 第一人称说话习惯自述：只允许往四个语气轴走一小步；较真/认错不在这里。 */
+export function nudgeVoiceForSelfReport(
+  persona: PersonaState,
+  voice: SelfReportVoice,
+  at: number,
+  t: MindTunables,
+): PersonaState {
+  const intent = VOICE_INTENT[voice]
+  const target = { ...persona.voice }
+  target[intent.axis] = target[intent.axis] + intent.direction * t.selfReportVoiceStep
+  return nudgeVoice(persona, target, 1, at, t)
 }

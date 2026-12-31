@@ -34,6 +34,8 @@ export type SignalKind =
   | 'user_repeat' // 用户重复说过的话
   | 'user_interrupt' // 用户打断
   | 'user_question' // 用户在追问
+  // 它自己的第一人称自述（来自 inner_note.feel；不是外部事件）
+  | 'self_report'
   // 处境侧
   | 'own_fault' // 错在自己
   | 'ambiguity' // 需求含糊
@@ -45,10 +47,51 @@ export type SignalKind =
 export interface Signal {
   kind: SignalKind
   weight: number
+  /**
+   * `self_report` 专用：直接点名一个词表里的情绪词。
+   *
+   * 其他信号仍由词表按 `kind` 找词；自述没有外部信号可查，只能由它自己说出感受。
+   * 只接受词表里的词——不认自由文本、不认自造情绪词。
+   */
+  emotion?: string
   /** 触发缘由，只给 `/mind why` 和调试看，不进提示词正文。 */
   because: string
   /** 毫秒时间戳，来自会话事件的 time。 */
   at: number
+}
+
+export const SELF_REPORT_INTENSITIES = ['轻', '中', '重'] as const
+export type SelfReportIntensity = (typeof SELF_REPORT_INTENSITIES)[number]
+
+/** 自述心境只能选一个方向；不写就不改心境。 */
+export const SELF_REPORT_MOODS = ['偏低', '偏高', '绷着', '松', '没底', '有底'] as const
+export type SelfReportMood = (typeof SELF_REPORT_MOODS)[number]
+
+/** 自述说话习惯只允许语气轴；较真/认错仍由行为证据推。 */
+export const SELF_REPORT_VOICES = [
+  '更短',
+  '更展开',
+  '更暖',
+  '更冷',
+  '更直给',
+  '更铺垫',
+  '更主动',
+  '更收着',
+] as const
+export type SelfReportVoice = (typeof SELF_REPORT_VOICES)[number]
+
+/**
+ * 模型的第一人称自述（inner_note.feel）。
+ *
+ * 它不说数字，也不改性格：只说自己此刻是什么感受、这段底色往哪偏、说话习惯想往哪变。
+ * 内核把它当作**一条可回放的日志**，按词表、单次上限和四类耦合折算成状态。
+ */
+export interface SelfReport {
+  emotions?: string[]
+  intensity?: SelfReportIntensity
+  mood?: SelfReportMood
+  voice?: SelfReportVoice
+  why?: string
 }
 
 /** 具名情绪的一条痕迹。同一时刻**允许多种情绪并存**。 */

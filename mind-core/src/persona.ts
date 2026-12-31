@@ -15,7 +15,7 @@
 
 import type { MindTunables } from './config.js'
 import { legacyProfileFromDoc, normalizeDocText } from './state.js'
-import type { CategoryNotes, PersonaDoc, PersonaState, SelfIntro, VoiceState } from './types.js'
+import type { CategoryNotes, PersonaDoc, PersonaState, SelfIntro, SelfReport, VoiceState } from './types.js'
 
 /** 说话习惯的允许区间（相对初始 0.5 的 ±limit）。 */
 function voiceBounds(limit: number): { lo: number; hi: number } {
@@ -268,6 +268,8 @@ export interface PersonaNote {
    * `name` 是旧日志的兼容位：新工具把名字放在 `persona.name`。
    */
   kernel?: { name?: string; values?: Record<string, number>; why?: string }
+  /** 第一人称自述：此刻的感受、心境、说话习惯想往哪变。 */
+  feel?: SelfReport
 }
 
 /** `applyNote` 的结果：新状态 + 一句要递出去的话（有没有写成）。 */

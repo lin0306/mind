@@ -32,6 +32,14 @@ export interface MindTunables {
   pulseKeep: number
   /** 低于这个强度的情绪痕迹就被丢掉。 */
   emotionFloor: number
+  /** 第一人称自述：一条 inner_note.feel 最多收几个情绪词（多出来的忽略）。 */
+  selfReportMaxEmotions: number
+  /** 第一人称自述的情绪基准强度；轻/中/重按 0.6/1/1.4 缩放。 */
+  selfReportStrength: number
+  /** 第一人称自述的心境：每说一个方向，心境走多少。 */
+  selfReportMoodStep: number
+  /** 第一人称自述的说话习惯：每说一个方向，对应语气轴走多少。 */
+  selfReportVoiceStep: number
   /**
    * 性情基线漂移的半衰期（**天**）。
    *
@@ -147,6 +155,10 @@ export const DEFAULT_TUNABLES: MindTunables = {
   eventMaxStrength: 0.25,
   pulseKeep: 12,
   emotionFloor: 0.02,
+  selfReportMaxEmotions: 3,
+  selfReportStrength: 0.18,
+  selfReportMoodStep: 0.12,
+  selfReportVoiceStep: 0.01,
   baselineHalfLifeDays: 30,
   baselineDriftLimit: 0.25,
 

@@ -15,8 +15,16 @@
 
 import { appraise, type Observation, type TurnEndReasonKind } from './appraise.js'
 import { driftBaseline, evolveAffect, tickAffect } from './affect.js'
-import { characterRateScale, coupleMood, coupleVoice, tuneSignals } from './coupling.js'
+import {
+  characterRateScale,
+  coupleMood,
+  coupleVoice,
+  nudgeMoodForSelfReport,
+  nudgeVoiceForSelfReport,
+  tuneSignals,
+} from './coupling.js'
 import type { MindTunables } from './config.js'
+import { wordOf } from './lexicon.js'
 import {
   FORGET_TOOL_NAME,
   IMPORTANCE_BY_KIND,
@@ -34,6 +42,12 @@ import {
 import { LEGACY_SESSION } from './state.js'
 import { noteInteraction, applyNote, selfIntroSourceOf, driftVoice, noteRigor, type PersonaNote } from './persona.js'
 import { appendHistory, emotionsChanged, moodChanged } from './history.js'
+import {
+  SELF_REPORT_INTENSITIES,
+  SELF_REPORT_MOODS,
+  SELF_REPORT_VOICES,
+  type SelfReport,
+} from './types.js'
 // `express`（表达层）整层已删（2026-12-01）：它只记"什么时候卡住过/刚搞定过"，
 // 唯一的读者是渲染层里的 `describeFlavor`（"可以松一口气"那种味道）。
 // 而那个效果依赖提示词里出现情绪描述，正是本轮改掉的无效信息。
@@ -267,6 +281,37 @@ export function parseNote(raw: unknown): PersonaNote | null {
     }
     if (Object.keys(personaPatch).length > 0) note.persona = personaPatch
   }
+  // 第一人称自述（2026-12-31）：只收词表里的情绪词、有限的几个方向、以及为什么。
+  const feelRaw = toRecord(o['feel'])
+  if (feelRaw !== null) {
+    const emotionRaw = feelRaw['emotions']
+    const rawWords =
+      typeof emotionRaw === 'string'
+        ? emotionRaw.split(/[\s、,，;；]+/)
+        : Array.isArray(emotionRaw)
+          ? emotionRaw.filter((item): item is string => typeof item === 'string')
+          : []
+    const emotions = rawWords.map((item) => item.trim()).filter((item) => item !== '')
+    const intensityRaw = typeof feelRaw['intensity'] === 'string' ? feelRaw['intensity'] : ''
+    const moodRaw = typeof feelRaw['mood'] === 'string' ? feelRaw['mood'] : ''
+    const voiceRaw = typeof feelRaw['voice'] === 'string' ? feelRaw['voice'] : ''
+    const whyRaw = typeof feelRaw['why'] === 'string' ? feelRaw['why'].trim() : ''
+    const feel: SelfReport = {}
+    if (emotions.length > 0) feel.emotions = emotions
+    if ((SELF_REPORT_INTENSITIES as readonly string[]).includes(intensityRaw)) {
+      feel.intensity = intensityRaw as NonNullable<SelfReport['intensity']>
+    }
+    if ((SELF_REPORT_MOODS as readonly string[]).includes(moodRaw)) {
+      feel.mood = moodRaw as NonNullable<SelfReport['mood']>
+    }
+    if ((SELF_REPORT_VOICES as readonly string[]).includes(voiceRaw)) {
+      feel.voice = voiceRaw as NonNullable<SelfReport['voice']>
+    }
+    if (whyRaw !== '') feel.why = whyRaw
+    if (feel.emotions !== undefined || feel.mood !== undefined || feel.voice !== undefined) {
+      note.feel = feel
+    }
+  }
   // 内核：对象形状（`{ name, values, why }`）。`boundaries` 不在这里认——
   // 那是安全底线，只有用户能改（`applyKernelNote` 也压根不读它）。
   const kernelRaw = toRecord(o['kernel'])
@@ -393,6 +438,64 @@ function tickOnly(state: MindState, now: number, t: MindTunables): MindState {
     folded: state.folded + 1,
     updatedAt: now,
   }
+}
+
+/**
+ * 第一人称自述：它自己说「我现在是什么感受、这段底色往哪偏、说话习惯想往哪变」。
+ *
+ * 2026-12-31 用户要求：**监听是旁观，模型才是当事人**。监听层继续看事件；
+ * 这一路只收它主动交上来的自述，且：
+ *  · 情绪词必须来自词表；心境/说话习惯只能选有限方向，不直接填数字；
+ *  · 单次强度/步长有配置上限；
+ *  · 性格不碰——自评不能当行为证据。
+ */
+function applySelfReport(state: MindState, report: SelfReport, at: number, t: MindTunables): MindState {
+  const why = (report.why ?? '').trim().slice(0, 200)
+  const source = why === '' ? '它自己说的' : `它自己说的：${why}`
+  const level = report.intensity === '轻' ? 0.6 : report.intensity === '重' ? 1.4 : 1
+  const words = (report.emotions ?? [])
+    .map((word) => wordOf(word))
+    .filter((word): word is NonNullable<typeof word> => word !== undefined)
+    .slice(0, Math.max(0, t.selfReportMaxEmotions))
+  const signals: Signal[] = words.map((word) => ({
+    kind: 'self_report',
+    weight: Math.min(t.selfReportStrength * level, 1),
+    because: source,
+    at,
+    emotion: word.word,
+  }))
+
+  let next = state
+  const advanced = signals.length > 0
+  if (advanced) next = withSignals(next, signals, at, t)
+
+  if (report.mood !== undefined) {
+    // 没有情绪自述时也要让时间先走一格，心境才不会带着旧时钟被硬拧。
+    if (!advanced) next = tickOnly(next, at, t)
+    const before = next.affect
+    const after = nudgeMoodForSelfReport(before, report.mood, t)
+    if (after !== before) {
+      next = {
+        ...next,
+        affect: after,
+        history: appendHistory(next.history, affectHistory(before, after, at, source), t),
+      }
+    }
+  }
+
+  if (report.voice !== undefined) {
+    const before = next.persona.voice
+    const persona = nudgeVoiceForSelfReport(next.persona, report.voice, at, t)
+    if (persona !== next.persona) {
+      next = {
+        ...next,
+        persona,
+        history: appendHistory(next.history, voiceHistory(before, persona.voice, at, source), t),
+      }
+    }
+  }
+
+  return next
 }
 
 // ─────────────────────────────────────────────────────────
@@ -582,11 +685,16 @@ function onToolCall(state: MindState, event: SessionEventLike, opts: FoldOptions
       was === 'user' ? '原来那份是用户定的' : was === 'generated' ? '原来那份是生成的' : was === 'self' ? '原来那份是它自己写的' : '原来还没写过'
     opts.note?.(`[人格] 它改了自我介绍/四类说明（${from}，${beforeChars} 字 → ${afterChars} 字）`)
   }
-  const persona = applyNote(state.persona, note, event.time, t)
+  let next: MindState = {
+    ...state,
+    persona: applyNote(state.persona, note, event.time, t),
+  }
+  if (note.feel !== undefined) {
+    next = applySelfReport(next, note.feel, event.time, t)
+  }
 
   return {
-    ...state,
-    persona,
+    ...next,
     progress: { ...progress, notesThisTurn: progress.notesThisTurn + 1 },
     folded: state.folded + 1,
     updatedAt: event.time,
