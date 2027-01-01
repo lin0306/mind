@@ -1201,7 +1201,7 @@ function MindPage(props: { sessionId?: string; ctx?: ClientCtx }): unknown {
     // 四类各自一张卡：心境、情绪不再挤在「此刻」里；性格、说话习惯也不再挤在「人设」里。
     const moodCard = h(
       'section',
-      { key: 'mood', style: { ...S.card, marginTop: 0 } },
+      { key: 'mood', style: { ...S.card, marginTop: 0, ...S.masonryCard } },
       h('h2', { key: 'h', style: S.cardTitle }, '心境', h(Tip, { key: 'tip', lines: TIP_MOOD })),
       view.mood === undefined
         ? h('p', { key: 'stale', style: S.hint }, STALE_HOST)
@@ -1253,7 +1253,7 @@ function MindPage(props: { sessionId?: string; ctx?: ClientCtx }): unknown {
     )
     const emotionCard = h(
       'section',
-      { key: 'emotion', style: { ...S.card, marginTop: 0 } },
+      { key: 'emotion', style: { ...S.card, marginTop: 0, ...S.masonryCard } },
       h(
         'h2',
         { key: 'h', style: S.cardTitle },
@@ -1323,7 +1323,7 @@ function MindPage(props: { sessionId?: string; ctx?: ClientCtx }): unknown {
     // ── 性格与说话习惯各自一张卡 ──
     const characterCard = h(
       'section',
-      { key: 'character', style: { ...S.card, marginTop: 0 } },
+      { key: 'character', style: { ...S.card, marginTop: 0, ...S.masonryCard } },
       h('h2', { key: 'h', style: S.cardTitle }, '性格', h(Tip, { key: 'tip', lines: TIP_CHARACTER })),
       // 人格五维：**从行为算出来的**，不是它自己说的。
       (view.character ?? []).length === 0
@@ -1369,7 +1369,7 @@ function MindPage(props: { sessionId?: string; ctx?: ClientCtx }): unknown {
     )
     const voiceCard = h(
       'section',
-      { key: 'voice', style: { ...S.card, marginTop: 0 } },
+      { key: 'voice', style: { ...S.card, marginTop: 0, ...S.masonryCard } },
       h(
         'h2',
         { key: 'h', style: S.cardTitle },
@@ -1418,7 +1418,7 @@ function MindPage(props: { sessionId?: string; ctx?: ClientCtx }): unknown {
     // 一长串文字把"数据"和"文字"混在一张卡里。
     const kernelCard = h(
       'section',
-      { key: 'kernel', style: { ...S.card, marginTop: 0 } },
+      { key: 'kernel', style: { ...S.card, marginTop: 0, ...S.masonryCard } },
       h('h2', { key: 'h', style: S.cardTitle }, '内核'),
       kernelLines.length === 0
         ? h('p', { key: 'none', style: S.sub }, '还没有内核记录。')
@@ -1435,7 +1435,7 @@ function MindPage(props: { sessionId?: string; ctx?: ClientCtx }): unknown {
     )
     const whoCard = h(
       'section',
-      { key: 'who', style: { ...S.card, marginTop: 0 } },
+      { key: 'who', style: { ...S.card, marginTop: 0, ...S.masonryCard } },
       h('h2', { key: 'h', style: S.cardTitle }, '自我介绍'),
       introRows.length === 0
         ? h(
@@ -1695,13 +1695,15 @@ function MindPage(props: { sessionId?: string; ctx?: ClientCtx }): unknown {
         ? historyGrid
         : h(
             'div',
-            { key: 'grid', style: S.chartGrid },
+            { key: 'grid', style: S.masonry },
+            // 顺序按“两列瀑布流”的断列点排：心境/情绪在首排，性格/说话习惯在第二排；
+            // 多列的列高正好能把内核/自我介绍留在左列。
             moodCard,
-            emotionCard,
             characterCard,
-            voiceCard,
             kernelCard,
             whoCard,
+            emotionCard,
+            voiceCard,
           ),
     )
 
@@ -2077,6 +2079,24 @@ const S: Record<string, Record<string, unknown>> = {
     gap: '12px',
     marginTop: 0,
     alignItems: 'start',
+  },
+  /**
+   * 当前值的瀑布流：按列流，卡片各自保持完整高度，短卡下面不会被长卡撑出空洞。
+   * 不用 CSS Grid 的 masonry（浏览器支持不稳），用多列布局；窄窗口自动折成一列。
+   */
+  masonry: {
+    columnWidth: '300px',
+    columnGap: '12px',
+    columnFill: 'balance',
+    marginTop: 0,
+  },
+  masonryCard: {
+    display: 'inline-block',
+    width: '100%',
+    boxSizing: 'border-box',
+    verticalAlign: 'top',
+    breakInside: 'avoid',
+    marginBottom: '12px',
   },
   hint: { margin: '12px 0 0', fontSize: '12px', opacity: 0.55 },
   list: { margin: 0, paddingLeft: '18px', display: 'grid', gap: '5px' },

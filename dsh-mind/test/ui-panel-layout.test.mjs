@@ -45,9 +45,9 @@ test('人设的另外两项各自成卡：内核、自我介绍', () => {
   assert.match(source, /const isKernelLine = \(line: string\): boolean => line\.startsWith\('内核'\) \|\| line\.startsWith\('硬边界'\)/)
   assert.match(source, /const kernelLines = personaLines\.filter\(isKernelLine\)/)
   // 两张新卡各有自己的标题
-  assert.match(source, /key: 'kernel', style: \{ \.\.\.S\.card, marginTop: 0 \}/, '没有内核卡')
+  assert.match(source, /key: 'kernel', style: \{ \.\.\.S\.card, marginTop: 0(?:, \.\.\.S\.masonryCard)? \}/, '没有内核卡')
   assert.match(source, /h\('h2', \{ key: 'h', style: S\.cardTitle \}, '内核'\)/, '内核卡没标题')
-  assert.match(source, /key: 'who', style: \{ \.\.\.S\.card, marginTop: 0 \}/, '没有自我介绍卡')
+  assert.match(source, /key: 'who', style: \{ \.\.\.S\.card, marginTop: 0(?:, \.\.\.S\.masonryCard)? \}/, '没有自我介绍卡')
   assert.match(source, /h\('h2', \{ key: 'h', style: S\.cardTitle \}, '自我介绍'\)/, '自我介绍卡没标题')
   // 标题已是「内核」，行首的「内核：」去掉（别的行照原样）
   assert.match(source, /line\.startsWith\('内核：'\) \? line\.slice\('内核：'\.length\) : line/)
@@ -63,10 +63,13 @@ test('人设卡不再抱着「自我介绍」的文档正文', () => {
   assert.ok(!/style: S\.doc/.test(who), '自我介绍卡还在用旧文档 pre')
 })
 
-test('六张卡同在一个两列网格里', () => {
+test('六张卡同在一个瀑布流里', () => {
   assert.match(
     source,
-    /S\.chartGrid \},\s*moodCard,\s*emotionCard,\s*characterCard,\s*voiceCard,\s*kernelCard,\s*whoCard/,
-    '网格没有六张卡（心境/情绪/性格/说话习惯/内核/自我介绍）',
+    /S\.masonry \},[\s\S]*?moodCard,\s*characterCard,\s*kernelCard,\s*whoCard,\s*emotionCard,\s*voiceCard/,
+    '瀑布流没有六张卡（心境/情绪/性格/说话习惯/内核/自我介绍）',
   )
+  assert.match(source, /columnWidth: '300px'/, '瀑布流没有设置响应式列宽')
+  assert.match(source, /breakInside: 'avoid'/, '卡片没有防止被拆到两列')
+  assert.match(source, /\.\.\.S\.masonryCard/, '当前六张卡没有接瀑布流卡片样式')
 })
