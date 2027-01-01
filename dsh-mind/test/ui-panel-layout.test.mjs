@@ -1,14 +1,9 @@
 /**
- * 心念页「人设」tab 的卡片布局（2026-12-18 用户要求）。
+ * 心念页的卡片布局。
  *
- * 用户原话：
- *
- * > 两边的顺序都固定一下，进度条然后是图，人设的另外两项，单独开两个卡片
- *
- * 落地成三件事：
- * 1. 「此刻」「人设」两张数据卡同构：进度条在前、雷达图在后；
- * 2. 人设卡里除数据之外的「内核」「我是谁」各自一张卡（从人设卡里搬出去）；
- * 3. 四张卡都进同一个两列网格（`chartGrid`）。
+ * 2026-12-18 的要求：进度条在前、图在后，内核/自我介绍/每个人设各自一张卡。
+ * 2027-01-01 用户再要求：心境和情绪不要挤在「此刻」一张卡里，性格和说话习惯
+ * 不要挤在「人设」一张卡里。四类现在各一张卡，不再共用。
  */
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
@@ -26,23 +21,23 @@ const slice = (from, to) => {
   return source.slice(start, end)
 }
 
-test('此刻：进度条在前、雷达图在后', () => {
-  const card = slice('const nowCard = h(', 'const personaCard = h(')
-  // 2026-12-23：条形换成 ECharts（`Bars`）；顺序约束不变。
-  const bars = card.indexOf("ariaLabel: '心境'")
-  const chart = card.indexOf('h(RadarChart')
-  assert.ok(bars >= 0, '此刻卡里找不到进度条')
-  assert.ok(chart >= 0, '此刻卡里找不到雷达图')
-  assert.ok(bars < chart, '此刻还是图在前、条在后（用户要的是进度条然后是图）')
+test('心境与情绪各自一张卡：条和雷达不混卡', () => {
+  const mood = slice('const moodCard = h(', 'const emotionCard = h(')
+  const emotion = slice('const emotionCard = h(', '// ── ② 人设')
+  assert.match(mood, /ariaLabel: '心境'/, '心境卡里找不到进度条')
+  assert.ok(!/h\(RadarChart/.test(mood), '心境卡里不该再有情绪雷达')
+  assert.match(emotion, /h\(RadarChart/, '情绪卡里找不到雷达图')
+  assert.ok(!/ariaLabel: '心境'/.test(emotion), '情绪卡里不该再有心境条')
+  assert.match(emotion, /key: 'tension'/, '「这一轮」是情绪合成的档位，应跟情绪卡')
 })
 
-test('人设：进度条在前、雷达图在后', () => {
-  const card = slice('const personaCard = h(', 'const kernelCard = h(')
-  const bars = card.indexOf("ariaLabel: '性格'")
-  const chart = card.indexOf('h(RadarChart')
-  assert.ok(bars >= 0, '人设卡里找不到进度条')
-  assert.ok(chart >= 0, '人设卡里找不到雷达图')
-  assert.ok(bars < chart, '人设卡不是条在前、图在后')
+test('性格与说话习惯各自一张卡：条和雷达不混卡', () => {
+  const character = slice('const characterCard = h(', 'const voiceCard = h(')
+  const voice = slice('const voiceCard = h(', 'const kernelCard = h(')
+  assert.match(character, /ariaLabel: '性格'/, '性格卡里找不到进度条')
+  assert.ok(!/h\(RadarChart/.test(character), '性格卡里不该再有说话习惯雷达')
+  assert.match(voice, /h\(RadarChart/, '说话习惯卡里找不到雷达图')
+  assert.ok(!/ariaLabel: '性格'/.test(voice), '说话习惯卡里不该再有性格条')
 })
 
 test('人设的另外两项各自成卡：内核、自我介绍', () => {
@@ -59,7 +54,7 @@ test('人设的另外两项各自成卡：内核、自我介绍', () => {
 })
 
 test('人设卡不再抱着「自我介绍」的文档正文', () => {
-  const card = slice('const personaCard = h(', 'const kernelCard = h(')
+  const card = slice('const characterCard = h(', 'const kernelCard = h(')
   assert.ok(!/style: S\.doc/.test(card), '人设卡里还有旧文档 pre')
   // 固定字段现在在 who 卡里，不再是文档 pre
   const who = slice('const whoCard = h(', '// ⚠️ 这里原来有一块')
@@ -68,6 +63,10 @@ test('人设卡不再抱着「自我介绍」的文档正文', () => {
   assert.ok(!/style: S\.doc/.test(who), '自我介绍卡还在用旧文档 pre')
 })
 
-test('四张卡同在一个两列网格里', () => {
-  assert.match(source, /S\.chartGrid \}, nowCard, personaCard, kernelCard, whoCard\)/, '网格没有四张卡')
+test('六张卡同在一个两列网格里', () => {
+  assert.match(
+    source,
+    /S\.chartGrid \},\s*moodCard,\s*emotionCard,\s*characterCard,\s*voiceCard,\s*kernelCard,\s*whoCard/,
+    '网格没有六张卡（心境/情绪/性格/说话习惯/内核/自我介绍）',
+  )
 })

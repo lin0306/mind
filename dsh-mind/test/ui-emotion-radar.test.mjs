@@ -46,11 +46,15 @@ test('客户端产物由 tsdown 打包（ECharts 内联），构建脚本不能�
   assert.match(config, /neverBundle: \['react', 'react-dom'\]/, 'react / react-dom 必须留给宿主')
 })
 
-test('人设与此刻都调同一张 ECharts RadarChart', () => {
+test('性格/说话习惯与情绪都调同一张 ECharts RadarChart', () => {
   const calls = source.match(/h\(RadarChart,\s*\{/g) ?? []
   assert.equal(calls.length, 2, `RadarChart 的调用点应是人设 + 此刻共 2 处，实际 ${calls.length} 处`)
   // 人设那处带出厂基线；情绪那处不带（情绪静息是 0，没有出厂线）。
-  assert.match(source, /h\(RadarChart,\s*\{[\s\S]*?key: 'emotions',\s*axes: emotionList\s*\}\)/, '此刻没有接上 RadarChart + emotionList')
+  assert.match(
+    source,
+    /h\(RadarChart,\s*\{[\s\S]*?key: 'emotions',\s*ariaLabel: '情绪',\s*axes: emotionList,\s*height: 300\s*\}\)/,
+    '情绪没有接上 RadarChart + emotionList，或没把高度收进卡片',
+  )
   assert.match(source, /baseline: 0\.5/, '人设没传出厂基线 0.5')
   assert.match(charts, /export function RadarChart\(/, 'charts.ts 里没有公共的 RadarChart')
 })
@@ -82,6 +86,12 @@ test('轴少于 3 根时退化成 ECharts 横条（雷达会退化）', () => {
   assert.match(charts, /if \(axes\.length < 3\) \{/)
   assert.match(charts, /return h\(Bars, \{/)
   assert.match(charts, /return h\(EChart, \{/)
+})
+
+test('情绪轴很多时收紧半径和高度，轴名不许顶出卡片', () => {
+  assert.match(charts, /height: props\.height \?\? \(axes\.length > 8 \? 320 : 360\)/, '轴多时仍用 360 高的画布')
+  assert.match(charts, /radius: axes\.length > 8 \? '48%' : '66%'/, '轴多时没有收紧雷达半径')
+  assert.match(charts, /axisNameGap: axes\.length > 8 \? 6 : 8/, '轴多时没有收紧标签间距')
 })
 
 test('提示文案是雷达的说法，不再说"环里每一块"', () => {

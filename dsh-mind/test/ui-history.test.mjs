@@ -54,10 +54,19 @@ test('历史每条都带来源：曲线数据把 source 传进去，说明里展
   assert.match(charts, /来源：\$\{escapeHtml\(source === '' \? '这条记录没有来源' : source\)\}/)
 })
 
-test('当前页把四类拆开标名：此刻=心境+情绪，人设=性格+说话习惯', () => {
-  // 2026-12-22 用户：「展示上是不是得整理并拆一下……我不知道参考什么数据」
-  assert.match(source, /'心境',[\s\S]{0,200}心境：效价/)
-  assert.match(source, /'情绪',[\s\S]{0,200}情绪：雷达图/)
-  assert.match(source, /'性格',[\s\S]{0,250}性格回答「它是个什么样的人」/)
-  assert.match(source, /'说话习惯',[\s\S]{0,200}说话习惯：说多少/)
+test('当前页四类各自成卡：心境 / 情绪 / 性格 / 说话习惯', () => {
+  // 2027-01-01 用户：「心境和情绪是放一块的，性格和说话习惯也是放一块的，这个得拆分一下」。
+  for (const name of ['moodCard', 'emotionCard', 'characterCard', 'voiceCard']) {
+    assert.match(source, new RegExp(`const ${name} = h\\(`), `缺 ${name}`)
+  }
+  // 四张卡的标题都在（顺序由四张卡各自负责，不再靠 h3 混在同一张卡里）。
+  for (const title of ['心境', '情绪', '性格', '说话习惯']) {
+    assert.match(source, new RegExp(`'${title}'`), `当前页缺「${title}」卡`)
+  }
+
+  // 四条说明仍在（颜色/口径别丢）
+  assert.match(source, /心境：效价 \/ 唤醒 \/ 支配感三条进度条/)
+  assert.match(source, /情绪：雷达图；一根轴一个情绪词/)
+  assert.match(source, /性格：不是它自己说的/)
+  assert.match(source, /说话习惯：六根轴出厂都是 0\.50/)
 })

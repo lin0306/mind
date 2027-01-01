@@ -923,15 +923,22 @@ function Fold(props: {
  * 每个数的区间与口径），不是评论。所以只写"是什么、有几项、区间多少"，
  * 评价性的句子一律不写。
  */
-const TIP_NOW = [
-  '「此刻」是变得快的两类：心境（三条进度条）和情绪（雷达图）。',
-  '心境：效价（难受↔舒服）、唤醒（松↔紧）、支配感（使不使得上劲）——是这一整段过得怎么样，比单次情绪慢得多。',
-  '情绪：每一根轴是一个情绪，刻度 0–1；只画此刻在的情绪，所以轴的数量会变；颜色固定，同一个词永远同一种颜色。',
-  '「这一轮」那行不是新的数值，是此刻的情绪合成的档位（松 / 正常 / 紧）——也就是注入里会怎么说。',
+const TIP_MOOD = [
+  '心境：效价 / 唤醒 / 支配感三条进度条——是一整段过得怎么样，不是三种情绪。',
+  '效价 −1～1（难受↔舒服），唤醒 0～1（松↔紧），支配感 0～1（使不使得上劲）。',
+  '它比单次情绪慢得多（半衰期 12 小时），会自己回落到基线。',
 ]
-const TIP_PERSONA = [
-  '「人设」是变得慢的两类：性格（五条行为条）和说话习惯（六轴雷达图）。',
+const TIP_EMOTION = [
+  '情绪：雷达图；一根轴一个情绪词，刻度 0–1，离中心越远越强。',
+  '只画此刻在的情绪：没有数据的那根轴不显示，所以轴的数量会变；颜色固定，同一个词永远同一种颜色。',
+  '「这一轮」那行不是新的数值，是此刻的情绪合成的档位（松 / 正常 / 紧）——也就是注入里会怎么说。',
+  '悬浮在图上会列出此刻每个情绪的值与最近缘由。',
+]
+const TIP_CHARACTER = [
   '性格：不是它自己说的，是从实际做的事里数出来的；每条带证据数，不到 3 条就标"证据不足"。',
+  '证据来自实际行为：说完成之前验没验、出错能不能捞回来、被否后还干不干。',
+]
+const TIP_VOICE = [
   '说话习惯：六根轴出厂都是 0.50，灰虚线＝出厂形状、蓝实线＝现在；按周慢慢漂。',
   '鼠标停在条或雷达上：这一项是什么、现在的值、它是被什么推动的；历史曲线图例可以点掉某条线。',
 ]
@@ -1191,39 +1198,11 @@ function MindPage(props: { sessionId?: string; ctx?: ClientCtx }): unknown {
         best === null || item.strength > best.strength ? { word: item.word, strength: item.strength } : best,
       null,
     )
-    const nowCard = h(
+    // 四类各自一张卡：心境、情绪不再挤在「此刻」里；性格、说话习惯也不再挤在「人设」里。
+    const moodCard = h(
       'section',
-      { key: 'now', style: { ...S.card, marginTop: 0 } },
-      h(
-        'h2',
-        { key: 'h', style: S.cardTitle },
-        '此刻',
-        h(Tip, { key: 'tip', lines: TIP_NOW }),
-        strongest === null
-          ? null
-          : h(
-              'span',
-              { key: 'top', style: { ...S.sub, marginLeft: 'auto', fontSize: '11px' } },
-              `最强 ${strongest.word} ${strongest.strength.toFixed(2)}`,
-            ),
-      ),
-      // 2026-11-29：「行动卡」（它在做什么 / 下一步 / 卡在哪）删了——
-      // 那三行来自思想层，而思想层整个砍掉（用户裁定：只留人设与记忆两块）。
-      // 2026-12-18：顺序固定——**进度条在前、图在后**（用户：「两边的顺序都固定一下，
-      // 进度条然后是图」）；人设那张卡本来就是条 → 图，两边同构。
-      h(
-        'h3',
-        { key: 'mood-h', style: S.groupTitle },
-        '心境',
-        h(Tip, {
-          key: 'tip',
-          lines: [
-            '心境：效价 / 唤醒 / 支配感三条进度条——是一整段过得怎么样，不是三种情绪。',
-            '效价 −1～1（难受↔舒服），唤醒 0～1（松↔紧），支配感 0～1（使不使得上劲）。',
-            '它比单次情绪慢得多（半衰期 12 小时），会自己回落到基线；下面那行「这一轮」是情绪合成的档位，不是它的一维。',
-          ],
-        }),
-      ),
+      { key: 'mood', style: { ...S.card, marginTop: 0 } },
+      h('h2', { key: 'h', style: S.cardTitle }, '心境', h(Tip, { key: 'tip', lines: TIP_MOOD })),
       view.mood === undefined
         ? h('p', { key: 'stale', style: S.hint }, STALE_HOST)
         : h(
@@ -1270,39 +1249,41 @@ function MindPage(props: { sessionId?: string; ctx?: ClientCtx }): unknown {
             categoryNotes.mood === ''
               ? null
               : h('p', { key: 'moodnote', style: noteStyle }, `我的心境说明：${categoryNotes.mood}`),
-            // 2026-11-29：「张力」那条删了——它读的是思想层的 `tension`，那一层整个砍掉。
-            // 2026-12-02：换成**这一轮的档位**。它不是思想层的张力，而是注入里那句话的来源
-            // （`tensionOf` 算出来的紧/松），所以它才是"它现在会怎么跟我说话"的答案。
-            h(
-              'div',
-              { key: 'tension', style: S.tensionRow },
-              h('span', { key: 'l', style: S.tensionLabel }, '这一轮'),
-              h(
-                'span',
-                { key: 'v', style: Object.assign({}, S.tensionValue, { opacity: view.tension === 'normal' ? 0.55 : 1 }) },
-                tensionTextOf(view.tension),
-              ),
-            ),
           ),
+    )
+    const emotionCard = h(
+      'section',
+      { key: 'emotion', style: { ...S.card, marginTop: 0 } },
       h(
-        'h3',
-        { key: 'emotion-h', style: { ...S.groupTitle, marginTop: '12px' } },
+        'h2',
+        { key: 'h', style: S.cardTitle },
         '情绪',
-        h(Tip, {
-          key: 'tip',
-              lines: [
-                '情绪：雷达图；一根轴一个情绪词，刻度 0–1，离中心越远越强。',
-                '只画此刻在的情绪：没有数据的那根轴不显示，所以轴的数量会变；颜色固定，同一个词永远同一种颜色。',
-                '悬浮在图上会列出此刻每个情绪的值与最近缘由。',
-              ],
-        }),
+        h(Tip, { key: 'tip', lines: TIP_EMOTION }),
+        strongest === null
+          ? null
+          : h(
+              'span',
+              { key: 'top', style: { ...S.sub, marginLeft: 'auto', fontSize: '11px' } },
+              `最强 ${strongest.word} ${strongest.strength.toFixed(2)}`,
+            ),
       ),
       emotionList.length > 0
-        ? h(RadarChart, { key: 'emotions', axes: emotionList })
+        ? h(RadarChart, { key: 'emotions', ariaLabel: '情绪', axes: emotionList, height: 300 })
         : h('p', { key: 'calm', style: S.sub }, '此刻没有情绪在。'),
       categoryNotes.emotion === ''
         ? null
         : h('p', { key: 'emotionnote', style: noteStyle }, `我的情绪说明：${categoryNotes.emotion}`),
+      // 这一轮档位由情绪合成；跟情绪放在一起，不再属于心境卡。
+      h(
+        'div',
+        { key: 'tension', style: S.tensionRow },
+        h('span', { key: 'l', style: S.tensionLabel }, '这一轮'),
+        h(
+          'span',
+          { key: 'v', style: Object.assign({}, S.tensionValue, { opacity: view.tension === 'normal' ? 0.55 : 1 }) },
+          tensionTextOf(view.tension),
+        ),
+      ),
     )
 
     // ── ② 人设：三条刻度条（当前值 + 出厂线 0.5 + 漂移带 ±drift）──
@@ -1339,45 +1320,17 @@ function MindPage(props: { sessionId?: string; ctx?: ClientCtx }): unknown {
     const otherPersonaLines = personaLines.filter(
       (line) => !isKernelLine(line) && !(voice !== undefined && line.startsWith('语气')),
     )
-    const personaCard = h(
+    // ── 性格与说话习惯各自一张卡 ──
+    const characterCard = h(
       'section',
-      { key: 'persona', style: { ...S.card, marginTop: 0 } },
-      h(
-        'h2',
-        { key: 'h', style: S.cardTitle },
-        '人设',
-        h(Tip, { key: 'tip', lines: TIP_PERSONA }),
-        voice === undefined
-          ? null
-          : h(
-              'span',
-              { key: 'drift', style: { ...S.sub, marginLeft: 'auto', fontSize: '11px' } },
-              `出厂 0.50｜可漂 ±${voice.drift.toFixed(2)}`,
-            ),
-      ),
-      voice === undefined
-        ? h('p', { key: 'stale', style: S.hint }, STALE_HOST)
-        : null,
-      // ── 人格五维：**从行为算出来的**，不是它自己说的（2026-11-23）──
-      // 每条带证据数：证据 <3 就标"证据不足"。一两次行为就定性，比不写更糟。
+      { key: 'character', style: { ...S.card, marginTop: 0 } },
+      h('h2', { key: 'h', style: S.cardTitle }, '性格', h(Tip, { key: 'tip', lines: TIP_CHARACTER })),
+      // 人格五维：**从行为算出来的**，不是它自己说的。
       (view.character ?? []).length === 0
-        ? null
+        ? h('p', { key: 'stale', style: S.hint }, STALE_HOST)
         : h(
             'div',
             { key: 'bigfive' },
-            h(
-              'h3',
-              { key: 'bh', style: S.groupTitle },
-              '性格',
-              h(Tip, {
-                key: 'tip',
-                lines: [
-                  '性格回答「它是个什么样的人」：五条都不是它自己说的，是从它实际做的事里数出来的。',
-                  '比如"较真"看的是：说完成之前到底跑没跑测试。',
-                  '证据不到 3 条就标"证据不足"——一两次行为定不了性，也不会进注入。',
-                ],
-              }),
-            ),
             h(
               Bars,
               {
@@ -1387,9 +1340,7 @@ function MindPage(props: { sessionId?: string; ctx?: ClientCtx }): unknown {
                   (axis): BarItem => ({
                     name: axis.label,
                     value: axis.value,
-                    // 一条刻线在 0.5：那是"还不知道它是什么样的人"，不是"中等偏上"
                     tick: 0.5,
-                    // 条末显示数值；证据固定在最右一列，不跟着条尾跑。
                     label: axis.value.toFixed(2),
                     rightLabel:
                       axis.evidence < 3
@@ -1415,26 +1366,25 @@ function MindPage(props: { sessionId?: string; ctx?: ClientCtx }): unknown {
                   `我的性格说明：${categoryNotes.character}`,
                 ),
           ),
-      // ── 沟通风格：六根轴（各管一件事，没有"综合分"）──
-      // 用雷达是因为这是**少数固定轴**；五维那条用条，因为要同时看证据数。
+    )
+    const voiceCard = h(
+      'section',
+      { key: 'voice', style: { ...S.card, marginTop: 0 } },
+      h(
+        'h2',
+        { key: 'h', style: S.cardTitle },
+        '说话习惯',
+        h(Tip, { key: 'tip', lines: TIP_VOICE }),
+        voice === undefined
+          ? null
+          : h(
+              'span',
+              { key: 'drift', style: { ...S.sub, marginLeft: 'auto', fontSize: '11px' } },
+              `出厂 0.50｜可漂 ±${voice.drift.toFixed(2)}`,
+            ),
+      ),
       voice === undefined
-        ? null
-        : h(
-            'h3',
-            { key: 'voice-h', style: { ...S.groupTitle, marginTop: '12px' } },
-            '说话习惯',
-            h(Tip, {
-              key: 'tip',
-              lines: [
-                '说话习惯：说多少 / 什么口气 / 什么顺序 / 给多大范围 / 验不验 / 认不认错。',
-                '六根轴固定，出厂都是 0.50；不是"综合分"，各管一件事。',
-                '它按周慢慢漂：每根轴单次只动 0.01，最多离开出厂值 ±漂移半径。',
-                '谁在推它：简洁←回复太长/太短；温度←道谢/驳回/打断；直给←驳回/重复说；主动←追问/打断；较真←验没验；认错←认错/被否还硬顶。',
-              ],
-            }),
-          ),
-      voice === undefined
-        ? null
+        ? h('p', { key: 'stale', style: S.hint }, STALE_HOST)
         : h(RadarChart, {
             key: 'radar',
             ariaLabel: '说话习惯',
@@ -1446,10 +1396,8 @@ function MindPage(props: { sessionId?: string; ctx?: ClientCtx }): unknown {
               { label: '较真', value: voice.rigor ?? 0.5, note: voiceWord(voice.rigor ?? 0.5, '交付就算', '没验证不算完') },
               { label: '认错', value: voice.candor ?? 0.5, note: voiceWord(voice.candor ?? 0.5, '先解释', '立刻认') },
             ],
-            // 人设六轴有出厂线 0.5；情绪那头没有（静息就是 0），所以这个开关是可选的。
             baseline: 0.5,
           }),
-      // 六根轴各管一件不同的事，得写出来——否则看着像几个重复的东西
       voice === undefined
         ? null
         : h(
@@ -1460,10 +1408,7 @@ function MindPage(props: { sessionId?: string; ctx?: ClientCtx }): unknown {
       categoryNotes.voice === ''
         ? null
         : h('p', { key: 'voicenotes', style: noteStyle }, `我的说话习惯说明：${categoryNotes.voice}`),
-      // 2026-12-18：人设卡只留**进度条 + 雷达图**（用户：「两边的顺序都固定一下，
-      // 进度条然后是图，人设的另外两项，单独开两个卡片」）。
-      // 内核和「我是谁」搬到下面各自一张卡；这张卡只剩非内核、且雷达已画过语气的文字行
-      // （正常是空的，旧宿主没有雷达时「语气」那行仍在这里显示）。
+      // 旧宿主没有 voice 时，把「语气」等文字行保住。
       otherPersonaLines.length === 0
         ? null
         : h('ul', { key: 'u', style: S.list }, ...asLines(otherPersonaLines, 'p')),
@@ -1743,11 +1688,21 @@ function MindPage(props: { sessionId?: string; ctx?: ClientCtx }): unknown {
     // 现在用 `auto-fit` 网格：宽屏一行两个，窄屏自己折成一列。
     // 2026-12-18：加上「内核」「我是谁」两张独立的卡（用户：「人设的另外两项，
     // 单独开两个卡片」），同样遵守"一行两个"的网格。
+    // 2026-12-31：心境/情绪、性格/说话习惯再各拆一张卡，四类不共用卡片。
     tabData.push(personaModeBar)
     tabData.push(
       personaMode === 'history'
         ? historyGrid
-        : h('div', { key: 'grid', style: S.chartGrid }, nowCard, personaCard, kernelCard, whoCard),
+        : h(
+            'div',
+            { key: 'grid', style: S.chartGrid },
+            moodCard,
+            emotionCard,
+            characterCard,
+            voiceCard,
+            kernelCard,
+            whoCard,
+          ),
     )
 
 

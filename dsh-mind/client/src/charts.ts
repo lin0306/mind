@@ -563,6 +563,8 @@ export function RadarChart(props: {
   axes: RadarAxis[]
   baseline?: number
   ariaLabel?: string
+  /** 卡片可以显式收一点高度；不传时轴多则 320、否则 360。 */
+  height?: number
 }): unknown {
   // 值为 0 的轴不画（与情绪一样只保留当前有值的项）。
   const axes = props.axes.filter((axis) => axis.value !== 0)
@@ -584,7 +586,9 @@ export function RadarChart(props: {
     })
   }
   return h(EChart, {
-    height: 360,
+    // 情绪轴可能很多（当前 14 个词），窄卡片里 360 高 + 58% 半径会把轴名顶出画布；
+    // 轴多时收一点高度和半径，给外围标签留空间。
+    height: props.height ?? (axes.length > 8 ? 320 : 360),
     ariaLabel: props.ariaLabel,
     build: (theme: ChartTheme) => radarOption(axes, props.baseline, theme),
   })
@@ -627,14 +631,14 @@ function radarOption(
     radar: {
       shape: 'polygon',
       center: ['50%', '52%'],
-      radius: axes.length > 8 ? '58%' : '66%',
+      radius: axes.length > 8 ? '48%' : '66%',
       startAngle: 90,
       splitNumber: 4,
       splitArea: { show: false },
       axisLine: { lineStyle: { color: theme.grid } },
       axisTick: { show: false },
       splitLine: { lineStyle: { color: theme.grid } },
-      axisNameGap: 8,
+      axisNameGap: axes.length > 8 ? 6 : 8,
       indicator: axes.map((axis) => ({
         name: axis.label,
         max: 1,
