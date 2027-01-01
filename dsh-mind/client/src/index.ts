@@ -275,6 +275,8 @@ export function apply(ctx: ClientCtx): void {
   //
   // `sidebar.footer.action` 是宿主给侧栏底部留的动作位：按钮的几何与 hover 归占位者自己
   // （宿主 CSS 原话："Each occupant owns its button geometry and hover chrome"）。
+  // 2026-12-31：DSH 0.4 把这一排堆在 Settings 上方；MindEntry 宽展开时会 portal 到
+  // 最底部的账号行右侧（宿主没给那个位置单独的 slot，只能借稳定的 settings.launcher 找父行）。
   // 座位交来 `wide`；我们把 ctx 一起注进去，弹窗里的 MindPage 要用它读投影/会话快照。
   // 不再占 `sidebar.panellist` + `main`：那一排的点击权在宿主，只能打开中间页——做不到弹窗。
   ctx.slots.inject('sidebar.footer.action', () =>
@@ -366,6 +368,7 @@ function MindEntry(props: { wide?: boolean; ctx?: ClientCtx }): unknown {
   const [open, setOpen] = react.useState(false)
   const [hover, setHover] = react.useState(false)
   const [closeHover, setCloseHover] = react.useState(false)
+  const [seat, setSeat] = react.useState<HTMLElement | null>(null)
   const closeRef = react.useRef<unknown>(null)
   const triggerRef = react.useRef<unknown>(null)
   const ctx = props?.ctx as ClientCtx
@@ -387,6 +390,46 @@ function MindEntry(props: { wide?: boolean; ctx?: ClientCtx }): unknown {
     }
   }, [open])
 
+  /**
+   * 2026-12-31：把心念按钮从 `sidebar.footer.action` 那一行挪到最底部账号行的右侧。
+   *
+   * DSH 0.4 只给了 `sidebar.footer.action`，而宿主的 `.footArea` 把 actions 堆在 Settings 上方，
+   * 底栏账号行没有可追加动作的 slot。这里只借宿主稳定的 `data-slot="settings.launcher"` 找到
+   * 它的父行（不依赖哈希 class），挂一个自己的容器，再用 portal 渲染按钮；宽展开时才挪，
+   * 折叠成 rail 时仍回原 slot，避免挤进 36px 的窄栏。退出/窄栏时容器会清掉。
+   */
+  react.useEffect(() => {
+    if (props?.wide !== true || typeof document === 'undefined') {
+      setSeat(null)
+      return
+    }
+    const mount = document.createElement('div')
+    mount.setAttribute('data-dsh-mind-footer-seat', '')
+    mount.style.display = 'flex'
+    mount.style.flex = 'none'
+    mount.style.alignItems = 'center'
+    mount.style.marginInlineStart = 'auto'
+    let alive = true
+    const locate = (): void => {
+      if (!alive) return
+      const row = document.querySelector<HTMLElement>('[data-slot="settings.launcher"]')?.parentElement
+      if (row === null || row === undefined) {
+        setSeat(null)
+        return
+      }
+      if (mount.parentElement !== row) row.appendChild(mount)
+      setSeat(mount)
+    }
+    locate()
+    const observer = typeof MutationObserver === 'undefined' ? null : new MutationObserver(locate)
+    observer?.observe(document.body, { childList: true, subtree: true })
+    return () => {
+      alive = false
+      observer?.disconnect()
+      mount.remove()
+    }
+  }, [props?.wide])
+
   const trigger = h(
     'button',
     {
@@ -404,7 +447,12 @@ function MindEntry(props: { wide?: boolean; ctx?: ClientCtx }): unknown {
     h(MindIcon, { key: 'icon', size: 16, active: open }),
   )
 
-  if (!open) return trigger
+  // `createPortal` 拿不到时别丢按钮：退回宿主给的原 slot。
+  const triggerNode =
+    props?.wide === true && seat !== null && typeof createPortal === 'function'
+      ? createPortal(trigger, seat)
+      : trigger
+  if (!open) return triggerNode
 
   const dialog = h(
     'div',
@@ -435,7 +483,7 @@ function MindEntry(props: { wide?: boolean; ctx?: ClientCtx }): unknown {
     typeof createPortal === 'function' && typeof document !== 'undefined' ? createPortal(dialog, document.body) : dialog
 
   // 用 Fragment 把按钮和传送门包在一起；没有 Fragment 时退回数组（React 18+ 都认）。
-  return react.Fragment === undefined ? [trigger, overlay] : h(react.Fragment, null, trigger, overlay)
+  return react.Fragment === undefined ? [triggerNode, overlay] : h(react.Fragment, null, triggerNode, overlay)
 }
 
 /** 会话列表快照。 */
