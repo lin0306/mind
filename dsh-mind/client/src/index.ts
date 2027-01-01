@@ -405,12 +405,10 @@ function MindEntry(props: { wide?: boolean; ctx?: ClientCtx }): unknown {
     }
     const mount = document.createElement('div')
     mount.setAttribute('data-dsh-mind-footer-seat', '')
-    mount.style.display = 'flex'
     mount.style.flex = 'none'
-    mount.style.alignItems = 'center'
-    mount.style.marginInlineStart = 'auto'
     // 宿主底栏里可能还有别的插件（如 remote-bridge 的配对按钮，order:1）；
-    // 心念放在最右，避免只是"同一行但被夹在中间"。
+    // 只调 order，让心念跟在右侧分组里。**不要再加 margin-inline-start:auto**：
+    // 那会把底栏拆成左/中/右三块，正是 2026-12-31 用户指出的"左中右布局"。
     mount.style.order = '2'
     let alive = true
     const locate = (): void => {

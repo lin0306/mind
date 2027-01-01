@@ -25,4 +25,5 @@ test('心念按钮：宽展开时 portal 到底栏账号行，窄栏回原 slot'
   assert.match(client, /mount\.remove\(\)/, '卸载时没有移除容器')
   assert.match(client, /MutationObserver/, '宿主行晚挂载时没有重新落位')
   assert.match(client, /mount\.style\.order = '2'/, '心念没有排到最后（旁边插件可能占用 order 1）')
+  assert.ok(!client.includes('marginInlineStart'), '又给底栏容器加了自动外边距（会把一行拆成左中右）')
 })
