@@ -409,6 +409,9 @@ function MindEntry(props: { wide?: boolean; ctx?: ClientCtx }): unknown {
     mount.style.flex = 'none'
     mount.style.alignItems = 'center'
     mount.style.marginInlineStart = 'auto'
+    // 宿主底栏里可能还有别的插件（如 remote-bridge 的配对按钮，order:1）；
+    // 心念放在最右，避免只是"同一行但被夹在中间"。
+    mount.style.order = '2'
     let alive = true
     const locate = (): void => {
       if (!alive) return

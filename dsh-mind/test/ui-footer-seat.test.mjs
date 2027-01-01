@@ -24,4 +24,5 @@ test('心念按钮：宽展开时 portal 到底栏账号行，窄栏回原 slot'
   assert.match(client, /data-dsh-mind-footer-seat/, '没有自己的容器标记')
   assert.match(client, /mount\.remove\(\)/, '卸载时没有移除容器')
   assert.match(client, /MutationObserver/, '宿主行晚挂载时没有重新落位')
+  assert.match(client, /mount\.style\.order = '2'/, '心念没有排到最后（旁边插件可能占用 order 1）')
 })
